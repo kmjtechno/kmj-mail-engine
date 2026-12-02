@@ -49,7 +49,7 @@ class KmjBrandContract(unittest.TestCase):
 
         logo = ROOT / "img/kmj-techno-official.svg"
         data = logo.read_bytes()
-        digest = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\\0" + data).hexdigest()
+        digest = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
         self.assertEqual(digest, "09fcdf19559e9e0f14daa25234fc64394cdff394")
         root = ET.fromstring(data)
         self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
