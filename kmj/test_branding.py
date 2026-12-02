@@ -16,7 +16,7 @@ class KmjBrandContract(unittest.TestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("KMJ Mail Engine", readme[:600])
         self.assertIn("KMJ TECHNO", readme[:600])
-        self.assertIn("img/kmj-mail-engine-wordmark.svg", readme[:600])
+        self.assertIn("img/kmj-techno-official.svg", readme[:600])
         self.assertNotIn('src="./img/logo-red.svg"', readme[:1200])
         self.assertIn("SOURCE ONLY", readme)
         self.assertIn("NOT PRODUCTION DEPLOYED", readme)
@@ -37,24 +37,27 @@ class KmjBrandContract(unittest.TestCase):
         self.assertEqual(manifest["branding"]["runtimeAdminUi"], "NOT_YET_BRANDED")
         self.assertEqual(manifest["branding"]["displayName"], manifest["product"])
         self.assertEqual(manifest["branding"]["vendorName"], manifest["vendor"])
-        self.assertEqual(manifest["branding"]["wordmark"], "img/kmj-mail-engine-wordmark.svg")
+        self.assertEqual(manifest["branding"]["wordmark"], "img/kmj-techno-official.svg")
         self.assertEqual(manifest["branding"]["upstreamAttribution"], manifest["legalNotices"])
         self.assertFalse("Stalwart" in json.dumps(manifest))
         self.assertTrue((ROOT / manifest["legalNotices"]).is_file())
 
-    def test_wordmark_is_self_contained_and_identifies_kmj(self):
-        logo = ROOT / "img/kmj-mail-engine-wordmark.svg"
-        tree = ET.parse(logo)
-        root = tree.getroot()
+    def test_official_kmj_logo_matches_locked_main_platform_asset(self):
+        # Exact Git blob of the first-party Main Platform official SVG. The
+        # downstream mail product must not silently drift to a new palette.
+        import hashlib
+
+        logo = ROOT / "img/kmj-techno-official.svg"
+        data = logo.read_bytes()
+        digest = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\\0" + data).hexdigest()
+        self.assertEqual(digest, "09fcdf19559e9e0f14daa25234fc64394cdff394")
+        root = ET.fromstring(data)
         self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
-        self.assertEqual(root.attrib.get("role"), "img")
         title = root.find("{http://www.w3.org/2000/svg}title")
         self.assertIsNotNone(title)
-        self.assertIn("KMJ TECHNO", title.text)
-        text = logo.read_text(encoding="utf-8")
-        self.assertIn("MAIL ENGINE", text)
-        for banned in ["<script", "<image", "http://www.w3.org/1999/xlink", "data:image", "@import"]:
-            self.assertNotIn(banned, text)
+        self.assertIn("KMJ TECHNO", title.text or "")
+        self.assertNotIn(b"<script", data)
+        self.assertNotIn(b"onload=", data)
 
     def test_preserved_upstream_rights_and_community_boundaries(self):
         original = (ROOT / "kmj/UPSTREAM-README.md").read_text(encoding="utf-8")
