@@ -1,5 +1,7 @@
 # Isolated JMAP mailbox acceptance
 
+**Runtime isolation gate (02122026):** `qualify-jmap.py` now requires non-root execution in a separate Linux network namespace with only loopback interfaces and routes, checked via read-only `/proc` **before** TLS context creation or SMTP/JMAP requests. Localhost-only port selection was not sufficient to prevent accidental testing against live local services. Any missing or malformed `/proc` evidence fails closed. The disposable instance, private CA, separate synthetic users and explicit test confirmation remain mandatory.
+
 Use a disposable Community instance in an isolated network namespace with no production credentials, storage or egress. Configure distinct high loopback SMTP STARTTLS and JMAP HTTPS ports, TLS certificate with IP SAN 127.0.0.1 and a private test CA, two unshared test accounts alpha@kmj-qualification.test and beta@kmj-qualification.test with separate random passwords and Basic auth permitted for the fixture. Only run unprivileged. Keep an owner-mode-0600 JSON fixture with exactly smtp_port, jmap_port, alpha_password, beta_password and ca_file. Run:
 
     python3 kmj/qualify-jmap.py /path/to/private-fixture.json --confirm DISPOSABLE_KMJ_TEST_ACCOUNTS_ONLY
