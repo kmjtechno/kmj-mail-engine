@@ -4,7 +4,7 @@ on:
     paths:
       - 'kmj/**'
       - 'README.md'
-      - 'img/kmj-mail-engine-wordmark.svg'
+      - 'img/kmj-techno-official.svg'
       - 'crates/main/src/main.rs'
       - '.github/workflows/kmj-community-source.yml'
   push:
