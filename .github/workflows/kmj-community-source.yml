@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'kmj/**'
+      - 'README.md'
+      - 'img/kmj-mail-engine-wordmark.svg'
       - 'crates/main/src/main.rs'
       - '.github/workflows/kmj-community-source.yml'
   push:
@@ -49,5 +51,7 @@ jobs:
           assert Path('LICENSES/LicenseRef-SEL.txt').is_file()
           print('KMJ_SOURCE_IDENTITY=PASS_NOT_COMPILED')
           PY
+      - name: Verify KMJ-first branding, upstream attribution and source-only status
+        run: python3 -B -m unittest discover -s kmj -p 'test_branding.py'
       - name: Verify offline dependency inventory regressions
         run: python3 -B -m unittest discover -s kmj -p 'test_dependency_inventory.py'
