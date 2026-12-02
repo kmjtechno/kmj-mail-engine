@@ -13,6 +13,8 @@ import ssl
 import stat
 import sys
 import time
+
+from isolated_network import require_isolated_network
 from email.message import EmailMessage
 from email.policy import SMTP
 
@@ -163,6 +165,9 @@ def deny_cross_account(client, other_aid, other_id):
 
 def run(d):
     require(os.geteuid() != 0)
+    # Prove a different Linux netns and loopback-only routing before any TLS,
+    # SMTP, IMAP, JMAP or fixture mailbox traffic.
+    require_isolated_network()
     ctx = ssl.create_default_context(cafile=d["ca_file"])
     # Only synthetic recipients and literal loopback, never discovered URLs.
     subjects, msg_ids = {}, {}

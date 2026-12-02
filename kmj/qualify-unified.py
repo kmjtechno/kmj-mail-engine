@@ -12,6 +12,8 @@ import ssl
 import stat
 import sys
 import time
+
+from isolated_network import require_isolated_network
 from email.message import EmailMessage
 from email.policy import SMTP
 
@@ -138,6 +140,9 @@ def check_mailbox(client, recipient, password, own, other):
 
 def run(d):
     require(os.geteuid() != 0)
+    # Prove a different Linux netns and loopback-only routing before any TLS,
+    # SMTP, IMAP, JMAP or fixture mailbox traffic.
+    require_isolated_network()
     ctx = ssl.create_default_context(cafile=d["ca_file"])
     a, b = witness(PRIMARY), witness(SECONDARY)
     # Literal loopback only. Fixture TLS certificate must contain IP SAN 127.0.0.1.
