@@ -14,5 +14,13 @@
     ],
     "enterpriseFeatures": false
   },
-  "legalNotices": "kmj/UPSTREAM-NOTICES.md"
+  "legalNotices": "kmj/UPSTREAM-NOTICES.md",
+  "branding": {
+    "displayName": "KMJ Mail Engine",
+    "vendorName": "KMJ TECHNO",
+    "repositoryLanding": "KMJ_FIRST_PARTY",
+    "wordmark": "img/kmj-mail-engine-wordmark.svg",
+    "runtimeAdminUi": "NOT_YET_BRANDED",
+    "upstreamAttribution": "kmj/UPSTREAM-NOTICES.md"
+  }
 }
