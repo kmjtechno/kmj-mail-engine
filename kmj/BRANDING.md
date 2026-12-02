@@ -1,8 +1,8 @@
 # KMJ Mail Engine — downstream brand contract
 
-**KMJ TECHNO** is the product vendor. The downstream Community executable is `kmj-mail-engine`; `--version`, `-V` and `--kmj-version` report `KMJ Mail Engine` with the upstream-compatible version number. The first-party documentation landing page uses `img/kmj-mail-engine-wordmark.svg` and a KMJ-first repository description. The structured `kmj/product-identity.json` file is the product's documented source-of-truth for branding and release status.
+**KMJ TECHNO** is the product vendor. The downstream Community executable is `kmj-mail-engine`; `--version`, `-V` and `--kmj-version` report `KMJ Mail Engine` with the upstream-compatible version number. The first-party documentation landing page uses `img/kmj-techno-official.svg` and a KMJ-first repository description. The structured `kmj/product-identity.json` file is the product's documented source-of-truth for branding and release status.
 
-**Current status: repository/public documentation branding and offline CLI version identity only.** The upstream Rust executable target, inherited server boot/logging surfaces, HTML login/UI bundle, protocol greetings, help text, service installation, mailbox workflows and production site have separate acceptance requirements. A modified source template does not automatically modify embedded/minified/gzipped runtime assets. Do not claim those surfaces are branded unless the exact built binary is inspected and tested. External applications should use guarded standard SMTP/JMAP/IMAP APIs; customer-facing webmail/control center is a KMJ Main Platform product.
+**Current status: repository/public documentation branding and offline CLI version identity only.** The locked visual system uses graphite/black with KMJ red accents, never unrelated palettes. The official SVG in this repository matches the Main Platform `apps/platform/public/assets/brand/kmj-logo-horizontal-readable.svg` exactly (Git blob `09fcdf19559e9e0f14daa25234fc64394cdff394`). The upstream Rust executable target, inherited server boot/logging surfaces, HTML login/UI bundle, protocol greetings, help text, service installation, mailbox workflows and production site have separate acceptance requirements. A modified source template does not automatically modify embedded/minified/gzipped runtime assets. Do not claim those surfaces are branded unless the exact built binary is inspected and tested. External applications should use guarded standard SMTP/JMAP/IMAP APIs; customer-facing webmail/control center is a KMJ Main Platform product.
 
 ## Non-negotiable boundaries
 
@@ -24,4 +24,4 @@
 | Service and Linux package metadata | **NOT INSTALLED** | Signed, owner-attested packaging and rollback |
 | Existing production Postfix, DNS, mailboxes | **UNCHANGED** | Single-authority migration and external delivery proof |
 
-Offline source regression: `python3 -B -m unittest discover -s kmj -p 'test_branding.py'`. Public wordmark is a new KMJ downstream documentation graphic, not a substitute for upstream attribution. Release status remains **source-only**.
+Offline source regression: `python3 -B -m unittest discover -s kmj -p 'test_branding.py'`. Public logo is the official existing KMJ TECHNO artwork reused from Main Platform, not a substitute for upstream attribution. Release status remains **source-only**.
