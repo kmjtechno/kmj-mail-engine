@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./img/kmj-mail-engine-wordmark.svg" width="620" alt="KMJ TECHNO — Mail Engine">
+  <img src="./img/kmj-techno-official.svg" width="620" alt="KMJ TECHNO — Mail Engine">
 </p>
 
 # KMJ Mail Engine
@@ -38,6 +38,6 @@ The build helper does not install or deploy a service. The test commands are **o
 
 ## Upstream, attribution and licensing
 
-The mail-server foundation originated with **Stalwart Labs LLC**. Its original credits and copyright are retained in the source, original [upstream README](kmj/UPSTREAM-README.md), [notices](kmj/UPSTREAM-NOTICES.md) and the [LICENSES](LICENSES/) directory. Community AGPL-3.0 obligations apply to modified code; components under SEL remain subject to their own separate terms. Corresponding-source availability, dependency/license review and notices must be verified before distribution. KMJ's documentation wordmark is **not** a replacement for upstream attribution.
+The mail-server foundation originated with **Stalwart Labs LLC**. Its original credits and copyright are retained in the source, original [upstream README](kmj/UPSTREAM-README.md), [notices](kmj/UPSTREAM-NOTICES.md) and the [LICENSES](LICENSES/) directory. Community AGPL-3.0 obligations apply to modified code; components under SEL remain subject to their own separate terms. Corresponding-source availability, dependency/license review and notices must be verified before distribution. The KMJ TECHNO official logo is **not** a replacement for upstream attribution.
 
 **No production install, DNS switch, secret, account, mailbox or service change is performed by this repository landing-page branding update.**
