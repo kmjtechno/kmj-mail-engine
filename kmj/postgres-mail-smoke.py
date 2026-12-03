@@ -207,7 +207,8 @@ def run(binary, fd, *, restore=None):
             if restore is not None:
                 recovery_result = restore.rehearse(
                     binary, cfg, root, env, normal, pg_port, passwords["target"],
-                    common, imap_port, jmap_port, fd, expected)
+                    common, imap_port, jmap_port, fd, expected,
+                    source_password=passwords["source"])
             return {"scope": "DISPOSABLE_POSTGRESQL_TWO_ACCOUNT_MAIL_ONLY",
                     "binary_sha256": digest, "postgres_bootstrap": "PASS",
                     "provisioning": "PASS", "imap": imap_result, "jmap": jmap_result,
