@@ -26,10 +26,13 @@ def require(value, stage):
         raise SmokeFailure(stage)
 
 
-def isolated():
+def isolated(host_netns_fd=None):
     require(os.geteuid() != 0, "UNPRIVILEGED")
     try:
-        require_isolated_network()
+        if host_netns_fd is None:
+            require_isolated_network()
+        else:
+            require_isolated_network(host_netns_fd=host_netns_fd)
     except ValueError:
         raise SmokeFailure("NETWORK_NAMESPACE") from None
     # /proc/net reflects the current network namespace, not host interfaces.
@@ -55,8 +58,8 @@ def http_get(port, path):
         conn.close()
 
 
-def run(binary):
-    isolated()
+def run(binary, host_netns_fd=None):
+    isolated(host_netns_fd)
     binary = binary.resolve(strict=True)
     require(binary.is_file() and os.access(binary, os.X_OK), "BINARY_EXECUTABLE")
     with binary.open("rb") as f:
@@ -137,9 +140,10 @@ def main():
     os.umask(0o077)
     p = argparse.ArgumentParser()
     p.add_argument("binary", type=Path)
+    p.add_argument("--host-netns-fd", type=int, default=None)
     args = p.parse_args()
     try:
-        print(json.dumps(run(args.binary), sort_keys=True))
+        print(json.dumps(run(args.binary, args.host_netns_fd), sort_keys=True))
         return 0
     except SmokeFailure as exc:
         print("KMJ_BOOTSTRAP_SMOKE=FAIL:" + str(exc), file=sys.stderr)
