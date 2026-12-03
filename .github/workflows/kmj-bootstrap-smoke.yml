@@ -27,6 +27,21 @@ jobs:
         run: python3 -B -m unittest discover -s kmj -p test_bootstrap_smoke.py -v
       - name: Verify isolated namespace contract
         run: python3 -B -m unittest discover -s kmj -p test_isolated_network.py -v
+      - name: Preflight root-opened host namespace FD before expensive compilation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 util-linux
+          sudo unshare --net --fork /bin/bash -c '
+            set -euo pipefail
+            test "$(id -u)" = 0
+            # Root opens PID 1's namespace, then drops all privileges.
+            exec 9</proc/1/ns/net
+            test "$(stat -Lc %d:%i /proc/self/ns/net)" != "$(stat -Lc %d:%i /proc/self/fd/9)"
+            ip link set lo up
+            exec /usr/bin/setpriv --bounding-set=-all --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
+              /usr/bin/env -i PATH=/usr/bin:/bin PYTHONPATH="$(dirname "$2")" \
+              /usr/bin/python3 -B -c "from isolated_network import require_isolated_network; require_isolated_network(host_netns_fd=9); print(\"KMJ_NETNS_WITNESS=PASS\")"
+          ' kmj "$(id -un)" "$PWD/kmj/isolated_network.py"
       - name: Compile locked Community executable
         run: |
           sudo apt-get update
@@ -39,6 +54,13 @@ jobs:
           test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
           sudo unshare --net --fork /bin/bash -c '
             set -euo pipefail
+            test "$(id -u)" = 0
+            # PID 1 stays in the host netns; open its nsfs descriptor before
+            # dropping to a non-root process so /proc restrictions cannot
+            # hide a valid independent namespace. Never pass a bare env flag.
+            exec 9</proc/1/ns/net
+            test "$(stat -Lc %d:%i /proc/self/ns/net)" != "$(stat -Lc %d:%i /proc/self/fd/9)"
             ip link set lo up
-            exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin /usr/bin/python3 -B "$2" "$3"
+            exec /usr/bin/setpriv --bounding-set=-all --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
+              /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -B "$2" "$3" --host-netns-fd 9
           ' kmj "$(id -un)" "$PWD/kmj/bootstrap-smoke.py" "$PWD/target/kmj-community/kmj-mail-engine"
