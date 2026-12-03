@@ -1,0 +1,66 @@
+name: KMJ disposable PostgreSQL two-account mail runtime
+on:
+  pull_request:
+    paths:
+      - 'kmj/postgres-mail-smoke.py'
+      - 'kmj/postgres-fixture-provision.py'
+      - 'kmj/fixture-tls.py'
+      - 'kmj/qualify-unified.py'
+      - 'kmj/qualify-jmap.py'
+      - 'kmj/native-restore-smoke.py'
+      - 'kmj/verify-native-export.py'
+      - 'kmj/test_native_export.py'
+      - 'kmj/isolated_network.py'
+      - '.github/workflows/kmj-postgres-mail-runtime.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/postgres-mail-smoke.py'
+      - 'kmj/postgres-fixture-provision.py'
+      - 'kmj/fixture-tls.py'
+      - 'kmj/qualify-unified.py'
+      - 'kmj/qualify-jmap.py'
+      - 'kmj/native-restore-smoke.py'
+      - 'kmj/verify-native-export.py'
+      - 'kmj/test_native_export.py'
+      - 'kmj/isolated_network.py'
+      - '.github/workflows/kmj-postgres-mail-runtime.yml'
+permissions:
+  contents: read
+concurrency:
+  group: kmj-postgres-mail-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  postgres-mail-runtime:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install public runner build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev pkg-config nasm iproute2 util-linux lz4 postgresql openssl
+      - name: Verify backup witness and Python syntax before compiling
+        run: |
+          python3 -B -m unittest discover -s kmj -p test_native_export.py -v
+          python3 -B -c "import ast,pathlib; [ast.parse(pathlib.Path('kmj/'+p).read_text()) for p in ('postgres-mail-smoke.py','postgres-fixture-provision.py','fixture-tls.py','native-restore-smoke.py','qualify-unified.py','qualify-jmap.py')]"
+      - name: Compile exact Community binary
+        run: |
+          rustup update stable
+          rustup default stable
+          bash kmj/build-community.sh
+      - name: Disposable PostgreSQL real SMTP IMAP JMAP qualification
+        run: |
+          test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
+          sudo /bin/bash -c 'set -euo pipefail; exec 9</proc/self/ns/net; exec /usr/bin/unshare --net --fork /bin/bash -c "$1" -- "${@:2}"' -- '
+            set -euo pipefail
+            test "$(id -u)" = 0
+            test "$(stat -Lc %d:%i /proc/self/ns/net)" != "$(stat -Lc %d:%i /proc/self/fd/9)"
+            ip link set lo up
+            exec /usr/bin/setpriv --bounding-set=-all --no-new-privs --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
+              /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -B "$2" "$3" --host-netns-fd 9
+          ' "$(id -un)" "$PWD/kmj/postgres-mail-smoke.py" "$PWD/target/kmj-community/kmj-mail-engine"
