@@ -88,10 +88,16 @@ def identity(domain_id, certificate_id):
             "defaultCertificateId": opaque(certificate_id), "maxConnections": 64}
 
 
+def inbound_auth(smtp_port):
+    """Model port-25 inbound semantics on one disposable high-port listener."""
+    return {"require": {"else": f"local_port != 25 && local_port != {port(smtp_port)}"}}
+
+
 def request(object_name, operation, args):
     allowed = {"Bootstrap": {"get", "set"}, "Domain": {"get", "query"},
                "Account": {"set"}, "NetworkListener": {"get", "set"},
-               "Certificate": {"set"}, "SystemSettings": {"get", "set"}}
+               "Certificate": {"set"}, "SystemSettings": {"get", "set"},
+               "MtaStageAuth": {"get", "set"}}
     need(operation in allowed.get(object_name, set()) and isinstance(args, dict))
     method = f"x:{object_name}/{operation}"
     return {"using": [CORE, REGISTRY], "methodCalls": [[method, args, "fixture"]]}
