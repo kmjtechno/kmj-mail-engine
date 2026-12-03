@@ -1,0 +1,33 @@
+name: KMJ native backup integrity contract
+on:
+  pull_request:
+    paths:
+      - 'kmj/verify-native-export.py'
+      - 'kmj/test_native_export.py'
+      - 'kmj/isolated_network.py'
+      - '.github/workflows/kmj-native-backup.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/verify-native-export.py'
+      - 'kmj/test_native_export.py'
+      - 'kmj/isolated_network.py'
+      - '.github/workflows/kmj-native-backup.yml'
+permissions:
+  contents: read
+jobs:
+  native-export-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Ensure distribution LZ4 command is installed
+        run: |
+          if ! test -x /usr/bin/lz4; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lz4
+          fi
+      - name: Verify synthetic archives, never import or access live data
+        run: python3 -B -m unittest discover -s kmj -p test_native_export.py -v
