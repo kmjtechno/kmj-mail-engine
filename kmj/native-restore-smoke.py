@@ -119,6 +119,24 @@ def postgres_fixture(root):
                         f"REVOKE CONNECT ON DATABASE {role} FROM PUBLIC;"]
             pg_command(psql, admin_env, root, "PG_DATABASES",
                        ("\n".join(sql) + "\n").encode("ascii"))
+            # Verify both real roles can authenticate to their own database,
+            # neither is a superuser, and cross-database CONNECT is denied.
+            for name, password in passwords.items():
+                role, other = "kmj_" + name, "kmj_" + ("target" if name == "source" else "source")
+                role_env = dict(env, PGPASSWORD=password, PGCONNECT_TIMEOUT="2")
+                base = [str(tools / "psql"), "-X", "-w", "-h", "127.0.0.1", "-p", str(port),
+                        "-U", role, "-v", "ON_ERROR_STOP=1", "-Atq"]
+                own = subprocess.run(base + ["-d", role, "-c",
+                    "SELECT CASE WHEN current_user = current_database() AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole THEN 'PASS' ELSE 'FAIL' END FROM pg_roles WHERE rolname = current_user"],
+                    env=role_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=5, check=False)
+                need(own.returncode == 0 and own.stdout.strip() == b"PASS", "PG_ROLE_ISOLATION")
+                cross = subprocess.run(base + ["-d", other, "-c", "SELECT 1"],
+                    env=role_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    timeout=5, check=False)
+                need(cross.returncode != 0 and b"permission denied for database" in cross.stderr,
+                     "PG_CROSS_DATABASE_DENIAL")
+            print("KMJ_POSTGRES_ROLE_ISOLATION=PASS", flush=True)
             yield port, passwords
         finally:
             if server is not None and server.poll() is None:
