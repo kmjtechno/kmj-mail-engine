@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Actual disposable RocksDB native export/import smoke; not mailbox restore proof."""
+"""Actual disposable PostgreSQL native export/import smoke; not mailbox restore proof."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import http.client
 import importlib.util
@@ -44,13 +45,104 @@ def preflight(fd):
         raise SmokeError("NAMESPACE_EVIDENCE") from None
 
 
-def config(root, name):
-    db = root / (name + "-db")
+def pg_binary_dir():
+    candidates = [p for p in Path("/usr/lib/postgresql").glob("*/bin")
+                  if p.parent.name.isdecimal() and all((p / n).is_file()
+                  for n in ("initdb", "postgres", "pg_ctl", "psql"))]
+    need(bool(candidates), "POSTGRES_BINARIES_REQUIRED")
+    return max(candidates, key=lambda p: int(p.parent.name))
+
+
+def pg_command(argv, env, root, stage, data=None):
+    with (root / (stage + ".log")).open("xb") as log:
+        try:
+            result = subprocess.run([str(x) for x in argv], cwd=root, env=env,
+                                    input=data, stdout=log, stderr=log,
+                                    timeout=60, check=False)
+        except subprocess.TimeoutExpired:
+            raise SmokeError(stage + "_TIMEOUT") from None
+    need(result.returncode == 0, stage + "_FAILED")
+
+
+@contextmanager
+def postgres_fixture(root):
+    """Fresh private cluster, distinct non-superuser roles, no system PG service."""
+    tools = pg_binary_dir()
+    data, sockets = root / "pgdata", root / "pgsocket"
+    sockets.mkdir(mode=0o700)
+    admin_password = secrets.token_urlsafe(32)
+    password_file = root / "pg-init-secret"
+    password_file.write_text(admin_password + "\n", encoding="ascii")
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root),
+           "LC_ALL": "C"}
+    try:
+        pg_command([tools / "initdb", "-D", data, "-U", "kmj_fixture_admin",
+                    "--pwfile", password_file, "--auth-local=scram-sha-256",
+                    "--auth-host=scram-sha-256", "--no-locale", "--encoding=UTF8"],
+                   env, root, "PG_INIT")
+    finally:
+        password_file.unlink()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    need(port >= 1024, "PG_HIGH_PORT")
+    server = None
+    with (root / "postgres.log").open("xb") as log:
+        try:
+            server = subprocess.Popen(
+                [str(tools / "postgres"), "-D", str(data),
+                 "-h", "127.0.0.1", "-p", str(port), "-k", str(sockets),
+                 "-c", "max_connections=32", "-c", "shared_buffers=32MB"],
+                env=env, cwd=root, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                start_new_session=True)
+            admin_env = dict(env, PGPASSWORD=admin_password, PGCONNECT_TIMEOUT="2")
+            psql = [tools / "psql", "-X", "-w", "-h", "127.0.0.1", "-p", str(port),
+                    "-U", "kmj_fixture_admin", "-d", "postgres",
+                    "-v", "ON_ERROR_STOP=1", "-q"]
+            deadline = time.monotonic() + 30
+            while True:
+                need(server.poll() is None, "PG_PROCESS_EXIT")
+                probe = subprocess.run([str(x) for x in psql] + ["-c", "SELECT 1"],
+                                       env=admin_env, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=5, check=False)
+                if probe.returncode == 0:
+                    break
+                need(time.monotonic() < deadline, "PG_LISTENER_TIMEOUT")
+                time.sleep(0.5)
+            passwords = {name: secrets.token_urlsafe(32) for name in ("source", "target")}
+            # All SQL identifiers are fixed and generated passwords are URL-safe.
+            sql = []
+            for name, password in passwords.items():
+                role = "kmj_" + name
+                sql += [f"CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '{password}';",
+                        f"CREATE DATABASE {role} OWNER {role} TEMPLATE template0;",
+                        f"REVOKE CONNECT ON DATABASE {role} FROM PUBLIC;"]
+            pg_command(psql, admin_env, root, "PG_DATABASES",
+                       ("\n".join(sql) + "\n").encode("ascii"))
+            yield port, passwords
+        finally:
+            if server is not None and server.poll() is None:
+                server.send_signal(signal.SIGINT)
+                try:
+                    server.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(server.pid, signal.SIGKILL)
+                    server.wait(timeout=5)
+                    raise SmokeError("PG_SHUTDOWN_TIMEOUT") from None
+                need(server.returncode == 0, "PG_SHUTDOWN_FAILED")
+
+
+def config(root, name, port, password):
+    need(name in ("source", "target"), "FIXTURE_DATABASE_REQUIRED")
     cfg = root / (name + ".json")
-    need(not db.exists() and not cfg.exists(), "FRESH_STORE_REQUIRED")
+    role = "kmj_" + name
     with cfg.open("x", encoding="utf-8") as f:
-        json.dump({"@type": "RocksDb", "path": str(db)}, f)
-    return cfg, db
+        json.dump({"@type": "PostgreSql", "host": "127.0.0.1", "port": port,
+                   "database": role, "authUsername": role,
+                   "authSecret": {"@type": "Value", "secret": password},
+                   "poolMaxConnections": 4, "useTls": False,
+                   "allowInvalidCerts": False}, f)
+    return cfg
 
 
 def stop(proc):
@@ -111,44 +203,42 @@ def run(binary, fd):
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     with tempfile.TemporaryDirectory(prefix="kmj-native-restore-") as tmp:
         root = Path(tmp)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        need(port >= 1024, "HIGH_PORT")
-        env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp,
-               "STALWART_HOSTNAME": "kmj-restore.test", "STALWART_RECOVERY_MODE": "1",
-               "STALWART_RECOVERY_MODE_BIND": "127.0.0.1", "STALWART_RECOVERY_MODE_PORT": str(port),
-               "STALWART_RECOVERY_ADMIN": "admin:" + secrets.token_urlsafe(32)}
-        source, source_db = config(root, "source")
-        recovery(binary, source, root, env, "SOURCE")
-        need(source_db.is_dir(), "SOURCE_DB_NOT_CREATED")
-        archive = root / "export"
-        archive.mkdir(mode=0o700)
-        cli(binary, source, root, env, "--export", archive, "EXPORT")
-        before = witness.inspect_export(archive)
-        # Recovery startup inserts actual registry defaults; an empty registry is not proof.
-        need(before["record_counts"]["s"] > 0, "SOURCE_REGISTRY_EMPTY")
-        target, target_db = config(root, "target")
-        need(not target_db.exists(), "TARGET_NOT_FRESH")
-        # IMPORTANT: import before the target is ever started.
-        cli(binary, target, root, env, "--import", archive, "IMPORT")
-        need(target_db.is_dir(), "TARGET_DB_NOT_CREATED")
-        restored = root / "reexport"
-        restored.mkdir(mode=0o700)
-        cli(binary, target, root, env, "--export", restored, "REEXPORT")
-        after = witness.inspect_export(restored)
-        need(before["schema_version"] == after["schema_version"], "RESTORE_SCHEMA_MISMATCH")
-        # Registry data and its indices, not system/node timestamps or telemetry.
-        for space in ("s", "b", "g"):
-            need(before["record_counts"][space] == after["record_counts"][space]
-                 and before["record_sha256"][space] == after["record_sha256"][space],
-                 "RESTORE_REGISTRY_MISMATCH")
-        recovery(binary, target, root, env, "TARGET")
-        return {"scope": "DISPOSABLE_ROCKSDB_RECOVERY_REGISTRY_ONLY",
-                "binary_sha256": digest, "native_export": "PASS",
-                "native_import": "PASS", "registry_equivalence": "PASS",
-                "restored_recovery_listener": "PASS", "mailbox_restore_verified": False,
-                "postgres_restore_verified": False, "production_ready": False}
+        with postgres_fixture(root) as (pg_port, passwords):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            need(port >= 1024, "HIGH_PORT")
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp,
+                   "STALWART_HOSTNAME": "kmj-restore.test", "STALWART_RECOVERY_MODE": "1",
+                   "STALWART_RECOVERY_MODE_BIND": "127.0.0.1", "STALWART_RECOVERY_MODE_PORT": str(port),
+                   "STALWART_RECOVERY_ADMIN": "admin:" + secrets.token_urlsafe(32)}
+            source = config(root, "source", pg_port, passwords["source"])
+            recovery(binary, source, root, env, "SOURCE")
+            archive = root / "export"
+            archive.mkdir(mode=0o700)
+            cli(binary, source, root, env, "--export", archive, "EXPORT")
+            before = witness.inspect_export(archive)
+            # Recovery startup inserts actual registry defaults; an empty registry is not proof.
+            need(before["record_counts"]["s"] > 0, "SOURCE_REGISTRY_EMPTY")
+            target = config(root, "target", pg_port, passwords["target"])
+            # IMPORTANT: import before the target is ever started.
+            cli(binary, target, root, env, "--import", archive, "IMPORT")
+            restored = root / "reexport"
+            restored.mkdir(mode=0o700)
+            cli(binary, target, root, env, "--export", restored, "REEXPORT")
+            after = witness.inspect_export(restored)
+            need(before["schema_version"] == after["schema_version"], "RESTORE_SCHEMA_MISMATCH")
+            # Registry data and its indices, not system/node timestamps or telemetry.
+            for space in ("s", "b", "g"):
+                need(before["record_counts"][space] == after["record_counts"][space]
+                     and before["record_sha256"][space] == after["record_sha256"][space],
+                     "RESTORE_REGISTRY_MISMATCH")
+            recovery(binary, target, root, env, "TARGET")
+            return {"scope": "DISPOSABLE_POSTGRESQL_RECOVERY_REGISTRY_ONLY",
+                    "binary_sha256": digest, "native_export": "PASS",
+                    "native_import": "PASS", "registry_equivalence": "PASS",
+                    "restored_recovery_listener": "PASS", "mailbox_restore_verified": False,
+                    "postgres_registry_restore": "PASS", "full_postgres_mailbox_restore_verified": False, "production_ready": False}
 
 
 def main():
