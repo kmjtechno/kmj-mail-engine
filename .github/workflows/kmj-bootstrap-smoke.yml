@@ -31,11 +31,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 util-linux
-          sudo unshare --net --fork /bin/bash -c '
+          sudo /bin/bash -c 'set -euo pipefail; exec 9</proc/self/ns/net; exec /usr/bin/unshare --net --fork /bin/bash -c "$1" -- "${@:2}"' -- '
             set -euo pipefail
             test "$(id -u)" = 0
-            # Root opens PID 1's namespace, then drops all privileges.
-            exec 9</proc/1/ns/net
+            # Root wrapper opened its own host netns FD9 BEFORE unshare.
+            # This avoids the protected /proc/1 namespace path entirely.
             test "$(stat -Lc %d:%i /proc/self/ns/net)" != "$(stat -Lc %d:%i /proc/self/fd/9)"
             ip link set lo up
             exec /usr/bin/setpriv --bounding-set=-all --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
@@ -52,13 +52,11 @@ jobs:
       - name: Execute disposable isolated bootstrap
         run: |
           test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
-          sudo unshare --net --fork /bin/bash -c '
+          sudo /bin/bash -c 'set -euo pipefail; exec 9</proc/self/ns/net; exec /usr/bin/unshare --net --fork /bin/bash -c "$1" -- "${@:2}"' -- '
             set -euo pipefail
             test "$(id -u)" = 0
-            # PID 1 stays in the host netns; open its nsfs descriptor before
-            # dropping to a non-root process so /proc restrictions cannot
-            # hide a valid independent namespace. Never pass a bare env flag.
-            exec 9</proc/1/ns/net
+            # Root wrapper opened the host netns FD9 before unshare;
+            # child must prove it differs, then drop caps and UID.
             test "$(stat -Lc %d:%i /proc/self/ns/net)" != "$(stat -Lc %d:%i /proc/self/fd/9)"
             ip link set lo up
             exec /usr/bin/setpriv --bounding-set=-all --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
