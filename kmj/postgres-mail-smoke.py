@@ -105,7 +105,7 @@ def one_item(result, stage):
     return rows[0]
 
 
-def run(binary, fd):
+def run(binary, fd, *, restore=None):
     native.preflight(fd)
     require_isolated_network(host_netns_fd=fd)
     binary = binary.resolve(strict=True)
@@ -201,10 +201,17 @@ def run(binary, fd):
                 need(jmap_result.get("smtp_to_jmap") == "PASS" and
                      jmap_result.get("cross_account_get_denial") == "PASS", "JMAP_QUALIFICATION")
                 print("KMJ_SMTP_JMAP=PASS", flush=True)
+                if restore is not None:
+                    expected = restore.capture(common, imap_port, fd)
+            recovery_result = {}
+            if restore is not None:
+                recovery_result = restore.rehearse(
+                    binary, cfg, root, env, normal, pg_port, passwords["target"],
+                    common, imap_port, jmap_port, fd, expected)
             return {"scope": "DISPOSABLE_POSTGRESQL_TWO_ACCOUNT_MAIL_ONLY",
                     "binary_sha256": digest, "postgres_bootstrap": "PASS",
                     "provisioning": "PASS", "imap": imap_result, "jmap": jmap_result,
-                    "mailbox_restore_verified": False, "production_ready": False}
+                    "mailbox_restore_verified": False, **recovery_result, "production_ready": False}
 
 
 def main():
