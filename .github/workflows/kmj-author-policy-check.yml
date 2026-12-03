@@ -7,6 +7,17 @@ permissions:
   issues: read
   pull-requests: read
 jobs:
+  policy-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise author policy and trusted reconciler with mocked API
+        run: node --test kmj/test-author-policy.cjs
   author-policy:
     runs-on: ubuntu-latest
     timeout-minutes: 5
