@@ -143,7 +143,7 @@ def verify_jmap(common, jmap_port, expected):
 
 
 def rehearse(binary, cfg, root, env, normal, pg_port, target_password,
-             common, imap_port, jmap_port, fd, captured):
+             common, imap_port, jmap_port, fd, captured, *, source_password=None):
     require_isolated_network(host_netns_fd=fd)
     expected, before_messages = captured
     archive, reexport = root / "mail-export", root / "mail-reexport"
