@@ -80,13 +80,15 @@ def bound_child():
 def inspect_file(directory_fd, name):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                  dir_fd=directory_fd)
-    with os.fdopen(fd, "rb") as source, tempfile.TemporaryFile() as decoded:
+    with os.fdopen(fd, "rb", buffering=0) as source, tempfile.TemporaryFile() as decoded:
         info = os.fstat(source.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                 and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
                 and 0 < info.st_size <= LIMIT, "UNSAFE_EXPORT_FILE")
         require(source.read(4) == b"\x04\x22\x4d\x18", "LZ4_MAGIC")
+        # subprocess inherits the kernel FD offset, not a Python buffer cursor.
         source.seek(0)
+        require(os.lseek(source.fileno(), 0, os.SEEK_CUR) == 0, "INPUT_OFFSET")
         result = subprocess.run([LZ4, "-d", "-c", "-"], stdin=source,
                                 stdout=decoded, stderr=subprocess.DEVNULL,
                                 env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
@@ -95,7 +97,7 @@ def inspect_file(directory_fd, name):
         after = os.fstat(source.fileno())
         require((info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
                 (after.st_size, after.st_mtime_ns, after.st_ctime_ns), "EXPORT_CHANGED")
-        require(decoded.tell() <= LIMIT, "DECODE_BOUND")
+        require(6 <= os.fstat(decoded.fileno()).st_size <= LIMIT, "DECODE_BOUND")
         decoded.seek(0)
         return records(decoded, name[-1])
 
