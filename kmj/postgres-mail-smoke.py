@@ -186,6 +186,18 @@ def run(binary, fd, *, restore=None):
                 need(auth_readback.get("require", {}).get("else") == auth["require"]["else"],
                      "INBOUND_AUTH_POLICY_MISMATCH")
                 print("KMJ_FIXTURE_INBOUND_AUTH_POLICY=PASS", flush=True)
+                # Search::default excludes Headers, but IMAP Message-ID uses
+                # the parsed header index. Configure before any mail is sent.
+                search = provision.search_settings()
+                changed_search = client.call("Search", "set", {"update": {settings_id: search}})
+                need(settings_id in (changed_search.get("updated") or {}), "FIXTURE_SEARCH_POLICY")
+                observed_search = one_item(client.call("Search", "get",
+                    {"ids": [settings_id], "properties": ["id", "indexEmail", "indexEmailFields"]}),
+                    "FIXTURE_SEARCH_READBACK")
+                need(observed_search.get("id") == settings_id
+                     and all(observed_search.get(k) == v for k, v in search.items()),
+                     "FIXTURE_SEARCH_POLICY_MISMATCH")
+                print("KMJ_FIXTURE_HEADER_INDEX=PASS", flush=True)
                 listeners = provision.listeners(smtp_port, imap_port, jmap_port)
                 ids = provision.created_ids(client.call("NetworkListener", "set",
                     {"create": listeners}), tuple(listeners))
