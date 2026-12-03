@@ -70,14 +70,16 @@ def inspect_mailboxes(common, imap_port, expected, *, mark=False):
         with client:
             need(client.login(user, password)[0] == "OK", "RESTORE_LOGIN")
             need(client.select("INBOX", readonly=not mark)[0] == "OK", "RESTORE_INBOX")
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + (30 if mark else 150)
             while True:
                 uids = imap.locate(client, expected[user]["message_id"])
                 if uids or time.monotonic() >= deadline:
                     break
                 time.sleep(1)
-            need(len(uids) == 1 and imap.locate(client, expected[other]["message_id"]) == [],
-                 "RESTORE_MAILBOX_ISOLATION")
+            need(bool(uids), "RESTORE_MESSAGE_INDEX_TIMEOUT")
+            need(len(uids) == 1, "RESTORE_DUPLICATE_MESSAGE")
+            need(imap.locate(client, expected[other]["message_id"]) == [],
+                 "RESTORE_CROSS_ACCOUNT_MESSAGE")
             uid = uids[0]
             if mark:
                 need(client.uid("STORE", uid, "+FLAGS.SILENT", "(\\Seen \\Flagged)")[0] == "OK",
@@ -157,13 +159,28 @@ def rehearse(binary, cfg, root, env, normal, pg_port, target_password,
     after = native.witness.inspect_export(reexport)
     archive_parity(before, after)
     print("KMJ_MAILBOX_NATIVE_ARCHIVE_PARITY=PASS", flush=True)
+    # Native archive intentionally excludes search subspaces. Queue the
+    # supported rebuild in recovery mode, then start normal task workers.
+    # This occurs after archive parity, so the maintenance task cannot alter
+    # the immutable comparison of source vs. imported archive.
+    require_isolated_network(host_netns_fd=fd)
+    with fixture.server(binary, target, root, env, "RESTORE_REINDEX_SCHEDULE",
+                        int(env["STALWART_RECOVERY_MODE_PORT"])):
+        recovery = fixture.RecoveryClient(int(env["STALWART_RECOVERY_MODE_PORT"]),
+            env["STALWART_RECOVERY_ADMIN"].split(":", 1)[1], fd)
+        task = fixture.provision.restore_reindex()
+        result = recovery.call("Task", "set", {"create": {"reindex": task}})
+        fixture.provision.created_ids(result, ("reindex",))
+    print("KMJ_RESTORE_REINDEX_SCHEDULED=PASS", flush=True)
     with fixture.server(binary, target, root, normal, "RESTORED_MAIL_RUNTIME", common["smtp_port"]):
         actual = inspect_mailboxes(common, imap_port, expected)
         need(actual == before_messages, "RESTORED_MAILBOX_BYTES_AND_FLAGS")
         verify_jmap(common, jmap_port, expected)
+    print("KMJ_RESTORE_SEARCH_REINDEX_VERIFIED=PASS", flush=True)
     print("KMJ_MAILBOX_ATTACHMENT_FLAGS_RESTORE=PASS", flush=True)
     return {"mailbox_restore_verified": True, "mailbox_restore_scope": "TWO_SYNTHETIC_INBOX_MESSAGES",
-            "native_mail_archive_parity": "PASS", "restored_raw_message_bytes": "PASS",
+            "native_mail_archive_parity": "PASS", "restored_search_reindex": "PASS",
+            "restored_raw_message_bytes": "PASS",
             "restored_attachment_bytes": "PASS", "restored_imap_flags": "PASS",
             "restored_jmap_account_isolation": "PASS", "postgres_native_dump_restore_verified": False}
 
