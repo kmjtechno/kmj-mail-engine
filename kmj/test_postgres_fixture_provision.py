@@ -33,6 +33,17 @@ class ProvisionTests(unittest.TestCase):
         self.assertTrue(all(x["roles"] == {"@type": "User"} for x in a.values()))
         self.assertNotEqual(a["alpha"]["credentials"], a["beta"]["credentials"])
 
+    def test_inbound_auth_is_scoped_to_one_high_port(self):
+        self.assertEqual(p.inbound_auth(2525),
+            {"require": {"else": "local_port != 25 && local_port != 2525"}})
+        for value in (25, 0, 65536, True, "2525"):
+            with self.assertRaises(ValueError):
+                p.inbound_auth(value)
+        self.assertEqual(p.request("MtaStageAuth", "set", {})["methodCalls"][0][0],
+                         "x:MtaStageAuth/set")
+        with self.assertRaises(ValueError):
+            p.request("MtaStageAuth", "destroy", {})
+
     def test_invalid_inputs(self):
         for fn, args in [(p.listeners, (2525,2525,28443)),
                          (p.listeners, (25,2993,28443)),
