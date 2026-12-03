@@ -1,4 +1,4 @@
-name: KMJ disposable native restore runtime
+name: KMJ disposable PostgreSQL native restore runtime
 on:
   pull_request:
     paths:
@@ -33,7 +33,7 @@ jobs:
       - name: Install public runner build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev pkg-config nasm iproute2 util-linux lz4
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev pkg-config nasm iproute2 util-linux lz4 postgresql
       - name: Verify backup witness and Python syntax before compiling
         run: |
           python3 -B -m unittest discover -s kmj -p test_native_export.py -v
@@ -43,7 +43,7 @@ jobs:
           rustup update stable
           rustup default stable
           bash kmj/build-community.sh
-      - name: Disposable actual native export and import
+      - name: Disposable PostgreSQL native export and import
         run: |
           test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
           sudo /bin/bash -c 'set -euo pipefail; exec 9</proc/self/ns/net; exec /usr/bin/unshare --net --fork /bin/bash -c "$1" -- "${@:2}"' -- '
