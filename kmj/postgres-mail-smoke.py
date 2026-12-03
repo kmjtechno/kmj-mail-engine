@@ -174,6 +174,18 @@ def run(binary, fd):
                 need(updated_settings.get("defaultCertificateId") == cert_id,
                      "SYSTEM_CERTIFICATE_READBACK")
                 print("KMJ_POSTGRES_SYSTEM_SETTINGS=PASS", flush=True)
+                # Native default requires SMTP auth on every non-25 port.
+                # Emulate inbound MTA behavior on ONLY this isolated high port;
+                # preserve default authenticated relay policy and other listeners.
+                auth = provision.inbound_auth(smtp_port)
+                changed_auth = client.call("MtaStageAuth", "set",
+                    {"update": {settings_id: auth}})
+                need(settings_id in (changed_auth.get("updated") or {}), "INBOUND_AUTH_POLICY")
+                auth_readback = one_item(client.call("MtaStageAuth", "get",
+                    {"ids": [settings_id], "properties": ["id", "require"]}), "INBOUND_AUTH_READBACK")
+                need(auth_readback.get("require", {}).get("else") == auth["require"]["else"],
+                     "INBOUND_AUTH_POLICY_MISMATCH")
+                print("KMJ_FIXTURE_INBOUND_AUTH_POLICY=PASS", flush=True)
                 listeners = provision.listeners(smtp_port, imap_port, jmap_port)
                 ids = provision.created_ids(client.call("NetworkListener", "set",
                     {"create": listeners}), tuple(listeners))
@@ -193,7 +205,16 @@ def run(binary, fd):
                 require_isolated_network(host_netns_fd=fd)
                 common = {"smtp_port": smtp_port, "alpha_password": alpha,
                           "beta_password": beta, "ca_file": str(tls_dir / "ca.pem")}
-                imap_result = imap.run(dict(common, imap_port=imap_port), host_netns_fd=fd)
+                try:
+                    imap_result = imap.run(dict(common, imap_port=imap_port), host_netns_fd=fd)
+                except Exception as exc:
+                    # Fixed exception category, never raw server text/credentials.
+                    kind = type(exc).__name__
+                    allowed = ("ValueError", "SMTPResponseException", "SMTPSenderRefused",
+                               "SMTPRecipientsRefused", "SMTPDataError", "SMTPServerDisconnected",
+                               "SSLCertVerificationError", "SSLError", "error", "abort",
+                               "TimeoutError", "ConnectionRefusedError")
+                    raise native.SmokeError("IMAP_SMTP_" + (kind if kind in allowed else "UNKNOWN")) from None
                 need(imap_result.get("smtp_to_imap") == "PASS" and
                      imap_result.get("unauthorized_relay") == "PASS", "IMAP_QUALIFICATION")
                 print("KMJ_SMTP_IMAP=PASS", flush=True)
