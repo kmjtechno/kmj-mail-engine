@@ -143,7 +143,14 @@ def check_mailbox(client, recipient, password, own, other):
             break
         time.sleep(1)
     if not uids:
-        raise ValueError("IMAP_MESSAGE_INDEX_TIMEOUT")
+        # Diagnostics only: never substitute SEARCH ALL for the required
+        # exact Message-ID query, and never print IDs or message contents.
+        status, data = client.uid("SEARCH", None, "ALL")
+        if status != "OK" or not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], bytes):
+            raise ValueError("IMAP_MESSAGE_INDEX_TIMEOUT")
+        if not data[0].strip():
+            raise ValueError("IMAP_INBOX_EMPTY_AFTER_DELIVERY")
+        raise ValueError("IMAP_INBOX_NONEMPTY_INDEX_TIMEOUT")
     if len(uids) != 1:
         raise ValueError("IMAP_DUPLICATE_MESSAGE")
     try:
@@ -198,7 +205,8 @@ def run(d, *, host_netns_fd=None):
                 stage = str(exc)
                 if stage in ("IMAP_NOOP", "IMAP_MESSAGE_INDEX_TIMEOUT", "IMAP_DUPLICATE_MESSAGE",
                              "IMAP_MESSAGE_CONTENT_MISMATCH", "IMAP_CROSS_ACCOUNT_MESSAGE",
-                             "IMAP_MESSAGE_ID_FORMAT"):
+                             "IMAP_MESSAGE_ID_FORMAT", "IMAP_INBOX_EMPTY_AFTER_DELIVERY",
+                             "IMAP_INBOX_NONEMPTY_INDEX_TIMEOUT"):
                     raise
                 raise ValueError("IMAP_MAILBOX_READBACK") from None
     return {"smtp_tls": "PASS", "unknown_recipient": "PASS", "unauthorized_relay": "PASS",
