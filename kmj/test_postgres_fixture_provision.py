@@ -33,6 +33,16 @@ class ProvisionTests(unittest.TestCase):
         self.assertTrue(all(x["roles"] == {"@type": "User"} for x in a.values()))
         self.assertNotEqual(a["alpha"]["credentials"], a["beta"]["credentials"])
 
+    def test_restore_reindex_is_supported_non_destructive_task(self):
+        task = p.restore_reindex()
+        self.assertEqual(task["@type"], "StoreMaintenance")
+        self.assertEqual(task["maintenanceType"], "reindexAccounts")
+        self.assertEqual(task["status"], {"@type": "Pending", "due": "2026-01-01T00:00:00Z"})
+        call = p.request("Task", "set", {"create": {"reindex": task}})
+        self.assertEqual(call["methodCalls"][0][0], "x:Task/set")
+        with self.assertRaises(ValueError):
+            p.request("Task", "destroy", {})
+
     def test_header_search_enabled_without_losing_default_fields(self):
         settings = p.search_settings()
         self.assertIs(settings["indexEmail"], True)
