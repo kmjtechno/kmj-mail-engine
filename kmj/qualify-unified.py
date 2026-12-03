@@ -79,7 +79,13 @@ def rejected(smtp, address):
 
 
 def locate(client, message_id):
-    status, data = client.uid("SEARCH", None, "HEADER", "Message-ID", '"'+message_id+'"')
+    # The native index stores parsed Message-ID tokens, and IMAP HEADER
+    # uses an exact KeyValueMatch::Equals for this field. Strip RFC 5322
+    # angle brackets for the index query, but keep the original wire header
+    # for the subsequent exact message/recipient/body verification.
+    if not isinstance(message_id, str) or re.fullmatch(r"<[A-Za-z0-9._-]+@example\.test>", message_id) is None:
+        raise ValueError("IMAP_MESSAGE_ID_FORMAT")
+    status, data = client.uid("SEARCH", None, "HEADER", "Message-ID", '"' + message_id[1:-1] + '"')
     require(status == "OK" and isinstance(data, list) and len(data) == 1 and isinstance(data[0], bytes))
     uids = data[0].split()
     require(all(re.fullmatch(rb"[1-9][0-9]*", uid) for uid in uids))
@@ -126,16 +132,26 @@ def check_mailbox(client, recipient, password, own, other):
     require(client.login(recipient, password)[0] == "OK")
     require(client.select("INBOX", readonly=True)[0] == "OK")
     marker, message_id, _ = own
-    deadline = time.monotonic() + 20
+    # Delivery and asynchronous header indexing have separate completion
+    # points. Wait within a bounded acceptance window without resending mail.
+    deadline = time.monotonic() + 60
     while True:
-        require(client.noop()[0] == "OK")
+        if client.noop()[0] != "OK":
+            raise ValueError("IMAP_NOOP")
         uids = locate(client, message_id)
         if uids or time.monotonic() >= deadline:
             break
         time.sleep(1)
-    require(len(uids) == 1)
-    check_message(client, uids[0], marker, message_id, recipient)
-    require(locate(client, other[1]) == [])
+    if not uids:
+        raise ValueError("IMAP_MESSAGE_INDEX_TIMEOUT")
+    if len(uids) != 1:
+        raise ValueError("IMAP_DUPLICATE_MESSAGE")
+    try:
+        check_message(client, uids[0], marker, message_id, recipient)
+    except ValueError:
+        raise ValueError("IMAP_MESSAGE_CONTENT_MISMATCH") from None
+    if locate(client, other[1]) != []:
+        raise ValueError("IMAP_CROSS_ACCOUNT_MESSAGE")
 
 
 def run(d, *, host_netns_fd=None):
@@ -178,7 +194,12 @@ def run(d, *, host_netns_fd=None):
         with imaplib.IMAP4_SSL("127.0.0.1", d["imap_port"], ssl_context=ctx, timeout=10) as client:
             try:
                 check_mailbox(client, recipient, password, own, other)
-            except ValueError:
+            except ValueError as exc:
+                stage = str(exc)
+                if stage in ("IMAP_NOOP", "IMAP_MESSAGE_INDEX_TIMEOUT", "IMAP_DUPLICATE_MESSAGE",
+                             "IMAP_MESSAGE_CONTENT_MISMATCH", "IMAP_CROSS_ACCOUNT_MESSAGE",
+                             "IMAP_MESSAGE_ID_FORMAT"):
+                    raise
                 raise ValueError("IMAP_MAILBOX_READBACK") from None
     return {"smtp_tls": "PASS", "unknown_recipient": "PASS", "unauthorized_relay": "PASS",
             "smtp_to_imap": "PASS", "recipient_identity": "PASS",
