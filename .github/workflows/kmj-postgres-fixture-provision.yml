@@ -1,0 +1,25 @@
+name: KMJ PostgreSQL fixture provisioning contract
+on:
+  pull_request:
+    paths:
+      - 'kmj/postgres-fixture-provision.py'
+      - 'kmj/test_postgres_fixture_provision.py'
+      - '.github/workflows/kmj-postgres-fixture-provision.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/postgres-fixture-provision.py'
+      - 'kmj/test_postgres_fixture_provision.py'
+      - '.github/workflows/kmj-postgres-fixture-provision.yml'
+permissions:
+  contents: read
+jobs:
+  postgres-fixture-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: python3 -B -m unittest discover -s kmj -p test_postgres_fixture_provision.py -v
