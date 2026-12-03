@@ -155,11 +155,25 @@ def run(binary, fd):
                     {"create": {"fixture": cert}}), ("fixture",))["fixture"]
                 provision.created_ids(client.call("Account", "set",
                     {"create": provision.accounts(domain_id, alpha, beta)}), ("alpha", "beta"))
-                settings_id = provision.opaque(one_item(client.call("SystemSettings", "get",
-                    {"properties": ["id"]}), "SYSTEM_SINGLETON").get("id"))
+                # Bootstrap/get returns the native singleton Id. Generic registry
+                # get without ids queries the index, which can omit singleton rows.
+                settings_id = bootstrap_id
+                observed_settings = one_item(client.call("SystemSettings", "get",
+                    {"ids": [settings_id], "properties": ["id", "defaultHostname", "defaultDomainId"]}),
+                    "SYSTEM_SINGLETON")
+                need(observed_settings.get("id") == settings_id
+                     and observed_settings.get("defaultHostname") == provision.HOST
+                     and observed_settings.get("defaultDomainId") == domain_id,
+                     "SYSTEM_BOOTSTRAP_READBACK")
                 update = client.call("SystemSettings", "set", {"update": {
                     settings_id: provision.identity(domain_id, cert_id)}})
                 need(settings_id in (update.get("updated") or {}), "SYSTEM_NOT_APPLIED")
+                updated_settings = one_item(client.call("SystemSettings", "get",
+                    {"ids": [settings_id], "properties": ["id", "defaultCertificateId"]}),
+                    "SYSTEM_UPDATED_READBACK")
+                need(updated_settings.get("defaultCertificateId") == cert_id,
+                     "SYSTEM_CERTIFICATE_READBACK")
+                print("KMJ_POSTGRES_SYSTEM_SETTINGS=PASS", flush=True)
                 listeners = provision.listeners(smtp_port, imap_port, jmap_port)
                 ids = provision.created_ids(client.call("NetworkListener", "set",
                     {"create": listeners}), tuple(listeners))
