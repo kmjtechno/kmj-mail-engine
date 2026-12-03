@@ -10,6 +10,8 @@ From an unprivileged development account in a disposable checkout, run `bash kmj
 
 ## Release gates
 
+The measured security, reliability, deliverability, recovery, customer-experience and zero-cost Community acceptance plan is maintained in [Enterprise-quality engineering gates](ENTERPRISE-QUALITY-GATES.md). **Enterprise-quality is a target**, not a claim that restricted upstream Enterprise features are licensed or production-ready.
+
 - Record upstream commit, exact downstream source and dependency lock hashes; review every upstream update and security advisory.
 - Review AGPL-3.0-only and SEL boundaries and dependency licenses; preserve all notices and offer corresponding source to network users of modified AGPL engine. No enterprise-only feature bypass. Product-specific frontend communicates over standard protocols.
 - Reproducible build evidence, software bill of materials, vulnerability review, artifact hashes and owner-authorized signing.
