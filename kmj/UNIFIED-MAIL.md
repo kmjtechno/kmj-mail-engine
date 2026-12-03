@@ -58,3 +58,32 @@ that fixture. The combined runner always reports
 Independent exact-binary provenance, PostgreSQL/blob storage restore,
 external delivery, DNS and explicit owner-authorized release remain separate
 mandatory gates. Offline test: `python3 -B -m unittest discover -s kmj -p test_qualify_all.py -v`.
+
+## Disposable Community account plan - source-only candidate (03122026 IST)
+
+The optional kmj/fixture-plan.py creates an owner-mode private Stalwart CLI
+NDJSON plan for a synthetic test domain and two random accounts. It does not
+create or modify a server and does not write real credentials into Git.
+
+It refuses root execution and requires a distinct non-root, loopback-only Linux
+network namespace before writing any files. It creates a new 0700 private
+temporary directory containing a 0600 account plan with freshly generated
+random alpha/beta passwords. It emits only the path and digest, not passwords.
+The plan contains Domain and Account upserts and a SystemSettings update, never
+destroy, reconcile, DNS automation or certificate acquisition.
+
+The plan alone is NOT a runnable mail fixture. In particular it does not
+define safe loopback-only SMTP/IMAP/JMAP listeners or TLS certificates, and
+it must NOT be applied to a live or reachable server. Before any use, a
+separately approved fixture operator must set up a disposable datastore,
+loopback-only high port listeners, private CA and correct TLS with 127.0.0.1
+IP SAN, and validate a complete configuration in isolated recovery mode.
+Stalwart's recovery-mode CLI apply supports a parse-only dry-run but the
+runtime configuration and full two-account protocol evidence are still
+unverified. Never restart an unqualified plan into the default wildcard/low
+ports, import production secrets or use production storage.
+
+Offline tests: python3 -B -m unittest discover -s kmj -p test_fixture_plan.py -v
+The script always reports cli_apply_performed=false,
+mailbox_delivery_verified=false and production_ready=false. Remove the private
+test directory securely after the disposable acceptance exercise.
