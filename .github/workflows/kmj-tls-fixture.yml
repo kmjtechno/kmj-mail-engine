@@ -1,0 +1,27 @@
+name: KMJ disposable TLS fixture contract
+on:
+  pull_request:
+    paths:
+      - 'kmj/fixture-tls.py'
+      - 'kmj/test_fixture_tls.py'
+      - 'kmj/isolated_network.py'
+      - '.github/workflows/kmj-tls-fixture.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/fixture-tls.py'
+      - 'kmj/test_fixture_tls.py'
+      - 'kmj/isolated_network.py'
+      - '.github/workflows/kmj-tls-fixture.yml'
+permissions:
+  contents: read
+jobs:
+  tls-fixture-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify real synthetic certificates without starting any service
+        run: python3 -B -m unittest discover -s kmj -p test_fixture_tls.py -v
