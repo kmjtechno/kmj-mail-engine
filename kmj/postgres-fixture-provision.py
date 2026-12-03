@@ -100,11 +100,17 @@ def search_settings():
                                   "body", "attachment", "headers")}}
 
 
+def restore_reindex():
+    """Native archive omits the derived search index; queue its rebuild on restored fixture."""
+    return {"@type": "StoreMaintenance", "maintenanceType": "reindexAccounts",
+            "status": {"@type": "Pending", "due": "2026-01-01T00:00:00Z"}}
+
+
 def request(object_name, operation, args):
     allowed = {"Bootstrap": {"get", "set"}, "Domain": {"get", "query"},
                "Account": {"set"}, "NetworkListener": {"get", "set"},
                "Certificate": {"set"}, "SystemSettings": {"get", "set"},
-               "MtaStageAuth": {"get", "set"}, "Search": {"get", "set"}}
+               "MtaStageAuth": {"get", "set"}, "Search": {"get", "set"}, "Task": {"set", "get"}}
     need(operation in allowed.get(object_name, set()) and isinstance(args, dict))
     method = f"x:{object_name}/{operation}"
     return {"using": [CORE, REGISTRY], "methodCalls": [[method, args, "fixture"]]}
