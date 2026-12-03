@@ -1,0 +1,61 @@
+name: KMJ author policy check
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+jobs:
+  author-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const normalize = s => String(s || '').toLowerCase();
+            const allowedFile = await github.rest.repos.getContent({
+              owner, repo, path: '.github/allowed-pr-authors.txt',
+              ref: context.payload.pull_request.base.sha,
+            });
+            if (allowedFile.data.type !== 'file' || allowedFile.data.encoding !== 'base64')
+              throw new Error('Invalid trusted author policy file');
+            const allowed = new Set(Buffer.from(allowedFile.data.content, 'base64')
+              .toString('utf8').split(/\r?\n/).map(s => s.trim())
+              .filter(s => s && !s.startsWith('#')).map(normalize));
+            if (!allowed.size) throw new Error('Empty author policy; maintainer review required');
+            async function collaborator(login) {
+              if (!login) throw new Error('Missing actor identity');
+              try {
+                const {data} = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner, repo, username: login
+                });
+                return ['admin','write','maintain'].includes(data.permission);
+              } catch (err) {
+                // An unavailable permission API is not proof of non-membership.
+                throw new Error('Collaborator permission lookup failed: ' + err.status);
+              }
+            }
+            async function permitted(pr) {
+              const login = pr.user?.login;
+              if (!login) throw new Error('Missing PR author');
+              if ((pr.user.type === 'Bot' && login.endsWith('[bot]')) ||
+                  allowed.has(normalize(login)) || await collaborator(login)) return true;
+              // Preserve a maintainer's explicit reopen decision, including later updates.
+              const events = await github.paginate(github.rest.issues.listEvents, {
+                owner, repo, issue_number: pr.number, per_page: 100,
+              });
+              const reopened = events.filter(e => e.event === 'reopened').at(-1);
+              if (reopened) {
+                if (!reopened.actor?.login) throw new Error('Missing reopen actor');
+                if (await collaborator(reopened.actor.login)) return true;
+              }
+              return false;
+            }
+            const pr = context.payload.pull_request;
+            if (!pr || pr.base.repo.full_name !== 'kmjtechno/kmj-mail-engine')
+              throw new Error('Unexpected base repository');
+            if (!await permitted(pr)) core.setFailed('Author policy denies this PR; maintainer review required');
+            else core.info('Author policy PASS');
