@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import threading
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("smoke", Path(__file__).with_name("bootstrap-smoke.py"))
 smoke = importlib.util.module_from_spec(spec)
@@ -52,6 +53,17 @@ class HttpHelperTests(unittest.TestCase):
     def test_response_bound(self):
         with self.assertRaisesRegex(smoke.SmokeFailure, "HTTP_RESPONSE_BOUND"):
             smoke.http_get(self.port, "/oversized")
+
+    def test_rejects_host_netns_before_binary_or_http(self):
+        with patch.object(smoke.os, "geteuid", return_value=1000), \
+                patch.object(smoke, "require_isolated_network", side_effect=ValueError("host netns")) as guard, \
+                patch.object(smoke.subprocess, "Popen") as spawn, \
+                patch.object(smoke, "http_get") as request:
+            with self.assertRaisesRegex(smoke.SmokeFailure, "NETWORK_NAMESPACE"):
+                smoke.run(Path("/absent-kmj-test-binary"))
+            guard.assert_called_once_with()
+            spawn.assert_not_called()
+            request.assert_not_called()
 
 
 if __name__ == "__main__":
