@@ -214,7 +214,12 @@ def run(binary, fd, *, restore=None):
                                "SMTPRecipientsRefused", "SMTPDataError", "SMTPServerDisconnected",
                                "SSLCertVerificationError", "SSLError", "error", "abort",
                                "TimeoutError", "ConnectionRefusedError")
-                    raise native.SmokeError("IMAP_SMTP_" + (kind if kind in allowed else "UNKNOWN")) from None
+                    stages = ("SMTP_EHLO", "SMTP_STARTTLS", "SMTP_TLS_EHLO",
+                              "SMTP_UNKNOWN_RECIPIENT_DENIAL", "SMTP_RELAY_DENIAL",
+                              "SMTP_DELIVERY_REFUSAL", "IMAP_CROSS_CREDENTIAL_DENIAL",
+                              "IMAP_MAILBOX_READBACK")
+                    stage = str(exc) if kind == "ValueError" and str(exc) in stages else kind
+                    raise native.SmokeError("IMAP_SMTP_" + (stage if stage in allowed + stages else "UNKNOWN")) from None
                 need(imap_result.get("smtp_to_imap") == "PASS" and
                      imap_result.get("unauthorized_relay") == "PASS", "IMAP_QUALIFICATION")
                 print("KMJ_SMTP_IMAP=PASS", flush=True)
