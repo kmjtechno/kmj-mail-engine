@@ -126,6 +126,20 @@ class QualificationContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             q.check_message(c, b"1", "wrong marker", message_id, q.SECONDARY)
 
+    def test_timeout_diagnostics_never_accept_search_all(self):
+        own, other = q.witness(q.PRIMARY), q.witness(q.SECONDARY)
+        for rows, stage in [(b"", "IMAP_INBOX_EMPTY_AFTER_DELIVERY"),
+                            (b"1", "IMAP_INBOX_NONEMPTY_INDEX_TIMEOUT")]:
+            c = Mock()
+            c.login.return_value = ("OK", [b"ok"])
+            c.select.return_value = ("OK", [b"0"])
+            c.noop.return_value = ("OK", [b"ok"])
+            c.uid.side_effect = [("OK", [b""]), ("OK", [rows])]
+            with patch.object(q.time, "monotonic", side_effect=[0, 61]):
+                with self.assertRaisesRegex(ValueError, stage):
+                    q.check_mailbox(c, q.PRIMARY, "test-password", own, other)
+            c.uid.assert_called_with("SEARCH", None, "ALL")
+
     def test_mailbox_rejects_cross_account_message(self):
         own = q.witness(q.PRIMARY)
         other = q.witness(q.SECONDARY)
