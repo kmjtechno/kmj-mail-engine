@@ -58,6 +58,36 @@ class NetworkNamespaceContract(unittest.TestCase):
                 patch.object(guard.Path, "read_text", read):
             guard.require_isolated_network()
 
+    def test_inherited_nsfs_host_witness_accepts_only_distinct_netns(self):
+        fixture = {
+            "/proc/net/dev": DEV,
+            "/proc/net/route": V4,
+            "/proc/net/ipv6_route": "",
+        }
+
+        def read(path, encoding=None):
+            return fixture[str(path)]
+
+        host = SimpleNamespace(st_dev=4, st_ino=100)
+        with patch.object(guard.sys, "platform", "linux"), \
+                patch.object(guard.os, "geteuid", return_value=1000), \
+                patch.object(guard.os, "stat", return_value=SimpleNamespace(st_dev=4, st_ino=200)), \
+                patch.object(guard.os, "fstat", return_value=host), \
+                patch.object(guard.os, "readlink", return_value="net:[100]"), \
+                patch.object(guard.Path, "read_text", read):
+            guard.require_isolated_network(host_netns_fd=9)
+            self.assertEqual(guard.os.stat.call_count, 1)
+            with patch.object(guard.os, "fstat", return_value=SimpleNamespace(st_dev=4, st_ino=200)), \
+                    patch.object(guard.os, "readlink", return_value="net:[200]"):
+                with self.assertRaises(ValueError):
+                    guard.require_isolated_network(host_netns_fd=9)
+            with patch.object(guard.os, "readlink", return_value="/tmp/forged"):
+                with self.assertRaises(ValueError):
+                    guard.require_isolated_network(host_netns_fd=9)
+            for bad_fd in (0, -1, 100, "9", True):
+                with self.assertRaises(ValueError):
+                    guard.require_isolated_network(host_netns_fd=bad_fd)
+
     def test_bad_proc_or_root_never_bypass(self):
         with patch.object(guard.os, "geteuid", return_value=0):
             with self.assertRaises(ValueError):

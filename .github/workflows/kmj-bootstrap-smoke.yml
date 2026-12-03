@@ -1,0 +1,64 @@
+name: KMJ isolated Community bootstrap smoke
+on:
+  pull_request:
+    paths:
+      - 'kmj/bootstrap-smoke.py'
+      - 'kmj/test_bootstrap_smoke.py'
+      - 'kmj/isolated_network.py'
+      - 'kmj/test_isolated_network.py'
+      - '.github/workflows/kmj-bootstrap-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kmj-bootstrap-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  isolated-runtime:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify actual loopback HTTP helper before compilation
+        run: python3 -B -m unittest discover -s kmj -p test_bootstrap_smoke.py -v
+      - name: Verify isolated namespace contract
+        run: python3 -B -m unittest discover -s kmj -p test_isolated_network.py -v
+      - name: Preflight root-opened host namespace FD before expensive compilation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 util-linux
+          sudo /bin/bash -c 'set -euo pipefail; exec 9</proc/self/ns/net; exec /usr/bin/unshare --net --fork /bin/bash -c "$1" -- "${@:2}"' -- '
+            set -euo pipefail
+            test "$(id -u)" = 0
+            # Root wrapper opened its own host netns FD9 BEFORE unshare.
+            # This avoids the protected /proc/1 namespace path entirely.
+            test "$(stat -Lc %d:%i /proc/self/ns/net)" != "$(stat -Lc %d:%i /proc/self/fd/9)"
+            ip link set lo up
+            exec /usr/bin/setpriv --bounding-set=-all --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
+              /usr/bin/env -i PATH=/usr/bin:/bin PYTHONPATH="$(dirname "$2")" \
+              /usr/bin/python3 -B -c "from isolated_network import require_isolated_network; require_isolated_network(host_netns_fd=9); print(\"KMJ_NETNS_WITNESS=PASS\")"
+          ' "$(id -un)" "$PWD/kmj/isolated_network.py"
+      - name: Compile locked Community executable
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev pkg-config nasm iproute2 util-linux
+          rustup update stable
+          rustup default stable
+          bash kmj/build-community.sh
+      - name: Execute disposable isolated bootstrap
+        run: |
+          test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
+          sudo /bin/bash -c 'set -euo pipefail; exec 9</proc/self/ns/net; exec /usr/bin/unshare --net --fork /bin/bash -c "$1" -- "${@:2}"' -- '
+            set -euo pipefail
+            test "$(id -u)" = 0
+            # Root wrapper opened the host netns FD9 before unshare;
+            # child must prove it differs, then drop caps and UID.
+            test "$(stat -Lc %d:%i /proc/self/ns/net)" != "$(stat -Lc %d:%i /proc/self/fd/9)"
+            ip link set lo up
+            exec /usr/bin/setpriv --bounding-set=-all --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
+              /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -B "$2" "$3" --host-netns-fd 9
+          ' "$(id -un)" "$PWD/kmj/bootstrap-smoke.py" "$PWD/target/kmj-community/kmj-mail-engine"
