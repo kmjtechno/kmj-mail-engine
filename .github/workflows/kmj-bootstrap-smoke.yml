@@ -41,7 +41,7 @@ jobs:
             exec /usr/bin/setpriv --bounding-set=-all --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
               /usr/bin/env -i PATH=/usr/bin:/bin PYTHONPATH="$(dirname "$2")" \
               /usr/bin/python3 -B -c "from isolated_network import require_isolated_network; require_isolated_network(host_netns_fd=9); print(\"KMJ_NETNS_WITNESS=PASS\")"
-          ' kmj "$(id -un)" "$PWD/kmj/isolated_network.py"
+          ' "$(id -un)" "$PWD/kmj/isolated_network.py"
       - name: Compile locked Community executable
         run: |
           sudo apt-get update
@@ -61,4 +61,4 @@ jobs:
             ip link set lo up
             exec /usr/bin/setpriv --bounding-set=-all --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
               /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -B "$2" "$3" --host-netns-fd 9
-          ' kmj "$(id -un)" "$PWD/kmj/bootstrap-smoke.py" "$PWD/target/kmj-community/kmj-mail-engine"
+          ' "$(id -un)" "$PWD/kmj/bootstrap-smoke.py" "$PWD/target/kmj-community/kmj-mail-engine"
