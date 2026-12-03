@@ -150,21 +150,36 @@ def run(d, *, host_netns_fd=None):
     a, b = witness(PRIMARY), witness(SECONDARY)
     # Literal loopback only. Fixture TLS certificate must contain IP SAN 127.0.0.1.
     with smtplib.SMTP("127.0.0.1", d["smtp_port"], timeout=10) as smtp:
-        require(smtp.ehlo()[0] == 250)
-        require(smtp.starttls(context=ctx)[0] == 220)
-        require(smtp.ehlo()[0] == 250)
-        rejected(smtp, UNKNOWN)
-        rejected(smtp, RELAY)
-        require(not smtp.sendmail(SENDER, [PRIMARY], a[2]))
-        require(not smtp.sendmail(SENDER, [SECONDARY], b[2]))
+        if smtp.ehlo()[0] != 250:
+            raise ValueError("SMTP_EHLO")
+        if smtp.starttls(context=ctx)[0] != 220:
+            raise ValueError("SMTP_STARTTLS")
+        if smtp.ehlo()[0] != 250:
+            raise ValueError("SMTP_TLS_EHLO")
+        try:
+            rejected(smtp, UNKNOWN)
+        except ValueError:
+            raise ValueError("SMTP_UNKNOWN_RECIPIENT_DENIAL") from None
+        try:
+            rejected(smtp, RELAY)
+        except ValueError:
+            raise ValueError("SMTP_RELAY_DENIAL") from None
+        if smtp.sendmail(SENDER, [PRIMARY], a[2]) or smtp.sendmail(SENDER, [SECONDARY], b[2]):
+            raise ValueError("SMTP_DELIVERY_REFUSAL")
     for recipient, password, other_password, own, other in (
         (PRIMARY, d["alpha_password"], d["beta_password"], a, b),
         (SECONDARY, d["beta_password"], d["alpha_password"], b, a),
     ):
         with imaplib.IMAP4_SSL("127.0.0.1", d["imap_port"], ssl_context=ctx, timeout=10) as client:
-            deny_cross_credentials(client, recipient, other_password)
+            try:
+                deny_cross_credentials(client, recipient, other_password)
+            except ValueError:
+                raise ValueError("IMAP_CROSS_CREDENTIAL_DENIAL") from None
         with imaplib.IMAP4_SSL("127.0.0.1", d["imap_port"], ssl_context=ctx, timeout=10) as client:
-            check_mailbox(client, recipient, password, own, other)
+            try:
+                check_mailbox(client, recipient, password, own, other)
+            except ValueError:
+                raise ValueError("IMAP_MAILBOX_READBACK") from None
     return {"smtp_tls": "PASS", "unknown_recipient": "PASS", "unauthorized_relay": "PASS",
             "smtp_to_imap": "PASS", "recipient_identity": "PASS",
             "two_account_delivery": "PASS", "cross_account_inbox_absence": "PASS",
