@@ -163,11 +163,14 @@ def deny_cross_account(client, other_aid, other_id):
     require(not any(k in data for k in ("list", "ids", "notFound")))
 
 
-def run(d):
+def run(d, *, host_netns_fd=None):
     require(os.geteuid() != 0)
     # Prove a different Linux netns and loopback-only routing before any TLS,
     # SMTP, IMAP, JMAP or fixture mailbox traffic.
-    require_isolated_network()
+    if host_netns_fd is None:
+        require_isolated_network()
+    else:
+        require_isolated_network(host_netns_fd=host_netns_fd)
     ctx = ssl.create_default_context(cafile=d["ca_file"])
     # Only synthetic recipients and literal loopback, never discovered URLs.
     subjects, msg_ids = {}, {}
