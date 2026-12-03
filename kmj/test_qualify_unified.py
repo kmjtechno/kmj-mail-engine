@@ -89,6 +89,11 @@ class QualificationContract(unittest.TestCase):
         c = Mock()
         c.uid.return_value = ("OK", [b"1 2"])
         self.assertEqual(q.locate(c, "<fixture@example.test>"), [b"1", b"2"])
+        c.uid.assert_called_once_with("SEARCH", None, "HEADER", "Message-ID", '"fixture@example.test"')
+        for invalid in ("fixture@example.test", "<fixture@other.test>", "<bad quote@example.test>", "<x@example.test> extra"):
+            with self.assertRaisesRegex(ValueError, "IMAP_MESSAGE_ID_FORMAT"):
+                q.locate(c, invalid)
+        self.assertEqual(c.uid.call_count, 1)
         for result in [("NO", [b""]), ("OK", [b"bad"]), ("OK", [None])]:
             c.uid.return_value = result
             with self.assertRaises(ValueError):
