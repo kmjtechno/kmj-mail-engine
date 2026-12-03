@@ -43,16 +43,30 @@ def isolated_snapshot(netns, init_netns, devices, ipv4_routes, ipv6_routes):
     return True
 
 
-def require_isolated_network():
-    """Reject root, host network namespace, non-loopback routes or IO failure.
+def require_isolated_network(*, host_netns_fd=None):
+    """Reject root, host netns, non-loopback routes and unreadable evidence.
 
-    Read only Linux /proc. Network access must not start before this call.
+    Default: compare with /proc/1/ns/net. A non-root process can be denied
+    access to PID 1's namespace even inside a valid new network namespace.
+    For a trusted root-run fixture launcher ONLY, host_netns_fd is an already
+    opened read-only namespace descriptor inherited while privileges drop.
+    It must originate from the original network namespace, opened by the
+    trusted launcher BEFORE unshare and privilege drop. No untrusted environment override exists.
     """
     if sys.platform != "linux" or os.geteuid() == 0:
         raise ValueError("isolated network namespace required")
     try:
         own = os.stat("/proc/self/ns/net")
-        init = os.stat("/proc/1/ns/net")
+        if host_netns_fd is None:
+            init = os.stat("/proc/1/ns/net")
+        else:
+            # A caller-supplied regular file or a descriptor for this same
+            # namespace is not proof. Validate the Linux nsfs descriptor.
+            if type(host_netns_fd) is not int or not 3 <= host_netns_fd <= 63:
+                raise ValueError("invalid namespace witness descriptor")
+            init = os.fstat(host_netns_fd)
+            if os.readlink(f"/proc/self/fd/{host_netns_fd}") != f"net:[{init.st_ino}]":
+                raise ValueError("invalid namespace witness type")
         netns = (own.st_dev, own.st_ino)
         init_netns = (init.st_dev, init.st_ino)
         devices = Path("/proc/net/dev").read_text(encoding="ascii")
