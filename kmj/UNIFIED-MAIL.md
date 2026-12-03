@@ -26,7 +26,7 @@ Merged main pushes also execute the Community build and offline contracts on the
 
 ## Unified synthetic two-account qualification runner (03122026 IST)
 
-The optional \`kmj/qualify-all.py\` executes both existing live-protocol
+The optional `kmj/qualify-all.py` executes both existing live-protocol
 qualifiers against **the same independently provisioned disposable Community
 instance**. It is not a fixture provisioner and never authorizes live mail.
 
@@ -49,12 +49,12 @@ protocol result without echoing credentials or raw server output.
 
 Inside the **already isolated** network namespace, run:
 
-\`python3 -B kmj/qualify-all.py --imap-fixture /private/imap.json --jmap-fixture /private/jmap.json --confirm DISPOSABLE_KMJ_TEST_ACCOUNTS_ONLY\`
+`python3 -B kmj/qualify-all.py --imap-fixture /private/imap.json --jmap-fixture /private/jmap.json --confirm DISPOSABLE_KMJ_TEST_ACCOUNTS_ONLY`
 
 A successful result is **only** evidence of the two synthetic protocols in
 that fixture. The combined runner always reports
-\`candidate_binary_provenance_verified=false\`,
-\`storage_restore_verified=false\` and \`production_ready=false\`.
+`candidate_binary_provenance_verified=false`,
+`storage_restore_verified=false` and `production_ready=false`.
 Independent exact-binary provenance, PostgreSQL/blob storage restore,
 external delivery, DNS and explicit owner-authorized release remain separate
-mandatory gates. Offline test: \`python3 -B -m unittest discover -s kmj -p test_qualify_all.py -v\`.
+mandatory gates. Offline test: `python3 -B -m unittest discover -s kmj -p test_qualify_all.py -v`.
