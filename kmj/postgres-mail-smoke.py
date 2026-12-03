@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Integrated, real synthetic PostgreSQL mail delivery qualification; never production."""
+import argparse
+import base64
+from contextlib import contextmanager
+import hashlib
+import http.client
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+from isolated_network import require_isolated_network
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+native = load("native", "native-restore-smoke.py")
+provision = load("provision", "postgres-fixture-provision.py")
+tls = load("tls_fixture", "fixture-tls.py")
+imap = load("imap_qualifier", "qualify-unified.py")
+jmap = load("jmap_qualifier", "qualify-jmap.py")
+need = native.need
+MAX = 262144
+
+
+def reserve_ports(count):
+    sockets = []
+    try:
+        for _ in range(count):
+            sock = socket.socket()
+            sockets.append(sock)
+            sock.bind(("127.0.0.1", 0))
+        ports = [sock.getsockname()[1] for sock in sockets]
+        need(len(set(ports)) == count and min(ports) >= 1024, "FIXTURE_PORTS")
+        return ports
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
+@contextmanager
+def server(binary, cfg, root, env, stage, ready_port):
+    with (root / (stage + ".log")).open("xb") as log:
+        proc = subprocess.Popen([str(binary), "--config", str(cfg)], cwd=root,
+                                env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
+        try:
+            deadline = time.monotonic() + 90
+            while True:
+                need(proc.poll() is None, stage + "_PROCESS_EXIT")
+                try:
+                    with socket.create_connection(("127.0.0.1", ready_port), timeout=2):
+                        break
+                except OSError:
+                    need(time.monotonic() < deadline, stage + "_LISTENER_TIMEOUT")
+                    time.sleep(0.5)
+            yield
+        finally:
+            native.stop(proc)
+
+
+class RecoveryClient:
+    """Only private recovery HTTP inside the trusted isolated namespace."""
+    def __init__(self, port, password, fd):
+        self.port, self.password, self.fd = port, password, fd
+
+    def call(self, obj, op, args):
+        require_isolated_network(host_netns_fd=self.fd)
+        body = provision.request(obj, op, args)
+        token = base64.b64encode(("admin:" + self.password).encode("ascii")).decode("ascii")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        try:
+            conn.request("POST", "/jmap/", body=json.dumps(body).encode("utf-8"),
+                         headers={"Authorization": "Basic " + token,
+                                  "Content-Type": "application/json",
+                                  "Accept": "application/json", "Accept-Encoding": "identity"})
+            resp = conn.getresponse()
+            need(resp.status == 200, "RECOVERY_HTTP_STATUS")
+            need(resp.getheader("Content-Type", "").split(";")[0].strip() == "application/json",
+                 "RECOVERY_CONTENT_TYPE")
+            need(resp.getheader("Content-Encoding", "identity").lower() == "identity",
+                 "RECOVERY_CONTENT_ENCODING")
+            raw = resp.read(MAX + 1)
+            need(len(raw) <= MAX, "RECOVERY_RESPONSE_SIZE")
+            return provision.response(jmap.parse_json(raw), f"x:{obj}/{op}")
+        finally:
+            conn.close()
+
+
+def one_item(result, stage):
+    rows = result.get("list")
+    need(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict), stage)
+    return rows[0]
+
+
+def run(binary, fd):
+    native.preflight(fd)
+    require_isolated_network(host_netns_fd=fd)
+    binary = binary.resolve(strict=True)
+    need(binary.is_file() and os.access(binary, os.X_OK), "BINARY_REQUIRED")
+    with binary.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    with tempfile.TemporaryDirectory(prefix="kmj-postgres-mail-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        with native.postgres_fixture(root) as (pg_port, passwords):
+            recovery_port, smtp_port, imap_port, jmap_port = reserve_ports(4)
+            need(pg_port not in (recovery_port, smtp_port, imap_port, jmap_port), "PG_PORT_COLLISION")
+            cfg = root / "mail.json"
+            log_dir = root / "logs"
+            log_dir.mkdir(mode=0o700)
+            tls_dir = root / "tls"
+            tls_dir.mkdir(mode=0o700)
+            tls.generate(tls_dir)
+            recovery_password = secrets.token_urlsafe(32)
+            alpha, beta = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+            env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp,
+                   "STALWART_HOSTNAME": provision.HOST,
+                   "STALWART_RECOVERY_MODE": "1",
+                   "STALWART_RECOVERY_MODE_BIND": "127.0.0.1",
+                   "STALWART_RECOVERY_MODE_PORT": str(recovery_port),
+                   "STALWART_RECOVERY_ADMIN": "admin:" + recovery_password,
+                   "STALWART_PUBLIC_URL": f"https://127.0.0.1:{jmap_port}"}
+            client = RecoveryClient(recovery_port, recovery_password, fd)
+            with server(binary, cfg, root, env, "BOOTSTRAP", recovery_port):
+                bootstrap_id = provision.opaque(one_item(client.call("Bootstrap", "get", {}),
+                                                         "BOOTSTRAP_SINGLETON").get("id"))
+                applied = client.call("Bootstrap", "set", {"update": {bootstrap_id:
+                    provision.bootstrap(pg_port, passwords["source"], log_dir)}})
+                need(bootstrap_id in (applied.get("updated") or {}), "BOOTSTRAP_NOT_APPLIED")
+                need(cfg.is_file() and not cfg.is_symlink(), "BOOTSTRAP_CONFIG_MISSING")
+            print("KMJ_POSTGRES_BOOTSTRAP=PASS", flush=True)
+            with server(binary, cfg, root, env, "PROVISION", recovery_port):
+                domain = one_item(client.call("Domain", "get", {"properties": ["id", "name"]}),
+                                  "FIXTURE_DOMAIN_COUNT")
+                need(domain.get("name") == provision.DOMAIN, "FIXTURE_DOMAIN_MISMATCH")
+                domain_id = provision.opaque(domain.get("id"))
+                # Recovery mode does not insert default public listeners.
+                existing = client.call("NetworkListener", "get", {"properties": ["id", "name"]})
+                need(existing.get("list") == [], "UNEXPECTED_EXISTING_LISTENERS")
+                cert = provision.certificate((tls_dir / "server.pem").read_text(),
+                                             (tls_dir / "server.key").read_text())
+                cert_id = provision.created_ids(client.call("Certificate", "set",
+                    {"create": {"fixture": cert}}), ("fixture",))["fixture"]
+                provision.created_ids(client.call("Account", "set",
+                    {"create": provision.accounts(domain_id, alpha, beta)}), ("alpha", "beta"))
+                settings_id = provision.opaque(one_item(client.call("SystemSettings", "get",
+                    {"properties": ["id"]}), "SYSTEM_SINGLETON").get("id"))
+                update = client.call("SystemSettings", "set", {"update": {
+                    settings_id: provision.identity(domain_id, cert_id)}})
+                need(settings_id in (update.get("updated") or {}), "SYSTEM_NOT_APPLIED")
+                listeners = provision.listeners(smtp_port, imap_port, jmap_port)
+                ids = provision.created_ids(client.call("NetworkListener", "set",
+                    {"create": listeners}), tuple(listeners))
+                verify = client.call("NetworkListener", "get", {"properties":
+                    ["id", "name", "protocol", "bind", "useTls", "implicitTls"]})
+                rows = verify.get("list")
+                need(isinstance(rows, list) and len(rows) == 3, "LISTENER_COUNT")
+                by_id = {r["id"]: r for r in rows}
+                for name, expected in listeners.items():
+                    observed = by_id.get(ids[name])
+                    need(isinstance(observed, dict) and all(observed.get(k) == expected[k]
+                         for k in ("name", "protocol", "bind", "useTls", "implicitTls")),
+                         "LISTENER_READBACK_MISMATCH")
+            print("KMJ_POSTGRES_PROVISION=PASS", flush=True)
+            normal = {k: v for k, v in env.items() if not k.startswith("STALWART_RECOVERY_")}
+            with server(binary, cfg, root, normal, "MAIL_RUNTIME", smtp_port):
+                require_isolated_network(host_netns_fd=fd)
+                common = {"smtp_port": smtp_port, "alpha_password": alpha,
+                          "beta_password": beta, "ca_file": str(tls_dir / "ca.pem")}
+                imap_result = imap.run(dict(common, imap_port=imap_port), host_netns_fd=fd)
+                need(imap_result.get("smtp_to_imap") == "PASS" and
+                     imap_result.get("unauthorized_relay") == "PASS", "IMAP_QUALIFICATION")
+                print("KMJ_SMTP_IMAP=PASS", flush=True)
+                jmap_result = jmap.run(dict(common, jmap_port=jmap_port), host_netns_fd=fd)
+                need(jmap_result.get("smtp_to_jmap") == "PASS" and
+                     jmap_result.get("cross_account_get_denial") == "PASS", "JMAP_QUALIFICATION")
+                print("KMJ_SMTP_JMAP=PASS", flush=True)
+            return {"scope": "DISPOSABLE_POSTGRESQL_TWO_ACCOUNT_MAIL_ONLY",
+                    "binary_sha256": digest, "postgres_bootstrap": "PASS",
+                    "provisioning": "PASS", "imap": imap_result, "jmap": jmap_result,
+                    "mailbox_restore_verified": False, "production_ready": False}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--host-netns-fd", type=int, required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        print(json.dumps(run(args.binary, args.host_netns_fd), sort_keys=True))
+        return 0
+    except native.SmokeError as e:
+        print("KMJ_POSTGRES_MAIL_RUNTIME=FAIL:" + str(e), file=sys.stderr)
+    except Exception:
+        print("KMJ_POSTGRES_MAIL_RUNTIME=FAIL:UNCLASSIFIED", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
