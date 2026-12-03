@@ -33,6 +33,16 @@ class ProvisionTests(unittest.TestCase):
         self.assertTrue(all(x["roles"] == {"@type": "User"} for x in a.values()))
         self.assertNotEqual(a["alpha"]["credentials"], a["beta"]["credentials"])
 
+    def test_header_search_enabled_without_losing_default_fields(self):
+        settings = p.search_settings()
+        self.assertIs(settings["indexEmail"], True)
+        self.assertEqual(settings["indexEmailFields"],
+            {field: True for field in ("from", "to", "cc", "bcc", "subject",
+                                      "body", "attachment", "headers")})
+        self.assertEqual(p.request("Search", "set", {})["methodCalls"][0][0], "x:Search/set")
+        with self.assertRaises(ValueError):
+            p.request("Search", "destroy", {})
+
     def test_inbound_auth_is_scoped_to_one_high_port(self):
         self.assertEqual(p.inbound_auth(2525),
             {"require": {"else": "local_port != 25 && local_port != 2525"}})
