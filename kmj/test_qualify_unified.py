@@ -61,6 +61,19 @@ class QualificationContract(unittest.TestCase):
             tls.assert_not_called()
             smtp.assert_not_called()
 
+    def test_host_namespace_refused_before_tls_smtp_imap(self):
+        with patch.object(q.os, "geteuid", return_value=1000), \
+                patch.object(q, "require_isolated_network", side_effect=ValueError("host namespace")) as guard, \
+                patch.object(q.ssl, "create_default_context") as tls, \
+                patch.object(q.smtplib, "SMTP") as smtp, \
+                patch.object(q.imaplib, "IMAP4_SSL") as imap:
+            with self.assertRaises(ValueError):
+                q.run({"ca_file": "/nonexistent-synthetic-ca"})
+            guard.assert_called_once_with()
+            tls.assert_not_called()
+            smtp.assert_not_called()
+            imap.assert_not_called()
+
     def test_relay_must_be_permanently_rejected(self):
         s = Mock()
         s.mail.return_value = (250, b"ok")
