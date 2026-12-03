@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("q", Path(__file__).with_name("qualify-jmap.py"))
 q = importlib.util.module_from_spec(spec)
@@ -42,6 +42,32 @@ class JmapQualification(unittest.TestCase):
                 q.config(path)
             with self.assertRaises(ValueError):
                 q.parse_json(b'{"accounts":{},"accounts":{"B":{}}}')
+
+    def test_root_refused_before_tls_smtp_or_jmap(self):
+        with patch.object(q.os, "geteuid", return_value=0), \
+                patch.object(q, "require_isolated_network") as guard, \
+                patch.object(q.ssl, "create_default_context") as tls, \
+                patch.object(q.smtplib, "SMTP") as smtp, \
+                patch.object(q.http.client, "HTTPSConnection") as jmap:
+            with self.assertRaises(ValueError):
+                q.run({})
+            guard.assert_not_called()
+            tls.assert_not_called()
+            smtp.assert_not_called()
+            jmap.assert_not_called()
+
+    def test_host_netns_refused_before_tls_smtp_or_jmap(self):
+        with patch.object(q.os, "geteuid", return_value=1000), \
+                patch.object(q, "require_isolated_network", side_effect=ValueError("host namespace")) as guard, \
+                patch.object(q.ssl, "create_default_context") as tls, \
+                patch.object(q.smtplib, "SMTP") as smtp, \
+                patch.object(q.http.client, "HTTPSConnection") as jmap:
+            with self.assertRaises(ValueError):
+                q.run({"ca_file": "/nonexistent-synthetic-ca"})
+            guard.assert_called_once_with()
+            tls.assert_not_called()
+            smtp.assert_not_called()
+            jmap.assert_not_called()
 
     def test_account_isolation(self):
         self.assertEqual(q.account(session()), "A")
