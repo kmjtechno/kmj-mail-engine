@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+from isolated_network import require_isolated_network
+
 
 class SmokeFailure(Exception):
     """Only fixed public stage labels, never arbitrary exception text."""
@@ -26,6 +28,10 @@ def require(value, stage):
 
 def isolated():
     require(os.geteuid() != 0, "UNPRIVILEGED")
+    try:
+        require_isolated_network()
+    except ValueError:
+        raise SmokeFailure("NETWORK_NAMESPACE") from None
     # /proc/net reflects the current network namespace, not host interfaces.
     interfaces = {line.split(":", 1)[0].strip()
                   for line in Path("/proc/net/dev").read_text().splitlines()[2:]}
