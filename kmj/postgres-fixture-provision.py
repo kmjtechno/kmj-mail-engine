@@ -93,11 +93,18 @@ def inbound_auth(smtp_port):
     return {"require": {"else": f"local_port != 25 && local_port != {port(smtp_port)}"}}
 
 
+def search_settings():
+    """Preserve default email fields and enable parsed header index for the fixture."""
+    return {"indexEmail": True, "indexEmailFields": {
+        field: True for field in ("from", "to", "cc", "bcc", "subject",
+                                  "body", "attachment", "headers")}}
+
+
 def request(object_name, operation, args):
     allowed = {"Bootstrap": {"get", "set"}, "Domain": {"get", "query"},
                "Account": {"set"}, "NetworkListener": {"get", "set"},
                "Certificate": {"set"}, "SystemSettings": {"get", "set"},
-               "MtaStageAuth": {"get", "set"}}
+               "MtaStageAuth": {"get", "set"}, "Search": {"get", "set"}}
     need(operation in allowed.get(object_name, set()) and isinstance(args, dict))
     method = f"x:{object_name}/{operation}"
     return {"using": [CORE, REGISTRY], "methodCalls": [[method, args, "fixture"]]}
