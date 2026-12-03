@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'kmj/qualify-unified.py'
+      - 'kmj/qualify-all.py'
+      - 'kmj/test_qualify_all.py'
       - 'kmj/isolated_network.py'
       - 'kmj/test_isolated_network.py'
       - 'kmj/test_qualify_unified.py'
@@ -21,4 +23,5 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -B -m unittest discover -s kmj -p test_qualify_unified.py -v
+      - run: python3 -B -m unittest discover -s kmj -p test_qualify_all.py -v
       - run: python3 -B -m unittest discover -s kmj -p test_isolated_network.py -v

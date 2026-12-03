@@ -22,3 +22,39 @@ An isolated-network preflight is a necessary **test safety guard**, not a substi
 Exact signed candidate and build reproducibility; license/SBOM and vulnerability review; isolated PostgreSQL, JMAP read/write and submission acceptance; MIME/attachment limits, malware/spam and phishing handling, authentication and tenant ACLs, quota and queue retry/bounce; import/export reconciliation and restore drill; private connector and one UI; test signed-link transactional mail and external delivery/TLS/SPF/DKIM/DMARC. Migration must reconcile message identity, folders, flags, sender/recipient, attachments, queue and counts; prevent dual delivery; retain rollback evidence and require separate owner-approved cutover. No production install or DNS action by this repository's CI.
 
 Merged main pushes also execute the Community build and offline contracts on the exact merge SHA. Green PR-head results alone are not evidence for a different combined source tree. No binary is published or signed by CI.
+
+
+## Unified synthetic two-account qualification runner (03122026 IST)
+
+The optional `kmj/qualify-all.py` executes both existing live-protocol
+qualifiers against **the same independently provisioned disposable Community
+instance**. It is not a fixture provisioner and never authorizes live mail.
+
+Before invoking it, an operator must separately establish a non-root Linux
+network namespace that is different from the host namespace, contains only
+loopback interfaces/routes, has no external egress or production storage, and
+runs one disposable Community instance with its own CA certificate (including
+127.0.0.1 IP SAN), high SMTP STARTTLS/IMAP TLS/JMAP HTTPS ports, and distinct
+alpha/beta test accounts on kmj-qualification.test. Keep private fixture files
+owned by the test UID, mode 0600, with distinct passwords; do not commit them.
+
+The IMAP fixture contains smtp_port, imap_port, alpha_password,
+beta_password and ca_file. The JMAP fixture uses jmap_port instead of
+imap_port. Both must describe the same SMTP port, CA and two credentials.
+The runner rejects host-network execution before reading these files,
+duplicate keys, unsafe permissions, symlink fixtures, and mismatched
+credentials/CA/SMTP port. It invokes only the exact local Python qualification
+scripts with sanitized environment and refuses any non-PASS/ambiguous
+protocol result without echoing credentials or raw server output.
+
+Inside the **already isolated** network namespace, run:
+
+`python3 -B kmj/qualify-all.py --imap-fixture /private/imap.json --jmap-fixture /private/jmap.json --confirm DISPOSABLE_KMJ_TEST_ACCOUNTS_ONLY`
+
+A successful result is **only** evidence of the two synthetic protocols in
+that fixture. The combined runner always reports
+`candidate_binary_provenance_verified=false`,
+`storage_restore_verified=false` and `production_ready=false`.
+Independent exact-binary provenance, PostgreSQL/blob storage restore,
+external delivery, DNS and explicit owner-authorized release remain separate
+mandatory gates. Offline test: `python3 -B -m unittest discover -s kmj -p test_qualify_all.py -v`.
