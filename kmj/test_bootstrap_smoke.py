@@ -65,6 +65,18 @@ class HttpHelperTests(unittest.TestCase):
             spawn.assert_not_called()
             request.assert_not_called()
 
+    def test_rejects_bad_inherited_host_fd_without_starting_binary(self):
+        with patch.object(smoke.os, "geteuid", return_value=1000), \
+                patch.object(smoke, "require_isolated_network",
+                             side_effect=ValueError("invalid nsfs witness")) as guard, \
+                patch.object(smoke.subprocess, "Popen") as spawn, \
+                patch.object(smoke, "http_get") as request:
+            with self.assertRaisesRegex(smoke.SmokeFailure, "NETWORK_NAMESPACE"):
+                smoke.run(Path("/absent-kmj-test-binary"), host_netns_fd=9)
+            guard.assert_called_once_with(host_netns_fd=9)
+            spawn.assert_not_called()
+            request.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
