@@ -153,7 +153,7 @@ def run(binary, fd, *, restore=None):
                                              (tls_dir / "server.key").read_text())
                 cert_id = provision.created_ids(client.call("Certificate", "set",
                     {"create": {"fixture": cert}}), ("fixture",))["fixture"]
-                provision.created_ids(client.call("Account", "set",
+                account_ids = provision.created_ids(client.call("Account", "set",
                     {"create": provision.accounts(domain_id, alpha, beta)}), ("alpha", "beta"))
                 # Bootstrap/get returns the native singleton Id. Generic registry
                 # get without ids queries the index, which can omit singleton rows.
@@ -243,12 +243,12 @@ def run(binary, fd, *, restore=None):
                      jmap_result.get("cross_account_get_denial") == "PASS", "JMAP_QUALIFICATION")
                 print("KMJ_SMTP_JMAP=PASS", flush=True)
                 if restore is not None:
-                    expected = restore.capture(common, imap_port, fd)
+                    expected = restore.capture(dict(common, account_ids=account_ids), imap_port, fd)
             recovery_result = {}
             if restore is not None:
                 recovery_result = restore.rehearse(
                     binary, cfg, root, env, normal, pg_port, passwords["target"],
-                    common, imap_port, jmap_port, fd, expected,
+                    dict(common, account_ids=account_ids), imap_port, jmap_port, fd, expected,
                     source_password=passwords["source"])
             return {"scope": "DISPOSABLE_POSTGRESQL_TWO_ACCOUNT_MAIL_ONLY",
                     "binary_sha256": digest, "postgres_bootstrap": "PASS",
