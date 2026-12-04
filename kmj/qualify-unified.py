@@ -79,7 +79,13 @@ def rejected(smtp, address):
 
 
 def locate(client, message_id):
-    status, data = client.uid("SEARCH", None, "HEADER", "Message-ID", '"'+message_id+'"')
+    # The native index stores parsed Message-ID tokens, and IMAP HEADER
+    # uses an exact KeyValueMatch::Equals for this field. Strip RFC 5322
+    # angle brackets for the index query, but keep the original wire header
+    # for the subsequent exact message/recipient/body verification.
+    if not isinstance(message_id, str) or re.fullmatch(r"<[A-Za-z0-9._-]+@example\.test>", message_id) is None:
+        raise ValueError("IMAP_MESSAGE_ID_FORMAT")
+    status, data = client.uid("SEARCH", None, "HEADER", "Message-ID", '"' + message_id[1:-1] + '"')
     require(status == "OK" and isinstance(data, list) and len(data) == 1 and isinstance(data[0], bytes))
     uids = data[0].split()
     require(all(re.fullmatch(rb"[1-9][0-9]*", uid) for uid in uids))
@@ -126,42 +132,83 @@ def check_mailbox(client, recipient, password, own, other):
     require(client.login(recipient, password)[0] == "OK")
     require(client.select("INBOX", readonly=True)[0] == "OK")
     marker, message_id, _ = own
-    deadline = time.monotonic() + 20
+    # Delivery and asynchronous header indexing have separate completion
+    # points. Wait within a bounded acceptance window without resending mail.
+    deadline = time.monotonic() + 60
     while True:
-        require(client.noop()[0] == "OK")
+        if client.noop()[0] != "OK":
+            raise ValueError("IMAP_NOOP")
         uids = locate(client, message_id)
         if uids or time.monotonic() >= deadline:
             break
         time.sleep(1)
-    require(len(uids) == 1)
-    check_message(client, uids[0], marker, message_id, recipient)
-    require(locate(client, other[1]) == [])
+    if not uids:
+        # Diagnostics only: never substitute SEARCH ALL for the required
+        # exact Message-ID query, and never print IDs or message contents.
+        status, data = client.uid("SEARCH", None, "ALL")
+        if status != "OK" or not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], bytes):
+            raise ValueError("IMAP_MESSAGE_INDEX_TIMEOUT")
+        if not data[0].strip():
+            raise ValueError("IMAP_INBOX_EMPTY_AFTER_DELIVERY")
+        raise ValueError("IMAP_INBOX_NONEMPTY_INDEX_TIMEOUT")
+    if len(uids) != 1:
+        raise ValueError("IMAP_DUPLICATE_MESSAGE")
+    try:
+        check_message(client, uids[0], marker, message_id, recipient)
+    except ValueError:
+        raise ValueError("IMAP_MESSAGE_CONTENT_MISMATCH") from None
+    if locate(client, other[1]) != []:
+        raise ValueError("IMAP_CROSS_ACCOUNT_MESSAGE")
 
 
-def run(d):
+def run(d, *, host_netns_fd=None):
     require(os.geteuid() != 0)
     # Prove a different Linux netns and loopback-only routing before any TLS,
     # SMTP, IMAP, JMAP or fixture mailbox traffic.
-    require_isolated_network()
+    if host_netns_fd is None:
+        require_isolated_network()
+    else:
+        require_isolated_network(host_netns_fd=host_netns_fd)
     ctx = ssl.create_default_context(cafile=d["ca_file"])
     a, b = witness(PRIMARY), witness(SECONDARY)
     # Literal loopback only. Fixture TLS certificate must contain IP SAN 127.0.0.1.
     with smtplib.SMTP("127.0.0.1", d["smtp_port"], timeout=10) as smtp:
-        require(smtp.ehlo()[0] == 250)
-        require(smtp.starttls(context=ctx)[0] == 220)
-        require(smtp.ehlo()[0] == 250)
-        rejected(smtp, UNKNOWN)
-        rejected(smtp, RELAY)
-        require(not smtp.sendmail(SENDER, [PRIMARY], a[2]))
-        require(not smtp.sendmail(SENDER, [SECONDARY], b[2]))
+        if smtp.ehlo()[0] != 250:
+            raise ValueError("SMTP_EHLO")
+        if smtp.starttls(context=ctx)[0] != 220:
+            raise ValueError("SMTP_STARTTLS")
+        if smtp.ehlo()[0] != 250:
+            raise ValueError("SMTP_TLS_EHLO")
+        try:
+            rejected(smtp, UNKNOWN)
+        except ValueError:
+            raise ValueError("SMTP_UNKNOWN_RECIPIENT_DENIAL") from None
+        try:
+            rejected(smtp, RELAY)
+        except ValueError:
+            raise ValueError("SMTP_RELAY_DENIAL") from None
+        if smtp.sendmail(SENDER, [PRIMARY], a[2]) or smtp.sendmail(SENDER, [SECONDARY], b[2]):
+            raise ValueError("SMTP_DELIVERY_REFUSAL")
     for recipient, password, other_password, own, other in (
         (PRIMARY, d["alpha_password"], d["beta_password"], a, b),
         (SECONDARY, d["beta_password"], d["alpha_password"], b, a),
     ):
         with imaplib.IMAP4_SSL("127.0.0.1", d["imap_port"], ssl_context=ctx, timeout=10) as client:
-            deny_cross_credentials(client, recipient, other_password)
+            try:
+                deny_cross_credentials(client, recipient, other_password)
+            except ValueError:
+                raise ValueError("IMAP_CROSS_CREDENTIAL_DENIAL") from None
         with imaplib.IMAP4_SSL("127.0.0.1", d["imap_port"], ssl_context=ctx, timeout=10) as client:
-            check_mailbox(client, recipient, password, own, other)
+            try:
+                check_mailbox(client, recipient, password, own, other)
+            except ValueError as exc:
+                stage = str(exc)
+                if stage in ("IMAP_NOOP", "IMAP_MESSAGE_INDEX_TIMEOUT", "IMAP_DUPLICATE_MESSAGE",
+                             "IMAP_MESSAGE_CONTENT_MISMATCH", "IMAP_CROSS_ACCOUNT_MESSAGE",
+                             "IMAP_MESSAGE_ID_FORMAT", "IMAP_INBOX_EMPTY_AFTER_DELIVERY",
+                             "IMAP_INBOX_NONEMPTY_INDEX_TIMEOUT"):
+                    raise
+                raise ValueError("IMAP_MAILBOX_READBACK") from None
     return {"smtp_tls": "PASS", "unknown_recipient": "PASS", "unauthorized_relay": "PASS",
             "smtp_to_imap": "PASS", "recipient_identity": "PASS",
             "two_account_delivery": "PASS", "cross_account_inbox_absence": "PASS",

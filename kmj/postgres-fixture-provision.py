@@ -88,10 +88,34 @@ def identity(domain_id, certificate_id):
             "defaultCertificateId": opaque(certificate_id), "maxConnections": 64}
 
 
+def inbound_auth(smtp_port):
+    """Model port-25 inbound semantics on one disposable high-port listener."""
+    return {"require": {"else": f"local_port != 25 && local_port != {port(smtp_port)}"}}
+
+
+def search_settings():
+    """Preserve default email fields and enable parsed header index for the fixture."""
+    return {"indexEmail": True, "indexEmailFields": {
+        field: True for field in ("from", "to", "cc", "bcc", "subject",
+                                  "body", "attachment", "headers")}}
+
+
+def restore_reindex(account_ids):
+    """Schedule exactly the two synthetic accounts, not randomized global fanout."""
+    need(isinstance(account_ids, dict) and set(account_ids) == {"alpha", "beta"})
+    ids = {name: opaque(value) for name, value in account_ids.items()}
+    need(len(set(ids.values())) == 2)
+    return {name: {"@type": "AccountMaintenance", "accountId": aid,
+                   "maintenanceType": "reindex",
+                   "status": {"@type": "Pending", "due": "2026-01-01T00:00:00Z"}}
+            for name, aid in ids.items()}
+
+
 def request(object_name, operation, args):
     allowed = {"Bootstrap": {"get", "set"}, "Domain": {"get", "query"},
                "Account": {"set"}, "NetworkListener": {"get", "set"},
-               "Certificate": {"set"}, "SystemSettings": {"get", "set"}}
+               "Certificate": {"set"}, "SystemSettings": {"get", "set"},
+               "MtaStageAuth": {"get", "set"}, "Search": {"get", "set"}, "Task": {"set", "get"}}
     need(operation in allowed.get(object_name, set()) and isinstance(args, dict))
     method = f"x:{object_name}/{operation}"
     return {"using": [CORE, REGISTRY], "methodCalls": [[method, args, "fixture"]]}
