@@ -100,10 +100,15 @@ def search_settings():
                                   "body", "attachment", "headers")}}
 
 
-def restore_reindex():
-    """Native archive omits the derived search index; queue its rebuild on restored fixture."""
-    return {"@type": "StoreMaintenance", "maintenanceType": "reindexAccounts",
-            "status": {"@type": "Pending", "due": "2026-01-01T00:00:00Z"}}
+def restore_reindex(account_ids):
+    """Schedule exactly the two synthetic accounts, not randomized global fanout."""
+    need(isinstance(account_ids, dict) and set(account_ids) == {"alpha", "beta"})
+    ids = {name: opaque(value) for name, value in account_ids.items()}
+    need(len(set(ids.values())) == 2)
+    return {name: {"@type": "AccountMaintenance", "accountId": aid,
+                   "maintenanceType": "reindex",
+                   "status": {"@type": "Pending", "due": "2026-01-01T00:00:00Z"}}
+            for name, aid in ids.items()}
 
 
 def request(object_name, operation, args):
