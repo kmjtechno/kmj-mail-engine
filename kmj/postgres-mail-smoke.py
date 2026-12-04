@@ -242,6 +242,26 @@ def run(binary, fd, *, restore=None):
                 need(jmap_result.get("smtp_to_jmap") == "PASS" and
                      jmap_result.get("cross_account_get_denial") == "PASS", "JMAP_QUALIFICATION")
                 print("KMJ_SMTP_JMAP=PASS", flush=True)
+                submission_result = {"scope": "NOT_RUN_IN_RECOVERY_REHEARSAL"}
+                if restore is None:
+                    try:
+                        submission_result = imap.run_authenticated_submission(
+                            dict(common, imap_port=imap_port), host_netns_fd=fd)
+                    except Exception as exc:
+                        stages = ("SUBMISSION_AUTH_BEFORE_TLS", "SUBMISSION_STARTTLS",
+                                  "SUBMISSION_AUTH_UNAVAILABLE", "SUBMISSION_CROSS_CREDENTIAL_DENIAL",
+                                  "SUBMISSION_ENVELOPE_SENDER_DENIAL", "SUBMISSION_RESET",
+                                  "SUBMISSION_LOGIN", "SUBMISSION_DELIVERY",
+                                  "IMAP_MESSAGE_INDEX_TIMEOUT", "IMAP_DUPLICATE_MESSAGE",
+                                  "IMAP_MESSAGE_CONTENT_MISMATCH", "IMAP_CROSS_ACCOUNT_MESSAGE",
+                                  "IMAP_INBOX_EMPTY_AFTER_DELIVERY", "IMAP_INBOX_NONEMPTY_INDEX_TIMEOUT")
+                        reason = str(exc) if type(exc) is ValueError and str(exc) in stages else "PROTOCOL_ERROR"
+                        raise native.SmokeError("SMTP_AUTH_" + reason) from None
+                    need(submission_result.get("authenticated_local_delivery") == "PASS"
+                         and submission_result.get("cross_account_envelope_sender_denied") == "PASS"
+                         and submission_result.get("cross_account_smtp_credentials_denied") == "PASS",
+                         "SMTP_AUTH_QUALIFICATION")
+                    print("KMJ_SMTP_AUTHENTICATED_LOCAL_DELIVERY=PASS", flush=True)
                 if restore is not None:
                     expected = restore.capture(dict(common, account_ids=account_ids), imap_port, fd)
             recovery_result = {}
@@ -253,6 +273,7 @@ def run(binary, fd, *, restore=None):
             return {"scope": "DISPOSABLE_POSTGRESQL_TWO_ACCOUNT_MAIL_ONLY",
                     "binary_sha256": digest, "postgres_bootstrap": "PASS",
                     "provisioning": "PASS", "imap": imap_result, "jmap": jmap_result,
+                    "submission": submission_result,
                     "mailbox_restore_verified": False, **recovery_result, "production_ready": False}
 
 

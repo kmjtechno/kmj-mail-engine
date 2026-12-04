@@ -116,6 +116,63 @@ class QualificationContract(unittest.TestCase):
         c.login.side_effect = imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Invalid credentials")
         q.deny_cross_credentials(c, q.PRIMARY, "wrong-password")
 
+    def test_submission_auth_requires_tls_advertisement_boundary(self):
+        smtp = Mock()
+        ctx = Mock()
+        smtp.ehlo.return_value = (250, b"ok")
+        smtp.starttls.return_value = (220, b"ok")
+        smtp.has_extn.side_effect = [False, True]
+        q.submission_tls(smtp, ctx)
+        smtp.starttls.assert_called_once_with(context=ctx)
+        smtp.reset_mock()
+        smtp.has_extn.side_effect = None
+        smtp.has_extn.return_value = True
+        with self.assertRaisesRegex(ValueError, "SUBMISSION_AUTH_BEFORE_TLS"):
+            q.submission_tls(smtp, ctx)
+        smtp.starttls.assert_not_called()
+
+    def test_submission_rejects_only_explicit_invalid_credential_response(self):
+        smtp = Mock()
+        smtp.auth.side_effect = q.smtplib.SMTPAuthenticationError(535, b"5.7.8 invalid")
+        q.submission_wrong_password(smtp, q.PRIMARY, "synthetic")
+        self.assertEqual(smtp.auth.call_count, 1)
+        smtp.auth.side_effect = q.smtplib.SMTPAuthenticationError(454, b"4.7.0 unavailable")
+        with self.assertRaisesRegex(ValueError, "SUBMISSION_CROSS_CREDENTIAL_DENIAL"):
+            q.submission_wrong_password(smtp, q.PRIMARY, "synthetic")
+        smtp.auth.side_effect = None
+        smtp.auth.return_value = (235, b"ok")
+        with self.assertRaisesRegex(ValueError, "SUBMISSION_CROSS_CREDENTIAL_DENIAL"):
+            q.submission_wrong_password(smtp, q.PRIMARY, "synthetic")
+
+    def test_submission_sender_requires_native_permanent_denial(self):
+        smtp = Mock()
+        smtp.rset.return_value = (250, b"ok")
+        smtp.mail.return_value = (501, b"5.5.4 unauthorized")
+        q.submission_wrong_sender(smtp, q.SECONDARY)
+        for response in ((250, b"ok"), (451, b"temporary"), (501, b"bad")):
+            smtp.mail.return_value = response
+            with self.assertRaisesRegex(ValueError, "SUBMISSION_ENVELOPE_SENDER_DENIAL"):
+                q.submission_wrong_sender(smtp, q.SECONDARY)
+
+    def test_submission_sender_identity_remains_exact(self):
+        marker, msg_id, raw = q.witness(q.SECONDARY, sender=q.PRIMARY)
+        client = Mock()
+        client.uid.return_value = ("OK", [(b"1 BODY[]", raw)])
+        q.check_message(client, b"1", marker, msg_id, q.SECONDARY, sender=q.PRIMARY)
+        with self.assertRaises(ValueError):
+            q.check_message(client, b"1", marker, msg_id, q.SECONDARY, sender=q.SECONDARY)
+
+    def test_submission_guard_precedes_network(self):
+        with patch.object(q.os, "geteuid", return_value=1000), \
+                patch.object(q, "require_isolated_network", side_effect=ValueError("host")) as guard, \
+                patch.object(q.ssl, "create_default_context") as tls, \
+                patch.object(q.smtplib, "SMTP") as smtp:
+            with self.assertRaises(ValueError):
+                q.run_authenticated_submission({}, host_netns_fd=9)
+            guard.assert_called_once_with(host_netns_fd=9)
+            tls.assert_not_called()
+            smtp.assert_not_called()
+
     def test_message_recipient_and_content(self):
         marker, message_id, raw = q.witness(q.SECONDARY)
         c = Mock()
