@@ -92,22 +92,22 @@ def locate(client, message_id):
     return uids
 
 
-def check_message(client, uid, marker, message_id, recipient):
+def check_message(client, uid, marker, message_id, recipient, *, sender=SENDER):
     status, data = client.uid("FETCH", uid, "(BODY.PEEK[])")
     require(status == "OK")
     payloads = [p[1] for p in data if isinstance(p, tuple) and len(p) == 2 and isinstance(p[1], bytes)]
     require(len(payloads) == 1 and len(payloads[0]) <= 65536)
     msg = email.message_from_bytes(payloads[0], policy=SMTP)
-    require(msg["Message-ID"] == message_id and msg["To"] == recipient and msg["From"] == SENDER)
+    require(msg["Message-ID"] == message_id and msg["To"] == recipient and msg["From"] == sender)
     body = msg.get_body(preferencelist=("plain",))
     require(body is not None and body.get_content().strip() == marker)
 
 
-def witness(recipient):
+def witness(recipient, *, sender=SENDER):
     marker = "KMJ-qualification-" + secrets.token_hex(16)
     message_id = "<" + marker + "@example.test>"
     msg = EmailMessage(policy=SMTP)
-    msg["From"], msg["To"], msg["Subject"], msg["Message-ID"] = SENDER, recipient, marker, message_id
+    msg["From"], msg["To"], msg["Subject"], msg["Message-ID"] = sender, recipient, marker, message_id
     msg.set_content(marker)
     return marker, message_id, msg.as_bytes()
 
@@ -128,7 +128,7 @@ def deny_cross_credentials(client, recipient, other_password):
     raise ValueError("missing explicit authentication failure")
 
 
-def check_mailbox(client, recipient, password, own, other):
+def check_mailbox(client, recipient, password, own, other, *, sender=SENDER):
     require(client.login(recipient, password)[0] == "OK")
     require(client.select("INBOX", readonly=True)[0] == "OK")
     marker, message_id, _ = own
@@ -154,11 +154,75 @@ def check_mailbox(client, recipient, password, own, other):
     if len(uids) != 1:
         raise ValueError("IMAP_DUPLICATE_MESSAGE")
     try:
-        check_message(client, uids[0], marker, message_id, recipient)
+        check_message(client, uids[0], marker, message_id, recipient, sender=sender)
     except ValueError:
         raise ValueError("IMAP_MESSAGE_CONTENT_MISMATCH") from None
     if locate(client, other[1]) != []:
         raise ValueError("IMAP_CROSS_ACCOUNT_MESSAGE")
+
+
+def submission_tls(smtp, ctx):
+    if smtp.ehlo()[0] != 250 or smtp.has_extn("auth"):
+        raise ValueError("SUBMISSION_AUTH_BEFORE_TLS")
+    if smtp.starttls(context=ctx)[0] != 220 or smtp.ehlo()[0] != 250:
+        raise ValueError("SUBMISSION_STARTTLS")
+    if not smtp.has_extn("auth"):
+        raise ValueError("SUBMISSION_AUTH_UNAVAILABLE")
+
+
+def submission_wrong_password(smtp, user, wrong_password):
+    # Use one SASL PLAIN attempt; login() may retry other mechanisms.
+    try:
+        smtp.auth("PLAIN", lambda challenge=None: "\0" + user + "\0" + wrong_password)
+    except smtplib.SMTPAuthenticationError as exc:
+        if exc.smtp_code == 535 and exc.smtp_error.startswith(b"5.7.8"):
+            return
+    raise ValueError("SUBMISSION_CROSS_CREDENTIAL_DENIAL")
+
+
+def submission_wrong_sender(smtp, other):
+    code, response = smtp.mail(other)
+    # Native MtaStageAuth mustMatchSender rejects another user's envelope.
+    if code != 501 or not response.startswith(b"5.5.4"):
+        raise ValueError("SUBMISSION_ENVELOPE_SENDER_DENIAL")
+    if smtp.rset()[0] != 250:
+        raise ValueError("SUBMISSION_RESET")
+
+
+def run_authenticated_submission(d, *, host_netns_fd=None):
+    """Real TLS SMTP AUTH and local delivery, not a separate submission-listener proof."""
+    require(os.geteuid() != 0)
+    if host_netns_fd is None:
+        require_isolated_network()
+    else:
+        require_isolated_network(host_netns_fd=host_netns_fd)
+    ctx = ssl.create_default_context(cafile=d["ca_file"])
+    a = witness(SECONDARY, sender=PRIMARY)
+    b = witness(PRIMARY, sender=SECONDARY)
+    for user, password, other, wrong_password, msg in (
+        (PRIMARY, d["alpha_password"], SECONDARY, d["beta_password"], a),
+        (SECONDARY, d["beta_password"], PRIMARY, d["alpha_password"], b),
+    ):
+        with smtplib.SMTP("127.0.0.1", d["smtp_port"], timeout=15) as smtp:
+            submission_tls(smtp, ctx)
+            submission_wrong_password(smtp, user, wrong_password)
+        with smtplib.SMTP("127.0.0.1", d["smtp_port"], timeout=15) as smtp:
+            submission_tls(smtp, ctx)
+            if smtp.login(user, password)[0] != 235:
+                raise ValueError("SUBMISSION_LOGIN")
+            submission_wrong_sender(smtp, other)
+            if smtp.sendmail(user, [other], msg[2]):
+                raise ValueError("SUBMISSION_DELIVERY")
+    for user, password, own, other, sender in (
+        (PRIMARY, d["alpha_password"], b, a, SECONDARY),
+        (SECONDARY, d["beta_password"], a, b, PRIMARY),
+    ):
+        with imaplib.IMAP4_SSL("127.0.0.1", d["imap_port"], ssl_context=ctx, timeout=15) as client:
+            check_mailbox(client, user, password, own, other, sender=sender)
+    return {"tls_only_smtp_auth": "PASS", "cross_account_smtp_credentials_denied": "PASS",
+            "cross_account_envelope_sender_denied": "PASS", "authenticated_local_delivery": "PASS",
+            "recipient_mailbox_isolation": "PASS", "dedicated_submission_listener_verified": False,
+            "production_ready": False}
 
 
 def run(d, *, host_netns_fd=None):
