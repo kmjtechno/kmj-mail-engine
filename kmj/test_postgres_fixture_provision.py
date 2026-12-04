@@ -34,12 +34,15 @@ class ProvisionTests(unittest.TestCase):
         self.assertNotEqual(a["alpha"]["credentials"], a["beta"]["credentials"])
 
     def test_restore_reindex_is_supported_non_destructive_task(self):
-        task = p.restore_reindex()
-        self.assertEqual(task["@type"], "StoreMaintenance")
-        self.assertEqual(task["maintenanceType"], "reindexAccounts")
-        self.assertEqual(task["status"], {"@type": "Pending", "due": "2026-01-01T00:00:00Z"})
-        call = p.request("Task", "set", {"create": {"reindex": task}})
-        self.assertEqual(call["methodCalls"][0][0], "x:Task/set")
+        tasks = p.restore_reindex({"alpha": "a1", "beta": "b2"})
+        self.assertEqual(set(tasks), {"alpha", "beta"})
+        for name, aid in (("alpha", "a1"), ("beta", "b2")):
+            self.assertEqual(tasks[name], {"@type": "AccountMaintenance", "accountId": aid,
+                "maintenanceType": "reindex", "status": {"@type": "Pending", "due": "2026-01-01T00:00:00Z"}})
+        for ids in ({}, {"alpha": "a1", "beta": "a1"}, {"alpha": "bad/id", "beta": "b2"}):
+            with self.assertRaises(ValueError):
+                p.restore_reindex(ids)
+        self.assertEqual(p.request("Task", "set", {"create": tasks})["methodCalls"][0][0], "x:Task/set")
         with self.assertRaises(ValueError):
             p.request("Task", "destroy", {})
 
