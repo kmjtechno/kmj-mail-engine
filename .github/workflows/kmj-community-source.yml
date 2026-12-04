@@ -55,3 +55,6 @@ jobs:
         run: python3 -B -m unittest discover -s kmj -p 'test_branding.py'
       - name: Verify offline dependency inventory regressions
         run: python3 -B -m unittest discover -s kmj -p 'test_dependency_inventory.py'
+
+      - name: Verify signed Elite staging artifact admission contract
+        run: python3 -B -m unittest discover -s kmj -p test_elite_staging_admission.py -v
