@@ -76,7 +76,12 @@ def inspect_mailboxes(common, imap_port, expected, *, mark=False):
                 if uids or time.monotonic() >= deadline:
                     break
                 time.sleep(1)
-            need(bool(uids), "RESTORE_MESSAGE_INDEX_TIMEOUT")
+            if not uids:
+                status, data = client.uid("SEARCH", None, "ALL")
+                if status == "OK" and isinstance(data, list) and len(data) == 1 and isinstance(data[0], bytes):
+                    raise native.SmokeError("RESTORE_INBOX_NONEMPTY_INDEX_TIMEOUT" if data[0].strip()
+                                            else "RESTORE_INBOX_EMPTY")
+                raise native.SmokeError("RESTORE_MESSAGE_INDEX_TIMEOUT")
             need(len(uids) == 1, "RESTORE_DUPLICATE_MESSAGE")
             need(imap.locate(client, expected[other]["message_id"]) == [],
                  "RESTORE_CROSS_ACCOUNT_MESSAGE")
@@ -168,9 +173,20 @@ def rehearse(binary, cfg, root, env, normal, pg_port, target_password,
                         int(env["STALWART_RECOVERY_MODE_PORT"])):
         recovery = fixture.RecoveryClient(int(env["STALWART_RECOVERY_MODE_PORT"]),
             env["STALWART_RECOVERY_ADMIN"].split(":", 1)[1], fd)
-        task = fixture.provision.restore_reindex()
-        result = recovery.call("Task", "set", {"create": {"reindex": task}})
-        fixture.provision.created_ids(result, ("reindex",))
+        tasks = fixture.provision.restore_reindex(common["account_ids"])
+        result = recovery.call("Task", "set", {"create": tasks})
+        task_ids = fixture.provision.created_ids(result, ("alpha", "beta"))
+        observed = recovery.call("Task", "get",
+            {"ids": list(task_ids.values()), "properties": ["id", "accountId", "maintenanceType", "status"]})
+        rows = observed.get("list")
+        need(isinstance(rows, list) and len(rows) == 2, "RESTORE_REINDEX_TASK_READBACK")
+        by_id = {row.get("id"): row for row in rows}
+        for name, tid in task_ids.items():
+            row = by_id.get(tid, {})
+            need(row.get("accountId") == tasks[name]["accountId"]
+                 and row.get("maintenanceType") == "reindex"
+                 and row.get("status", {}).get("@type") == "Pending",
+                 "RESTORE_REINDEX_TASK_MISMATCH")
     print("KMJ_RESTORE_REINDEX_SCHEDULED=PASS", flush=True)
     with fixture.server(binary, target, root, normal, "RESTORED_MAIL_RUNTIME", common["smtp_port"]):
         actual = inspect_mailboxes(common, imap_port, expected)
