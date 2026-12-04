@@ -35,6 +35,7 @@ on:
       - 'kmj/test_native_export.py'
       - 'kmj/isolated_network.py'
       - '.github/workflows/kmj-postgres-mail-runtime.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -99,3 +100,40 @@ jobs:
             exec /usr/bin/setpriv --bounding-set=-all --no-new-privs --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
               /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -B "$2" "$3" --host-netns-fd 9
           ' "$(id -un)" "$PWD/kmj/postgres-native-dump-restore.py" "$PWD/target/kmj-community/kmj-mail-engine"
+
+      - name: Seal unsigned exact-main candidate handoff evidence
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          EXPECTED_SOURCE_SHA: ${{ github.sha }}
+          CI_RUN_ID: ${{ github.run_id }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path("target/kmj-community")
+          binary = root / "kmj-mail-engine"
+          assert binary.is_file() and not binary.is_symlink()
+          with Path("Cargo.lock").open("rb") as lock, binary.open("rb") as executable:
+              receipt = {
+                  "scope": "UNSIGNED_CI_CANDIDATE_NOT_DEPLOYED",
+                  "source_sha": os.environ["EXPECTED_SOURCE_SHA"],
+                  "ci_run_id": int(os.environ["CI_RUN_ID"]),
+                  "cargo_lock_sha256": hashlib.file_digest(lock, "sha256").hexdigest(),
+                  "binary_sha256": hashlib.file_digest(executable, "sha256").hexdigest(),
+                  "binary_bytes": binary.stat().st_size,
+              }
+          assert 0 < receipt["binary_bytes"] <= 256 * 1024 * 1024
+          (root / "ci-candidate.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
+          print(json.dumps(receipt, sort_keys=True))
+          PY
+      - name: Upload unsigned runtime-qualified candidate for Elite owner review
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmj-mail-engine-unsigned-${{ github.sha }}
+          path: |
+            target/kmj-community/kmj-mail-engine
+            target/kmj-community/ci-candidate.json
+          if-no-files-found: error
+          retention-days: 1
