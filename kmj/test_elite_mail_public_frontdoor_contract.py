@@ -75,6 +75,29 @@ class FrontdoorTests(unittest.TestCase):
           "real_external_sender_spam_malware_and_no_relay",
           "independent_review_exact_source_and_owner_activation"):
             self.assertIn(v,req)
+    def test_clamav_mta_milter_fail_closed_on_data_stage(self):
+        milter=m.clamav_milter_spec()
+        self.assertEqual(milter["hostname"],"127.0.0.1")
+        self.assertEqual(milter["port"],7357)
+        self.assertEqual(milter["stages"],["data"])
+        self.assertEqual(milter["enable"],{
+            "else":"listener == 'kmj-public-proxy-smtp25'"})
+        self.assertIs(milter["tempFailOnError"],True)
+        self.assertEqual(milter["protocolVersion"],"v6")
+        self.assertFalse(milter["allowInvalidCerts"])
+        self.assertFalse(milter["useTls"])
+        self.assertEqual(m.plan()["proposed_clamav_mta_milter"],milter)
+    def test_clamav_requires_actual_scanner_and_network_identity_proof(self):
+        requirements=m.proof_requirements()
+        for item in (
+            "clamav_milter_installed_running_loopback_7357",
+            "nonroot_stalwart_landlock_connect_7357_verified",
+            "mta_milter_registry_exact_readback",
+            "smtp_milter_unavailable_tempfail_not_accept",
+            "smtp_milter_eicar_reject_and_clean_accept_actual_ingest",
+            "built_in_spam_filter_enabled_and_authenticated_source_ip"):
+            self.assertIn(item,requirements)
+
     def test_no_service_root_operations_in_preview_module(self):
         import inspect
         source=inspect.getsource(m)
