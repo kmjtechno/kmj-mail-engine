@@ -296,4 +296,79 @@ class ResumeCIProviderTests(unittest.TestCase):
         self.assertEqual(prior["issued_at"],1)
         with self.assertRaises(self.resume.Refused):self.resume.fresh_policy(prior,4000,4899)
 
+class QualificationLiveReadbackTests(unittest.TestCase):
+    def setUp(self):
+        self.q=load("elite-private-qualification")
+    def witness(self,sender,recipient,nonce):
+        m=self.q.EmailMessage(policy=self.q.policy.SMTP)
+        m["From"]=sender+"@"+self.q.DOMAIN
+        m["To"]=recipient+"@"+self.q.DOMAIN
+        m["Subject"]="KMJ private witness "+nonce
+        m["Message-ID"]="<"+nonce+"@"+self.q.DOMAIN+">"
+        m.set_content("KMJ synthetic private qualification "+nonce)
+        return m,nonce
+    def test_jmap_https_connector_is_not_shadowed_by_request_function(self):
+        from unittest.mock import Mock
+        connection=Mock()
+        response=connection.getresponse.return_value
+        response.status=200
+        response.getheader.side_effect=lambda name,default="": {
+            "Content-Type":"application/json","Content-Encoding":"identity"}.get(name,default)
+        response.read.return_value=b'{"ok":true}'
+        with patch.object(self.q,"HTTPSConnection",return_value=connection) as factory:
+            self.assertEqual(self.q.http(None,"alpha@"+self.q.DOMAIN,"synthetic","/jmap/session"),{"ok":True})
+            factory.assert_called_once_with("127.0.0.1",28443,context=None,timeout=10)
+            connection.close.assert_called_once()
+    def test_imap_fresh_uid_inventory_and_exact_content(self):
+        from unittest.mock import Mock
+        own=self.witness("beta","alpha","a"*32)
+        other=self.witness("alpha","beta","b"*32)
+        client=Mock()
+        client.noop.return_value=("OK",[b""])
+        payload=own[0].as_bytes()
+        client.uid.side_effect=[("OK",[b"1"]),("OK",[b"1 (UID 1 RFC822.SIZE "+str(len(payload)).encode()+b")"]),
+                                ("OK",[(b"1 (UID 1 BODY[]",payload),b")"])]
+        self.q.check_imap_witness(client,own,other,"alpha@"+self.q.DOMAIN,"beta@"+self.q.DOMAIN)
+        client.noop.assert_called_once()
+        client.uid.assert_any_call("SEARCH",None,"ALL")
+        client.uid.assert_any_call("FETCH",b"1","(BODY.PEEK[])")
+    def test_imap_foreign_and_duplicate_witness_rejected(self):
+        from unittest.mock import Mock
+        own=self.witness("beta","alpha","a"*32)
+        other=self.witness("alpha","beta","b"*32)
+        for observed in (other[0],own[0]):
+            with patch.object(self.q,"imap_ids",return_value=[b"1",b"2"]),patch.object(self.q,"imap_message",side_effect=[own[0],observed]):
+                with self.assertRaises(self.q.Refused):
+                    self.q.check_imap_witness(Mock(),own,other,"alpha@"+self.q.DOMAIN,"beta@"+self.q.DOMAIN)
+    def test_jmap_complete_inventory_not_search_index_and_cross_account_leak(self):
+        own=self.witness("beta","alpha","a"*32)
+        other=self.witness("alpha","beta","b"*32)
+        a={"id":"a1","subject":str(own[0]["Subject"]),"messageId":[own[1]+"@"+self.q.DOMAIN],
+           "from":[{"email":"beta@"+self.q.DOMAIN}],"to":[{"email":"alpha@"+self.q.DOMAIN}]}
+        b={"id":"b1","messageId":[other[1]+"@"+self.q.DOMAIN]}
+        query=("Email/query",{"accountId":"aid","position":0,"total":1,"ids":["a1"]})
+        get=("Email/get",{"accountId":"aid","notFound":[],"list":[a]})
+        with patch.object(self.q,"call",side_effect=[query,get]) as call:
+            self.assertEqual(self.q.check_jmap_witness(None,"alpha@"+self.q.DOMAIN,"synthetic","aid",own,other,"beta@"+self.q.DOMAIN),"a1")
+            self.assertEqual(call.call_args_list[0].args[-1],{"accountId":"aid","limit":129,"calculateTotal":True})
+        with patch.object(self.q,"jmap_messages",return_value=[a,b]):
+            with self.assertRaises(self.q.Refused):
+                self.q.check_jmap_witness(None,"alpha@"+self.q.DOMAIN,"synthetic","aid",own,other,"beta@"+self.q.DOMAIN)
+        with patch.object(self.q,"call",return_value=("Email/query",{"accountId":"aid","position":0,"total":2,"ids":["a1"]})):
+            with self.assertRaises(self.q.Refused):
+                self.q.jmap_messages(None,"alpha@"+self.q.DOMAIN,"synthetic","aid")
+    def test_qualification_resume_keeps_real_bootstrap_timestamp(self):
+        from unittest.mock import Mock
+        r=load("elite-private-bootstrap-resume")
+        p={"source_sha":r.SOURCE,"config_sha256":"a"*64,"issued_at":1000,"expires_at":4600,
+           "recovery_policy_sha256":"b"*64}
+        q=Mock();q.EVIDENCE=Path("/not-real-evidence.json")
+        raw=b'{"issued_at":1100}'
+        with patch.object(r,"trusted_read",return_value=raw),patch.object(r.os.path,"lexists",return_value=False):
+            historical,evidence=r.historical_bootstrap_policy(p,q,None,None,b"cfg")
+            self.assertEqual(historical,p);self.assertEqual(evidence,raw)
+            q.verify_bootstrap.assert_called_once_with(p,None,None,b"cfg")
+            with self.assertRaises(r.Refused):
+                r.historical_bootstrap_policy(dict(p,issued_at=1200),q,None,None,b"cfg")
+
 if __name__=="__main__":unittest.main()
