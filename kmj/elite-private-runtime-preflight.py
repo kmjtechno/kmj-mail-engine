@@ -114,6 +114,25 @@ def inspect_config(raw, expected_digest):
          re.fullmatch("[A-Za-z0-9_-]{32,128}",secret["secret"]) is not None,
          "RUNTIME_CONFIG_AUTH_INVALID")
 
+def private_credential_access(fd, s, service_uid):
+    """Recognize only systemd read-only owner-only or exact named-user ACL."""
+    if not os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+        return False
+    mode=stat.S_IMODE(s.st_mode)
+    if mode in (0o400,0o600):
+        return s.st_uid==service_uid
+    if mode!=0o440 or s.st_uid!=0 or s.st_gid!=0:
+        return False
+    import struct
+    try:
+        acl=os.getxattr(fd,"system.posix_acl_access")
+        expected={(1,4,0xffffffff),(2,4,service_uid),(4,0,0xffffffff),
+                  (16,4,0xffffffff),(32,0,0xffffffff)}
+        return (len(acl)==44 and struct.unpack_from("<I",acl)[0]==2
+                and set(struct.iter_unpack("<HHI",acl[4:]))==expected)
+    except (OSError,ValueError,struct.error):
+        return False
+
 def read_credential(uid):
     need(os.environ.get("CREDENTIALS_DIRECTORY")==str(CRED_DIR),
          "SYSTEMD_CREDENTIAL_DIRECTORY_REQUIRED")
@@ -130,8 +149,9 @@ def read_credential(uid):
     with os.fdopen(fd,"rb") as f:
         s=os.fstat(f.fileno())
         need(stat.S_ISREG(s.st_mode) and s.st_uid in (0,uid) and
-             s.st_nlink==1 and stat.S_IMODE(s.st_mode) in (0o400,0o600) and 0<s.st_size<=8192,
+             s.st_nlink==1 and 0<s.st_size<=8192,
              "CREDENTIAL_METADATA_INVALID")
+        need(private_credential_access(f.fileno(),s,uid),"CREDENTIAL_ACL_OR_MOUNT_INVALID")
         raw=f.read(8193)
         need(len(raw)==s.st_size,"CREDENTIAL_READ_MISMATCH")
         return raw
