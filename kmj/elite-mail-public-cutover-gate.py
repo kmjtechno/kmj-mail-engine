@@ -18,9 +18,12 @@ import sys
 
 DOMAIN="kmjtechno.com"
 HOST="mail.kmjtechno.com"
-SCHEMA="KMJ_MAIL_PUBLIC_REPLACEMENT_V1"
-REQUIRED={
-    # Integrity and public endpoint facts.
+SCHEMA="KMJ_MAIL_PUBLIC_REPLACEMENT_V2"
+# Preconditions can be proven before the public listener is switched.
+# Final public delivery cannot be proven until AFTER switch; requiring it
+# beforehand deadlocks activation. An authorized inbound outage is supported,
+# but not used as permission to discard queued mail or skip safety checks.
+PRE_REQUIRED={
     "dns_host_matches_elite_ip",
     "mx_routes_to_mail_host",
     "spf_authorizes_elite_ip",
@@ -31,13 +34,27 @@ REQUIRED={
     "candidate_registry_bootstrap_verified",
     "candidate_real_domain_private_protocols_verified",
     "candidate_durable_restart_verified",
-    # The last-mile actual migration, not just offline tests.
     "historical_native_messages_preserved",
     "published_legacy_projection_reconciled",
     "unpublished_quarantine_preserved_not_exposed",
     "encrypted_original_mime_sha_preserved",
     "live_import_exact_owner_scoped_readback",
-    # Real external and negative security checks on the FINAL public endpoint.
+    "private_authenticated_submission_no_relay",
+    "private_imap_jmap_account_isolation",
+    "private_unknown_recipient_rejected",
+    "private_unauthenticated_external_relay_rejected",
+    "private_scanner_and_spam_policy_integration_verified",
+    "pre_cutover_postfix_healthy",
+    "pre_cutover_queue_drain_evidence",
+    "stale_mail_and_retry_window_reconciled",
+    "complete_backup_and_restore_witness",
+    "exact_previous_mail_config_rollback_verified",
+    "owner_release_approval_exact_artifact",
+    "approved_handoff_makes_production_cert_available",
+}
+# Only provable after the FINAL target owns public port25 and mail is
+# received from outside the ELITE host, not a synthetic loopback session.
+POST_REQUIRED={
     "external_smtp25_inbound_received",
     "external_smtp_outbound_received",
     "public_submission_auth_and_no_relay",
@@ -50,15 +67,10 @@ REQUIRED={
     "clamav_integrated_in_actual_mail_ingest",
     "spam_and_spoof_checks_integrated",
     "oversize_and_malicious_mime_rejected_or_quarantined",
-    # No downtime or destructive rollback.
-    "pre_cutover_postfix_healthy",
-    "pre_cutover_queue_drain_evidence",
-    "stale_mail_and_retry_window_reconciled",
-    "complete_backup_and_restore_witness",
-    "exact_previous_mail_config_rollback_verified",
-    "outage_free_relay_handoff_plan_approved",
-    "owner_release_approval_exact_artifact",
+    "post_cutover_queue_reconciled",
+    "post_cutover_rollback_path_still_available",
 }
+REQUIRED=PRE_REQUIRED|POST_REQUIRED
 RETIRE={
     "production_sustained_observation_window_complete",
     "production_real_inbound_outbound_receipts_still_valid",
@@ -88,6 +100,7 @@ def parse_report(raw):
     r=strict(raw)
     need(type(r) is dict and set(r)==
          {"schema","host","domain","public_ipv4","dns_mail_a","mx_target","mx_priority",
+          "phase","handoff_mode","incoming_outage_owner_authorized",
           "current_smtp_port25","new_candidate_state","reported_checks","retirement_checks"},
          "REPORT_FIELDS")
     need(r["schema"]==SCHEMA and r["host"]==HOST and r["domain"]==DOMAIN,
@@ -95,52 +108,78 @@ def parse_report(raw):
     try:
         actual=ipaddress.IPv4Address(r["public_ipv4"])
         dns=ipaddress.IPv4Address(r["dns_mail_a"])
-    except (ValueError,ipaddress.AddressValueError):
+    except (ValueError,ipaddress.AddressValueError,TypeError):
         raise Refused("PUBLIC_IP_FORMAT") from None
     need(actual==dns and not actual.is_loopback and not actual.is_private
-         and not actual.is_multicast and not actual.is_unspecified and
-         r["mx_target"]==HOST and r["mx_priority"]==10
-         and type(r["mx_priority"]) is int,"PUBLIC_MX_HOST_IDENTITY")
-    need(r["current_smtp_port25"]=="postfix" and
-         r["new_candidate_state"] in {"inactive","private_qualified","public_qualified"},
-         "ROLLBACK_INCUMBENT_STATE")
-    checks=r["reported_checks"]
-    retirement=r["retirement_checks"]
+         and not actual.is_multicast and not actual.is_unspecified
+         and r["mx_target"]==HOST and type(r["mx_priority"]) is int
+         and r["mx_priority"]==10,"PUBLIC_MX_HOST_IDENTITY")
+    need(r["phase"] in ("pre_cutover","post_cutover") and
+         r["handoff_mode"] in ("planned_incoming_outage","seamless") and
+         type(r["incoming_outage_owner_authorized"]) is bool,
+         "FIXED_CUTOVER_PHASE")
+    # The existing service cannot still own port25 AFTER the new target
+    # takes over. Post-switch observation must come from actual listener
+    # ownership, not a reported check string alone.
+    if r["phase"]=="pre_cutover":
+        need(r["current_smtp_port25"]=="postfix" and
+             r["new_candidate_state"] in ("inactive","private_qualified"),
+             "INCUMBENT_PRE_CUTOVER_STATE")
+    else:
+        need(r["current_smtp_port25"]=="kmj-frontend" and
+             r["new_candidate_state"]=="public_qualified",
+             "NEW_PUBLIC_LISTENER_REQUIRED")
+    if r["handoff_mode"]=="planned_incoming_outage":
+        need(r["incoming_outage_owner_authorized"] is True,
+             "INCOMING_DOWNTIME_NOT_AUTHORIZED")
+    else:
+        need(r["incoming_outage_owner_authorized"] is False,
+             "CONTRADICTORY_SEAMLESS_HANDOFF")
+    checks=r["reported_checks"];retirement=r["retirement_checks"]
     need(type(checks) is dict and set(checks)==REQUIRED and
          type(retirement) is dict and set(retirement)==RETIRE,
          "EVIDENCE_KEYS_EXACT")
     need(all(type(x) is bool for x in checks.values()) and
-         all(type(x) is bool for x in retirement.values()),
-         "EVIDENCE_BOOLEAN_ONLY")
+         all(type(x) is bool for x in retirement.values()),"EVIDENCE_BOOLEAN_ONLY")
     return r
+
 def review_report(raw):
-    p=parse_report(raw)
-    checks=p["reported_checks"];retire=p["retirement_checks"]
-    missing=sorted(k for k in REQUIRED if checks[k] is not True)
-    after=sorted(k for k in RETIRE if retire[k] is not True)
-    # It is impossible to certify public service while the actual new
-    # candidate is inactive. Synthetic booleans must not override this.
+    p=parse_report(raw);checks=p["reported_checks"];retire=p["retirement_checks"]
+    pre_missing=sorted(k for k in PRE_REQUIRED if not checks[k])
+    post_missing=sorted(k for k in POST_REQUIRED if not checks[k])
+    retirement_missing=sorted(k for k in RETIRE if not retire[k])
     if p["new_candidate_state"]=="inactive":
-        missing=sorted(set(missing)|{"candidate_real_domain_private_protocols_verified",
-                                     "candidate_durable_restart_verified"})
-    # Retiring old mail is a distinct, later owner action. Never use an
-    # incomplete readiness report as an automatic stop or drop permission.
-    advisory="BLOCKED" if missing else "REPORTED_COMPLETE_REQUIRES_INDEPENDENT_ATTESTATION"
-    retirement="BLOCKED" if missing or after else "REPORTED_COMPLETE_REQUIRES_INDEPENDENT_ATTESTATION"
+        pre_missing=sorted(set(pre_missing)|{
+            "candidate_real_domain_private_protocols_verified",
+            "candidate_durable_restart_verified"})
+    # An operator-signed, independently reviewed seamless handoff would need
+    # evidence of continuity. Planned incoming outage does NOT require this;
+    # the owner authorized temporary downtime, not mailbox data loss.
+    handoff_report=("BLOCKED" if pre_missing or p["new_candidate_state"]=="inactive"
+                    else "REPORTED_READY_FOR_GUARDED_HANDOFF_NOT_AUTHORIZED")
+    public_report=("BLOCKED" if p["phase"]!="post_cutover" or pre_missing or post_missing
+                   else "REPORTED_COMPLETE_REQUIRES_INDEPENDENT_ATTESTATION")
+    retirement=("BLOCKED" if public_report=="BLOCKED" or retirement_missing
+                else "REPORTED_COMPLETE_REQUIRES_INDEPENDENT_ATTESTATION")
     return {
         "schema":SCHEMA,
         "scope":"SOURCE_ONLY_UNTRUSTED_REPORT_ADVISORY",
+        "phase":p["phase"],
+        "handoff_mode":p["handoff_mode"],
         "host_ip_matches_dns":True,
-        "public_mail_handoff":advisory,
+        "private_candidate_handoff":handoff_report,
+        "public_mail_handoff":public_report,
         "old_mail_retirement":retirement,
-        "missing_cutover_checks":missing,
-        "missing_retirement_checks":after,
+        "missing_cutover_checks":pre_missing,
+        "missing_post_cutover_checks":post_missing,
+        "missing_retirement_checks":retirement_missing,
         "authority_to_stop_postfix":False,
         "authority_to_stop_opendkim":False,
         "authority_to_modify_mx_or_spf":False,
         "authority_to_delete_legacy_mail_or_backups":False,
         "requires_separate_owner_review_and_root_attestation":True,
     }
+
 def main():
     need(sys.argv[1:]==["--offline-json-stdin"],"OFFLINE_ONLY")
     raw=sys.stdin.buffer.read(65537)
