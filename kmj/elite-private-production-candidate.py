@@ -201,6 +201,92 @@ def create_cluster(password):
     pgsql(f"REVOKE CONNECT ON DATABASE {DB} FROM PUBLIC;")
     need(pgsql("SELECT count(*) FROM pg_tables WHERE schemaname='public';",DB)=="0","CANDIDATE_DB_NOT_EMPTY")
     print("KMJ_MAIL_PRODUCTION_CANDIDATE_DATABASE=CREATED_ISOLATED_CLUSTER",flush=True)
+def probe_child(good,bad,forbidden):
+    import errno
+    acct=pwd.getpwnam(USER)
+    need(os.getuid()==os.geteuid()==acct.pw_uid and os.getgid()==os.getegid()==acct.pw_gid,
+         "CANDIDATE_PROBE_UID")
+    network=old("elite-private-network-confinement.py")
+    abi=network.restrict_network((RECOVERY_PORT,*PORTS.values()),(good,))
+    def refused(fn):
+        try:fn()
+        except OSError as e:need(e.errno in (errno.EACCES,errno.EPERM,errno.EAFNOSUPPORT),"PROBE_DENIAL_ERRNO")
+        else:raise Refused("CANDIDATE_PROBE_POLICY_BYPASS")
+    sockets=[]
+    try:
+        for port in (RECOVERY_PORT,*PORTS.values()):
+            s=socket.socket();sockets.append(s);s.bind(("127.0.0.1",port));s.listen(1)
+        with socket.socket() as s:refused(lambda:s.bind(("127.0.0.1",forbidden)))
+        with socket.socket() as s:refused(lambda:s.connect(("127.0.0.1",bad)))
+        with socket.create_connection(("127.0.0.1",good),timeout=3):pass
+        with socket.socket() as s:
+            s.settimeout(2)
+            try:s.connect(("127.0.0.2",good))
+            except OSError:pass
+            else:raise Refused("CANDIDATE_IP_FILTER_BYPASS")
+        refused(lambda:socket.socket(socket.AF_INET,socket.SOCK_DGRAM).close())
+        refused(lambda:socket.socket(socket.AF_INET6,socket.SOCK_STREAM).close())
+    finally:
+        for s in sockets:s.close()
+    need(abi>=4,"CANDIDATE_LANDLOCK_ABI")
+    print("KMJ_PRODUCTION_CANDIDATE_NETWORK_PROBE=PASS",flush=True)
+def probe_network():
+    def listen(address,port):
+        s=socket.socket()
+        try:s.bind((address,port));s.listen(4);return s
+        except BaseException:s.close();raise
+    good=listen("127.0.0.1",0);bad=listen("127.0.0.1",0)
+    g=good.getsockname()[1];b=bad.getsockname()[1]
+    denied=listen("127.0.0.2",g)
+    name="kmj-mail-production-candidate-probe-"+secrets.token_hex(6)+".service"
+    try:
+        with socket.create_connection(("127.0.0.2",g),timeout=3):pass
+        x,_=denied.accept();x.close()
+        with socket.socket() as s:s.bind(("127.0.0.1",0));f=s.getsockname()[1]
+        need(len({g,b,f,*ALL_PORTS})==len(ALL_PORTS)+3,"CANDIDATE_PROBE_PORT_COLLISION")
+        out=checked(["/usr/bin/systemd-run","--unit="+name,"--wait","--pipe","--collect","--service-type=exec",
+            "-p","User="+USER,"-p","Group="+USER,"-p","NoNewPrivileges=yes",
+            "-p","CapabilityBoundingSet=","-p","AmbientCapabilities=","-p","PrivateTmp=yes",
+            "-p","ProtectSystem=strict","-p","ProtectHome=yes","-p","PrivateDevices=yes",
+            "-p","RestrictAddressFamilies=AF_UNIX AF_INET","-p","IPAddressDeny=any",
+            "-p","IPAddressAllow=127.0.0.1/32","-p","RuntimeMaxSec=20","-p","KillMode=control-group",
+            "/usr/bin/python3","-I","-B",str(SELF),"--probe-child",str(g),str(b),str(f)],
+            "CANDIDATE_HOST_NETWORK_PROBE_FAILED",timeout=45)
+        need(b"KMJ_PRODUCTION_CANDIDATE_NETWORK_PROBE=PASS" in out.splitlines(),"CANDIDATE_HOST_PROBE_EVIDENCE")
+        good.settimeout(2);conn,_=good.accept();conn.close()
+        for s in (bad,denied):
+            s.setblocking(False)
+            try:conn,_=s.accept()
+            except BlockingIOError:pass
+            else:conn.close();raise Refused("CANDIDATE_FORBIDDEN_ENDPOINT_CONNECTED")
+    finally:
+        run([SC,"stop",name],timeout=20)
+        for s in (good,bad,denied):s.close()
+    print("KMJ_MAIL_PRODUCTION_CANDIDATE_NETWORK=PASS",flush=True)
+def verify_pg_isolation(password):
+    import tempfile
+    need(pgsql("SELECT EXISTS(SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba "
+        "JOIN pg_authid a ON a.oid=r.oid WHERE d.datname='"+DB+"' AND r.rolname='"+ROLE+"' "
+        "AND d.datconnlimit=8 AND r.rolconnlimit=4 AND r.rolcanlogin AND NOT r.rolsuper "
+        "AND NOT r.rolinherit AND NOT r.rolcreatedb AND NOT r.rolcreaterole AND NOT r.rolreplication "
+        "AND NOT r.rolbypassrls AND a.rolpassword LIKE 'SCRAM-SHA-256$%' "
+        "AND NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE member=r.oid OR roleid=r.oid) "
+        "AND NOT EXISTS(SELECT 1 FROM aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) x "
+        "WHERE x.grantee=0 AND x.privilege_type='CONNECT'));")=="t","CANDIDATE_PG_ROLE_DRIFT")
+    with tempfile.TemporaryDirectory(dir="/run",prefix="kmj-mail-prod-pg-") as d:
+        pp=Path(d)/"pgpass"
+        write(pp,f"127.0.0.1:{PGPORT}:*:{ROLE}:{password}\n".encode())
+        env=dict(ENV,PGPASSFILE=str(pp),PGCONNECT_TIMEOUT="4",PGOPTIONS="-c default_transaction_read_only=on")
+        def query(host,db):
+            return run(["/usr/bin/psql","-X","-w","-q","-At","-h",host,"-p",str(PGPORT),
+                        "-U",ROLE,"-d",db,"-c","SELECT current_database(),current_user,host(inet_client_addr());"],
+                       env=env,timeout=8)
+        p=query("127.0.0.1",DB)
+        need(p.returncode==0 and p.stdout.decode().strip()==f"{DB}|{ROLE}|127.0.0.1","CANDIDATE_PG_SCRAM_LOGIN")
+        for host,db in (("127.0.0.1","postgres"),("127.0.0.1","template1"),("/var/run/postgresql",DB)):
+            p=query(host,db)
+            need(p.returncode!=0 and b"pg_hba.conf rejects connection" in p.stderr,"CANDIDATE_PG_ISOLATION")
+    print("KMJ_MAIL_PRODUCTION_CANDIDATE_PG_ISOLATION=PASS",flush=True)
 def recovery_unit():
     return f"""[Unit]
 Description=KMJ Mail Engine real-domain candidate recovery (not public)
@@ -281,6 +367,7 @@ def recovery_child():
     if "NOTIFY_SOCKET" in os.environ:env["NOTIFY_SOCKET"]=os.environ["NOTIFY_SOCKET"]
     os.execve(RUNTIME,[str(RUNTIME),"--config",str(DATA/"data"/"recovery-config.json")],env)
 def unit_identity(boot,active=False):
+    need(read(UNIT_PATH,65536,0o644)==recovery_unit().encode(),"CANDIDATE_UNIT_FILE_DRIFT")
     s=boot.show(UNIT)
     need(s.get("LoadState")=="loaded" and s.get("FragmentPath")==str(UNIT_PATH) and not s.get("DropInPaths")
          and s.get("NeedDaemonReload")=="no" and s.get("User")==USER and s.get("Group")==USER
@@ -410,6 +497,7 @@ def prepare(pr,head,own):
     need(signed.get("owner_signature_verified") is True and signed.get("binary_verified") is True
          and signed.get("source_sha")==SOURCE and signed.get("binary_sha256")==BINARY_SHA,"SIGNED_BINARY_REQUIRED")
     verify_live(boot)
+    need(boot.sql("SELECT count(*) FROM pg_roles WHERE rolname=\'"+ROLE+"\';")=="0","SHARED_CLUSTER_ROLE_COLLISION")
     for exe in ("/usr/bin/pg_createcluster","/usr/bin/pg_ctlcluster","/usr/lib/postgresql/16/bin/initdb"):
         need(os.path.isfile(exe) and os.access(exe,os.X_OK),"EXISTING_PG16_TOOLS_REQUIRED")
     # Require original root-owned staging runtime and compare its exact bytes.
@@ -441,7 +529,9 @@ def prepare(pr,head,own):
         write(ETC/"review.json",canonical(review))
         write(UNIT_PATH,recovery_unit().encode(),0o644)
         checked([SC,"daemon-reload"],"CANDIDATE_DAEMON_RELOAD")
+        probe_network()
         create_cluster(password)
+        verify_pg_isolation(password)
         cert,key=private_tls()
         started=True;pid=start_recovery(boot)
         call=lambda obj,op,args:registry(boot,pid,admin,obj,op,args)
@@ -481,6 +571,9 @@ def prepare(pr,head,own):
         raise
     finally:os.umask(previous)
 def main():
+    if len(sys.argv)==5 and sys.argv[1]=="--probe-child":
+        need(Path(__file__).resolve()==SELF,"INSTALLED_REVIEWED_PROFILE_REQUIRED")
+        probe_child(*map(int,sys.argv[2:]));return
     if sys.argv[1:]==["--recovery-child"]:
         recovery_child();return
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
