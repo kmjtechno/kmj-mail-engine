@@ -42,7 +42,7 @@ def listeners():
             "protocol":protocol,
             "bind":{"127.0.0.1:"+str(private):True},
             "useTls":True,
-            "tlsImplicit":implicit,
+            "implicitTls":implicit,
             "socketReusePort":False,
             "maxConnections":32,
             # Stalwart accepts PROXY v1/v2 only from the trusted network on
@@ -102,15 +102,15 @@ def clamav_milter_spec():
     return {
         "hostname":"127.0.0.1",
         "port":MILTER_PORT,
-        "stages":["data"],
+        "stages":{"data":True},
         "enable":{"else":"true"},
         "tempFailOnError":True,
         "protocolVersion":"v6",
         "useTls":False,
         "allowInvalidCerts":False,
-        "connectTimeout":"5s",
-        "commandTimeout":"15s",
-        "dataTimeout":"60s",
+        "timeoutConnect":"5s",
+        "timeoutCommand":"15s",
+        "timeoutData":"60s",
         "maxResponseSize":65536,
     }
 def nginx_jmap_location():
@@ -168,10 +168,10 @@ def plan():
     need("proxy_ssl_verify on;" in ng and
          "proxy_ssl_name "+MAIL_HOST+";" in ng,"JMAP_TLS_VERIFY")
     need(av["hostname"]=="127.0.0.1" and av["port"]==7357 and
-         av["stages"]==["data"] and av["tempFailOnError"] is True and
+         av["stages"]=={"data":True} and av["tempFailOnError"] is True and
          av["enable"]=={"else":"true"} and
-         av["connectTimeout"]=="5s" and av["commandTimeout"]=="15s" and
-         av["dataTimeout"]=="60s",
+         av["timeoutConnect"]=="5s" and av["timeoutCommand"]=="15s" and
+         av["timeoutData"]=="60s",
          "CLAMAV_FAIL_CLOSED_MILTER_ONLY")
     return {
         "scope":"SOURCE_ONLY_NOT_DEPLOYED",
