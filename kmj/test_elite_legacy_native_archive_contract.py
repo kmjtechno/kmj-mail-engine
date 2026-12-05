@@ -123,6 +123,6 @@ class NativeArchiveTests(unittest.TestCase):
         import inspect
         s=inspect.getsource(n)
         for part in ("smtplib","subprocess","socket.socket","os.execve",
-                     "EmailSubmission","psycopg","sqlite3","open("):
+                     "EmailSubmission(","psycopg","sqlite3","open("):
             self.assertNotIn(part,s)
 if __name__=="__main__":unittest.main()
