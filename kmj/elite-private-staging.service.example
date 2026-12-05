@@ -24,7 +24,9 @@ ExecStartPre=/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine-staging-r
 # Original candidate is 0700/0500 root-only: never chmod it for service use.
 # Root supervisor installs a distinct verified root-owned runtime with narrowly
 # scoped traversal/execute permissions only after the applicable admission gate.
-ExecStart=/opt/kmj-mail-engine/staging/releases/052c22c7e25eb66057a0c99593dc7804e4aadf2a/kmj-mail-engine --config=%d/config.json
+# Root-installed, reviewed network guard from the signed runtime deployment PR.
+# Enforces inherited Landlock ABI4 TCP ports and non-TCP socket denial before exec.
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-private-network-confinement.py --steady
 LoadCredential=config.json:/etc/kmj-mail-engine/staging/config.json
 NotifyAccess=main
 # Re-enter the reviewed root activation profile for every restart during staging.
@@ -47,8 +49,9 @@ LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET
 IPAddressDeny=any
 IPAddressAllow=127.0.0.1/32
-# Defense in depth; the application must also bind only loopback. Check kernel
-# and systemd enforcement in a disposable fixture before any installation.
+# Defense in depth: systemd BPF bind hooks may be ineffective on Elite.
+# Mandatory launcher Landlock/seccomp and independent host IP filter test.
+# Application must also bind only loopback; no public listeners.
 SocketBindDeny=any
 SocketBindAllow=ipv4:tcp:2527
 SocketBindAllow=ipv4:tcp:1993
