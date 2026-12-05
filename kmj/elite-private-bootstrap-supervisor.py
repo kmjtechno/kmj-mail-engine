@@ -42,7 +42,8 @@ PORT=28444
 PORTS={2527,1993,28443,28444}
 FILES=("elite-private-runtime-install.py","elite-private-bootstrap-contract.py",
        "elite-private-recovery-orchestration.py","elite-private-recovery-transport.py",
-       "elite-private-recovery-launch.py","elite-private-tls.py")
+       "elite-private-recovery-launch.py","elite-private-tls.py",
+       "elite-private-network-confinement.py")
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C","LC_ALL":"C"}
 SC="/usr/bin/systemctl"
 SS="/usr/bin/ss"
