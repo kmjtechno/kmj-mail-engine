@@ -1,7 +1,9 @@
 # REVIEW-ONLY TEMPLATE - DO NOT INSTALL OR ENABLE UNTIL POLICY APPROVAL.
 # Separate private staging. Unlike upstream service: NO Conflicts=postfix.
-# Requires independently installed root-owned exact-SHA supervisor guard,
-# verified private config credentials, and dedicated least-privileged DB.
+# STEADY-STATE ONLY: requires separately reviewed, installed root supervisor
+# activation gate, immutable admitted runtime and bootstrapped private registry.
+# The existing Ed25519 policy remains authoritative until independent approval
+# of the alternative. This example is not itself an admission or installer.
 [Unit]
 Description=KMJ Mail Engine private staging (not production mail)
 After=network-online.target postgresql.service
@@ -13,11 +15,19 @@ Type=notify
 User=kmjmailstg
 Group=kmjmailstg
 WorkingDirectory=/var/lib/kmj-mail-engine/staging/data
-ExecStartPre=/usr/local/libexec/kmj-mail-engine-staging-exact-sha-admission
-ExecStart=/var/lib/kmj-mail-engine/staging/candidates/052c22c7e25eb66057a0c99593dc7804e4aadf2a/kmj-mail-engine --config=/run/credentials/kmj-mail-engine-staging.service/config.json
+# Runs as kmjmailstg, NOT root. This separate preflight is not yet implemented;
+# it must fail closed on a missing, expired, or wrong-SHA activation receipt,
+# verify the immutable runtime and private registry/listener qualification, and
+# cannot grant admission, run privileged commands or read root-only credentials.
+ExecStartPre=/usr/local/libexec/kmj-mail-engine-staging-runtime-preflight
+# Original candidate is 0700/0500 root-only: never chmod it for service use.
+# Root supervisor installs a distinct verified root-owned runtime with narrowly
+# scoped traversal/execute permissions only after the applicable admission gate.
+ExecStart=/opt/kmj-mail-engine/staging/releases/052c22c7e25eb66057a0c99593dc7804e4aadf2a/kmj-mail-engine --config=%d/config.json
 LoadCredential=config.json:/etc/kmj-mail-engine/staging/config.json
-Restart=on-failure
-RestartSec=5s
+NotifyAccess=main
+# Re-enter the reviewed root activation profile for every restart during staging.
+Restart=no
 TimeoutStartSec=90s
 LimitNOFILE=65536
 UMask=0077
@@ -33,11 +43,19 @@ ProtectControlGroups=true
 PrivateDevices=true
 RestrictSUIDSGID=true
 LockPersonality=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET
 IPAddressDeny=any
-IPAddressAllow=localhost
-ReadWritePaths=/var/lib/kmj-mail-engine/staging/data
+IPAddressAllow=127.0.0.1/32
+# Defense in depth; the application must also bind only loopback. Check kernel
+# and systemd enforcement in a disposable fixture before any installation.
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:2527
+SocketBindAllow=ipv4:tcp:1993
+SocketBindAllow=ipv4:tcp:28443
+ReadWritePaths=/var/lib/kmj-mail-engine/staging/data /var/lib/kmj-mail-engine/staging/logs
 
 # No [Install] section: it cannot be enabled for auto-start by default.
-# Private listener pins, Postfix port non-overlap, PG creds and rollback are
-# validated separately by owner/root supervisor before starting this service.
+# This steady-state example cannot bootstrap an empty registry. A separately
+# reviewed private recovery/bootstrap profile must prove loopback-only access,
+# TLS, dedicated DB isolation, listener configuration and clean rollback first.
+# Do not install this example while the non-root preflight or policy review is missing.
