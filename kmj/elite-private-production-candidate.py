@@ -5,11 +5,18 @@ Reuse the exact signed staging binary without touching the live staging DB,
 Postfix, OpenDKIM, Nginx, MX, or Main Platform. A separate local PG16 cluster
 and service identity prevent changes to shared cluster HBA or live mail.
 Only a loopback recovery listener is started; it is stopped after registry
-readback. No customer mail import or durable/public activation authorization.
+readback. A private candidate may then run and qualify its local protocols.
+No customer mail import or durable/public activation authorization.
 """
 import base64
 import hashlib
 import http.client
+from http.client import HTTPSConnection
+import imaplib
+import smtplib
+import ssl
+from email import policy, message_from_bytes
+from email.message import EmailMessage
 import json
 import os
 from pathlib import Path
@@ -47,9 +54,14 @@ PORTS={"smtp":3527,"imap":3993,"http":38443}
 ALL_PORTS={PGPORT,RECOVERY_PORT,*PORTS.values()}
 DOMAIN="kmjtechno.com"
 HOST="mail."+DOMAIN
-ACCOUNTS=("info","mail-pilot")
+ACCOUNTS=("info","mail-pilot","qa-private")
+TEST_ACCOUNTS=("mail-pilot","qa-private")
+CA=ETC/"tls"/"ca.pem"
+MAIL="urn:ietf:params:jmap:mail"
 UNIT="kmj-mail-engine-production-candidate-recovery.service"
 UNIT_PATH=Path("/etc/systemd/system")/UNIT
+STEADY_UNIT="kmj-mail-engine-production-candidate.service"
+STEADY_PATH=UNIT_PATH.with_name(STEADY_UNIT)
 PGCONF=Path("/etc/postgresql/16")/CLUSTER
 PGDATA=Path("/var/lib/postgresql/16")/CLUSTER
 CORE="urn:ietf:params:jmap:core"
@@ -138,7 +150,7 @@ def verify_live(boot):
     need(s.get("ActiveState")=="active" and int(s["MainPID"])>1
          and os.readlink("/proc/"+s["MainPID"]+"/exe")==str(STAGING),"PRIVATE_STAGING_NOT_LIVE")
     boot.ports_free(ALL_PORTS)
-    need(not any(os.path.lexists(p) for p in (ETC,DATA,RUNTIME.parents[2],PGCONF,PGDATA,SELF,UNIT_PATH)),
+    need(not any(os.path.lexists(p) for p in (ETC,DATA,RUNTIME.parents[2],PGCONF,PGDATA,SELF,UNIT_PATH,STEADY_PATH)),
          "EXISTING_CANDIDATE_STATE_NO_OVERWRITE")
     try:pwd.getpwnam(USER)
     except KeyError:pass
@@ -159,7 +171,7 @@ def listener_props():
              "useTls":True,"implicitTls":p!="smtp","socketReusePort":False,"maxConnections":32}
             for p,port in PORTS.items()}
 def account_props(domain_id,passwords):
-    need(type(passwords) is dict and set(passwords)==set(ACCOUNTS) and len(set(passwords.values()))==2,
+    need(type(passwords) is dict and set(passwords)==set(ACCOUNTS) and len(set(passwords.values()))==len(ACCOUNTS),
          "CANDIDATE_ACCOUNT_SET")
     need(all(type(p) is str and re.fullmatch("[A-Za-z0-9_-]{32,128}",p) for p in passwords.values()),
          "CANDIDATE_ACCOUNT_SECRET")
@@ -324,8 +336,9 @@ SocketBindDeny=any
 SocketBindAllow=ipv4:tcp:{RECOVERY_PORT}
 ReadWritePaths={DATA}/data {DATA}/logs
 """
-def credential(name,acct):
-    directory=Path("/run/credentials")/UNIT
+def credential(name,acct,unit=UNIT):
+    need(unit in (UNIT,STEADY_UNIT),"FIXED_CANDIDATE_UNIT")
+    directory=Path("/run/credentials")/unit
     need(os.environ.get("CREDENTIALS_DIRECTORY")==str(directory),"CANDIDATE_CREDENTIAL_DIRECTORY")
     guard=old("elite-private-recovery-launch.py")
     fd=os.open(directory/name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -397,7 +410,7 @@ def stop_recovery(boot):
     need(unit_identity(boot)["ActiveState"]=="inactive","CANDIDATE_RECOVERY_STOP_NOT_PROVEN")
     boot.ports_free({RECOVERY_PORT,*PORTS.values()})
 def registry(boot,pid,password,obj,op,args):
-    need((obj,op) in {("Bootstrap","get"),("Bootstrap","set"),("Domain","get"),("Account","get"),
+    need((obj,op) in {("Bootstrap","get"),("Bootstrap","set"),("Domain","get"),("Domain","set"),("MtaStageRcpt","get"),("MtaStageRcpt","set"),("Account","get"),
          ("Account","set"),("Certificate","get"),("Certificate","set"),("SystemSettings","get"),
          ("SystemSettings","set"),("NetworkListener","get"),("NetworkListener","set")},
          "FIXED_CANDIDATE_REGISTRY_METHOD")
@@ -444,6 +457,19 @@ def updated(result,id):
 def provision(call,bootstrap_id,passwords,cert,key):
     d=rows(call("Domain","get",{"properties":["id","name"]}),1)[0]
     need(d.get("name")==DOMAIN,"CANDIDATE_REAL_DOMAIN");did=oid(d.get("id"))
+    domain_settings={"allowRelaying":False,"certificateManagement":{"@type":"Manual"},
+        "dkimManagement":{"@type":"Manual"},"dnsManagement":{"@type":"Manual"},"catchAllAddress":None}
+    updated(call("Domain","set",{"update":{did:domain_settings}}),did)
+    observed_domain=rows(call("Domain","get",{"ids":[did],"properties":["id","name",*domain_settings]}),1)[0]
+    need(observed_domain.get("id")==did and observed_domain.get("name")==DOMAIN and
+         all(k in observed_domain and observed_domain[k]==v for k,v in domain_settings.items()),"CANDIDATE_DOMAIN_POLICY")
+    rcpt=rows(call("MtaStageRcpt","get",{"properties":["id","allowRelaying"]}),1)[0]
+    rid=oid(rcpt.get("id"))
+    updated(call("MtaStageRcpt","set",{"update":{rid:{"allowRelaying":{"else":"false"}}}}),rid)
+    relay=rows(call("MtaStageRcpt","get",{"ids":[rid],"properties":["id","allowRelaying"]}),1)[0]
+    expression=relay.get("allowRelaying")
+    need(relay.get("id")==rid and type(expression) is dict and expression.get("else")=="false"
+         and not expression.get("match"),"CANDIDATE_EXTERNAL_RELAY_NOT_DISABLED")
     native=rows(call("Account","get",{"properties":["id","name","domainId","roles","@type","description"]}),1)[0]
     need(native.get("name")=="admin" and native.get("domainId")==did and native.get("roles")=={"@type":"Admin"}
          and native.get("@type")=="User" and native.get("description")=="System administrator","CANDIDATE_NATIVE_ADMIN")
@@ -465,8 +491,9 @@ def provision(call,bootstrap_id,passwords,cert,key):
         need(all(type(actual[ids[name]].get(k)) is type(v) and actual[ids[name]].get(k)==v for k,v in spec.items()),
              "CANDIDATE_LISTENER_DRIFT")
     observed={oid(r.get("id")):r for r in rows(call("Account","get",
-        {"properties":["id","name","domainId","roles","@type"]}),3)}
+        {"properties":["id","name","domainId","roles","@type","description"]}),len(ACCOUNTS)+1)}
     need(set(observed)=={oid(native["id"]),*aids.values()},"CANDIDATE_ACCOUNT_IDS")
+    need(observed[oid(native["id"])]==native,"CANDIDATE_NATIVE_ADMIN_DRIFT")
     for name,aid in aids.items():
         row=observed[aid];need(row.get("name")==name and row.get("domainId")==did and
             row.get("roles")=={"@type":"User"} and row.get("@type")=="User","CANDIDATE_ACCOUNT_DRIFT")
@@ -489,6 +516,315 @@ def private_tls():
     cmd("verify","-CAfile",str(d/"ca.pem"),"-purpose","sslserver","-verify_ip","127.0.0.1",str(d/"server.pem"))
     for p in d.iterdir():os.chmod(p,0o600)
     return read(d/"server.pem",16384,0o600).decode(),read(d/"server.key",16384,0o600).decode()
+def smtp_tls(ctx):
+    s=smtplib.SMTP("127.0.0.1",PORTS["smtp"],timeout=12)
+    try:
+        need(s.ehlo("kmj-qualification.test")[0]==250 and s.has_extn("starttls"),"SMTP_STARTTLS_REQUIRED")
+        need(s.starttls(context=ctx)[0]==220 and s.ehlo("kmj-qualification.test")[0]==250,"SMTP_TLS_FAILED")
+        need(s.has_extn("auth"),"SMTP_AUTH_MISSING")
+        return s
+    except BaseException:s.close();raise
+def jmap_http(ctx,user,password,path,body=None):
+    need(user in tuple(name+"@"+DOMAIN for name in ACCOUNTS) and
+         ((path=="/jmap/session" and body is None) or (path=="/jmap/" and type(body) is dict)),
+         "FIXED_PRIVATE_JMAP_REQUEST")
+    token=base64.b64encode((user+":"+password).encode("ascii")).decode("ascii")
+    conn=HTTPSConnection("127.0.0.1",PORTS["http"],context=ctx,timeout=10)
+    try:
+        conn.request("GET" if body is None else "POST",path,
+             None if body is None else json.dumps(body).encode(),
+             {"Authorization":"Basic "+token,"Accept":"application/json","Content-Type":"application/json",
+              "Accept-Encoding":"identity"})
+        r=conn.getresponse()
+        need(r.status==200 and r.getheader("Content-Type","").split(";",1)[0].lower().strip()=="application/json"
+             and r.getheader("Content-Encoding","identity").lower()=="identity","JMAP_HTTP")
+        raw=r.read(1048577);need(0<len(raw)<=1048576,"JMAP_RESPONSE_SIZE")
+        return strict(raw)
+    finally:conn.close()
+def call(ctx,user,password,method,args):
+    d=jmap_http(ctx,user,password,"/jmap/",{"using":[CORE,MAIL],"methodCalls":[[method,args,"kmj-qual"]]})
+    rows=d.get("methodResponses")
+    need(type(rows) is list and len(rows)==1 and type(rows[0]) is list and len(rows[0])==3
+         and rows[0][2]=="kmj-qual" and type(rows[0][1]) is dict,"JMAP_ENVELOPE")
+    return rows[0][0],rows[0][1]
+MAX_MAILBOX=128
+MAX_MESSAGE=65536
+ID_RE=re.compile("[A-Za-z0-9_-]{1,255}")
+UID_RE=re.compile(rb"[1-9][0-9]*")
+
+def imap_ids(c):
+    # A selected mailbox can have a stale sequence/UID view until NOOP.
+    need(c.noop()[0]=="OK","IMAP_NOOP")
+    typ,data=c.uid("SEARCH",None,"ALL")
+    need(typ=="OK" and type(data) is list and len(data)==1 and type(data[0]) is bytes,
+         "IMAP_SEARCH")
+    ids=data[0].split()
+    need(len(ids)<=MAX_MAILBOX and len(set(ids))==len(ids)
+         and all(UID_RE.fullmatch(i) for i in ids),"IMAP_MAILBOX_BOUND")
+    return ids
+
+def imap_message(c,uid):
+    # Fetch only a bounded synthetic message; never print content.
+    typ,data=c.uid("FETCH",uid,"(RFC822.SIZE)")
+    need(typ=="OK" and type(data) is list and len(data)==1 and type(data[0]) is bytes,
+         "IMAP_SIZE")
+    size=re.findall(rb"RFC822[.]SIZE ([0-9]+)",data[0],flags=re.I)
+    need(len(size)==1 and 0<int(size[0])<=MAX_MESSAGE,"IMAP_MESSAGE_BOUND")
+    typ,data=c.uid("FETCH",uid,"(BODY.PEEK[])")
+    payload=[x[1] for x in data if type(x) is tuple and len(x)==2 and type(x[1]) is bytes]
+    need(typ=="OK" and len(payload)==1 and len(payload[0])==int(size[0]),"IMAP_FETCH")
+    return message_from_bytes(payload[0],policy=policy.default)
+
+def check_imap_witness(c,own,foreign,recipient,sender):
+    msg,nonce=own
+    other_id=str(foreign[0]["Message-ID"])
+    own_id=str(msg["Message-ID"])
+    cache={}
+    deadline=time.monotonic()+60
+    while True:
+        ids=imap_ids(c)
+        for uid in ids:
+            if uid not in cache:cache[uid]=imap_message(c,uid)
+        visible=[cache[uid] for uid in ids]
+        need(not any(str(m["Message-ID"])==other_id for m in visible),"IMAP_CROSS_ACCOUNT_LEAK")
+        matches=[m for m in visible if str(m["Message-ID"])==own_id]
+        need(len(matches)<=1,"IMAP_DUPLICATE_WITNESS")
+        if matches:
+            observed=matches[0];body=observed.get_body(preferencelist=("plain",))
+            need(str(observed["Subject"])==str(msg["Subject"])
+                 and str(observed["From"])==sender and str(observed["To"])==recipient
+                 and body is not None and body.get_content().strip()=="KMJ synthetic private qualification "+nonce,
+                 "IMAP_WITNESS_MISMATCH")
+            return
+        if time.monotonic()>=deadline:
+            raise Refused("IMAP_INBOX_EMPTY_AFTER_DELIVERY" if not ids else "IMAP_EXACT_WITNESS_NOT_IN_INBOX")
+        time.sleep(1)
+
+def jmap_messages(ctx,user,password,aid):
+    m,d=call(ctx,user,password,"Email/query",
+             {"accountId":aid,"limit":MAX_MAILBOX+1,"calculateTotal":True})
+    ids=d.get("ids")
+    need(m=="Email/query" and d.get("accountId")==aid and type(ids) is list
+         and type(d.get("total")) is int and d["total"]==len(ids)<=MAX_MAILBOX
+         and d.get("position")==0 and all(type(i) is str and ID_RE.fullmatch(i) for i in ids)
+         and len(set(ids))==len(ids),"JMAP_COMPLETE_MAILBOX_BOUND")
+    out=[]
+    for start in range(0,len(ids),20):
+        part=ids[start:start+20]
+        m,d=call(ctx,user,password,"Email/get",{"accountId":aid,"ids":part,
+            "properties":["id","subject","messageId","from","to"]})
+        rows=d.get("list")
+        need(m=="Email/get" and d.get("accountId")==aid and d.get("notFound")==[]
+             and type(rows) is list and len(rows)==len(part)
+             and all(type(x) is dict and type(x.get("id")) is str for x in rows)
+             and {x["id"] for x in rows}==set(part),"JMAP_GET")
+        out.extend(rows)
+    return out
+
+def check_jmap_witness(ctx,user,password,aid,own,foreign,sender):
+    msg,nonce=own
+    own_id=nonce+"@"+DOMAIN
+    other_id=foreign[1]+"@"+DOMAIN
+    deadline=time.monotonic()+60
+    while True:
+        rows=jmap_messages(ctx,user,password,aid)
+        need(all(x.get("messageId") is None or
+                 (type(x["messageId"]) is list and all(type(i) is str for i in x["messageId"]))
+                 for x in rows),"JMAP_MESSAGE_ID_SCHEMA")
+        need(not any(other_id in (x.get("messageId") or []) for x in rows),"JMAP_CROSS_ACCOUNT_LEAK")
+        matches=[x for x in rows if own_id in (x.get("messageId") or [])]
+        need(len(matches)<=1,"JMAP_DUPLICATE_WITNESS")
+        if matches:
+            item=matches[0]
+            need(item.get("messageId")==[own_id] and item.get("subject")==str(msg["Subject"])
+                 and type(item.get("from")) is list and len(item["from"])==1
+                 and type(item["from"][0]) is dict and item["from"][0].get("email")==sender
+                 and type(item.get("to")) is list and len(item["to"])==1
+                 and type(item["to"][0]) is dict and item["to"][0].get("email")==user,
+                 "JMAP_WITNESS_MISMATCH")
+            return item["id"]
+        if time.monotonic()>=deadline:raise Refused("JMAP_EXACT_WITNESS_MISSING")
+        time.sleep(1)
+
+def qualify_mail(accounts,alive):
+    ctx=ssl.create_default_context(cafile=str(CA));ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+    names=TEST_ACCOUNTS;users={k:k+"@"+DOMAIN for k in names}
+    witness={}
+    with smtp_tls(ctx) as s:
+        code,_=s.mail(users["mail-pilot"])
+        if code==250:code,_=s.rcpt("blocked@example.test")
+        need(500<=code<=599,"UNAUTHENTICATED_RELAY_NOT_DENIED")
+        s.rset()
+    for sender,recipient in (("mail-pilot","qa-private"),("qa-private","mail-pilot")):
+        alive()
+        with smtp_tls(ctx) as s:
+            try:s.auth("PLAIN",lambda challenge=None:"\0"+users[sender]+"\0"+accounts[recipient])
+            except smtplib.SMTPAuthenticationError as e:need(e.smtp_code==535,"SMTP_WRONG_CREDENTIAL_ERROR")
+            else:raise Refused("SMTP_WRONG_CREDENTIAL_ACCEPTED")
+        nonce=secrets.token_hex(16)
+        msg=EmailMessage(policy=policy.SMTP)
+        msg["From"]=users[sender];msg["To"]=users[recipient]
+        msg["Subject"]="KMJ private witness "+nonce
+        msg["Message-ID"]="<"+nonce+"@"+DOMAIN+">"
+        msg.set_content("KMJ synthetic private qualification "+nonce)
+        with smtp_tls(ctx) as s:
+            need(s.login(users[sender],accounts[sender])[0]==235,"SMTP_AUTH_FAILED")
+            code,_=s.mail(users[recipient])
+            need(500<=code<=599,"CROSS_ACCOUNT_SENDER_NOT_DENIED")
+            need(s.rset()[0]==250,"SMTP_RESET")
+            need(s.mail(users[sender])[0]==250,"SMTP_MAIL")
+            need(500<=s.rcpt("blocked@example.test")[0]<=599,"AUTHENTICATED_EXTERNAL_RELAY_NOT_DENIED")
+            need(s.rset()[0]==250,"SMTP_RESET")
+            need(not s.sendmail(users[sender],[users[recipient]],msg.as_bytes()),"SMTP_DELIVERY_FAILED")
+        witness[recipient]=(msg,nonce)
+    print("KMJ_MAIL_PRODUCTION_CANDIDATE_SMTP_AUTHENTICATED_ACCEPTANCE=PASS",flush=True)
+    jmap={}
+    for name in names:
+        alive();other="qa-private" if name=="mail-pilot" else "mail-pilot"
+        with imaplib.IMAP4_SSL("127.0.0.1",PORTS["imap"],ssl_context=ctx,timeout=12) as c:
+            need(c.login(users[name],accounts[name])[0]=="OK","IMAP_LOGIN")
+            need(c.select("INBOX",readonly=True)[0]=="OK","IMAP_INBOX")
+            check_imap_witness(c,witness[name],witness[other],users[name],users[other])
+        print("KMJ_MAIL_PRODUCTION_CANDIDATE_IMAP_EXACT_WITNESS="+name.upper()+"_PASS",flush=True)
+        session=jmap_http(ctx,users[name],accounts[name],"/jmap/session")
+        caps=session.get("capabilities",{});aid=session.get("primaryAccounts",{}).get(MAIL)
+        own=session.get("accounts",{})
+        need(CORE in caps and MAIL in caps and type(aid) is str and ID_RE.fullmatch(aid)
+             and type(own) is dict and set(own)=={aid} and type(own[aid]) is dict
+             and own[aid].get("isPersonal") is True and MAIL in own[aid].get("accountCapabilities",{}),
+             "JMAP_ACCOUNT_IDENTITY")
+        eid=check_jmap_witness(ctx,users[name],accounts[name],aid,witness[name],witness[other],users[other])
+        jmap[name]=(aid,eid)
+        print("KMJ_MAIL_PRODUCTION_CANDIDATE_JMAP_EXACT_WITNESS="+name.upper()+"_PASS",flush=True)
+    need(jmap["mail-pilot"][0]!=jmap["qa-private"][0],"JMAP_ACCOUNT_COLLISION")
+    for name,other in (("mail-pilot","qa-private"),("qa-private","mail-pilot")):
+        m,d=call(ctx,users[name],accounts[name],"Email/get",
+                 {"accountId":jmap[other][0],"ids":[jmap[other][1]],"properties":["id","subject"]})
+        need(m=="error" and d.get("type") in ("forbidden","accountNotFound") and
+             not any(k in d for k in ("list","ids","notFound")),"JMAP_CROSS_ACCOUNT_NOT_DENIED")
+    # Real production-address mailbox must remain empty: qualification only
+    # uses the two private QA accounts, never synthetic data in info@.
+    with imaplib.IMAP4_SSL("127.0.0.1",PORTS["imap"],ssl_context=ctx,timeout=12) as c:
+        need(c.login("info@"+DOMAIN,accounts["info"])[0]=="OK","REAL_MAILBOX_IMAP_LOGIN")
+        need(c.select("INBOX",readonly=True)[0]=="OK" and imap_ids(c)==[],"REAL_MAILBOX_NOT_EMPTY")
+    session=jmap_http(ctx,"info@"+DOMAIN,accounts["info"],"/jmap/session")
+    aid=session.get("primaryAccounts",{}).get(MAIL)
+    need(type(aid) is str and ID_RE.fullmatch(aid) and set(session.get("accounts",{}))=={aid}
+         and aid not in {x[0] for x in jmap.values()},"REAL_MAILBOX_JMAP_IDENTITY")
+    need(jmap_messages(ctx,"info@"+DOMAIN,accounts["info"],aid)==[],"REAL_MAILBOX_NOT_EMPTY")
+    print("KMJ_MAIL_PRODUCTION_CANDIDATE_INFO_MAILBOX=EMPTY_SCOPED_LOGIN_PASS",flush=True)
+    alive()
+
+def steady_unit():
+    return recovery_unit().replace(
+        "real-domain candidate recovery (not public)","private real-domain candidate (not public)"
+    ).replace(
+        f"ConditionPathExists={ETC}/recovery-admin",f"ConditionPathExists={ETC}/bootstrap-evidence.json"
+    ).replace("--recovery-child","--steady-child").replace(
+        f"LoadCredential=recovery-admin:{ETC}/recovery-admin\n",""
+    ).replace(
+        f"SocketBindAllow=ipv4:tcp:{RECOVERY_PORT}",
+        "\n".join(f"SocketBindAllow=ipv4:tcp:{p}" for p in PORTS.values())
+    )
+def steady_policy(profile_sha,config_sha,bootstrap_sha,now):
+    return {"scope":"REVIEWED_PRIVATE_REAL_DOMAIN_CANDIDATE_ONLY",
+        "source_sha":SOURCE,"binary_sha256":BINARY_SHA,
+        "profile_sha256":profile_sha,"config_sha256":config_sha,
+        "bootstrap_evidence_sha256":bootstrap_sha,"issued_at":now,"expires_at":now+3600}
+def inspect_steady_policy(doc,own_sha,config_sha,now):
+    need(type(doc) is dict and set(doc)=={"scope","source_sha","binary_sha256","profile_sha256",
+         "config_sha256","bootstrap_evidence_sha256","issued_at","expires_at"}
+         and doc["scope"]=="REVIEWED_PRIVATE_REAL_DOMAIN_CANDIDATE_ONLY"
+         and doc["source_sha"]==SOURCE and doc["binary_sha256"]==BINARY_SHA
+         and doc["profile_sha256"]==own_sha and doc["config_sha256"]==config_sha
+         and type(doc["bootstrap_evidence_sha256"]) is str and re.fullmatch("[a-f0-9]{64}",doc["bootstrap_evidence_sha256"])
+         and type(doc["issued_at"]) is int and type(doc["expires_at"]) is int
+         and doc["issued_at"]<=now<doc["expires_at"]<=doc["issued_at"]+3600,"CANDIDATE_STEADY_POLICY")
+def steady_child():
+    acct=pwd.getpwnam(USER)
+    need(os.getuid()==os.geteuid()==acct.pw_uid and os.getgid()==os.getegid()==acct.pw_gid
+         and Path(__file__).resolve()==SELF,"CANDIDATE_NONROOT_IDENTITY")
+    cfg=credential("config.json",acct,STEADY_UNIT)
+    inspect_steady_policy(strict(read(RUNTIME.parent/"steady-policy.json",16384,0o440)),
+                          sha(read(SELF,262144,0o444)),sha(cfg),int(time.time()))
+    parsed=strict(cfg);need(parsed==config(parsed["authSecret"]["secret"]),"CANDIDATE_CONFIG_SCHEMA")
+    parents(RUNTIME)
+    fd=os.open(RUNTIME,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as f:
+        s=os.fstat(f.fileno())
+        need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_gid==acct.pw_gid and s.st_nlink==1
+             and stat.S_IMODE(s.st_mode)==0o550 and s.st_size==BINARY_BYTES
+             and hashlib.file_digest(f,"sha256").hexdigest()==BINARY_SHA,"CANDIDATE_BINARY_PIN")
+    net=old("elite-private-network-confinement.py")
+    net.restrict_network(tuple(PORTS.values()),(PGPORT,))
+    env=dict(ENV,HOME=str(DATA/"data"),STALWART_HOSTNAME=HOST,
+             STALWART_PUBLIC_URL=f"https://127.0.0.1:{PORTS['http']}")
+    if "NOTIFY_SOCKET" in os.environ:env["NOTIFY_SOCKET"]=os.environ["NOTIFY_SOCKET"]
+    cred=Path("/run/credentials")/STEADY_UNIT/"config.json"
+    os.execve(RUNTIME,[str(RUNTIME),"--config",str(cred)],env)
+def steady_identity(boot,active=False):
+    need(read(STEADY_PATH,65536,0o644)==steady_unit().encode(),"CANDIDATE_STEADY_UNIT_DRIFT")
+    s=boot.show(STEADY_UNIT)
+    need(s.get("LoadState")=="loaded" and s.get("FragmentPath")==str(STEADY_PATH)
+         and not s.get("DropInPaths") and s.get("NeedDaemonReload")=="no"
+         and s.get("User")==USER and s.get("Group")==USER and s.get("UnitFileState")=="static",
+         "CANDIDATE_STEADY_UNIT_IDENTITY")
+    if active:
+        pid=int(s["MainPID"])
+        need(s["ActiveState"]=="active" and s["SubState"]=="running" and pid>1
+             and Path(f"/proc/{pid}").stat().st_uid==pwd.getpwnam(USER).pw_uid
+             and os.readlink(f"/proc/{pid}/exe")==str(RUNTIME),"CANDIDATE_STEADY_PROCESS")
+        observed=[(a,p) for a,_,p in boot.socket_rows(boot.sockets()) if pid in p]
+        need(len(observed)==3 and {a for a,p in observed}=={f"127.0.0.1:{port}" for port in PORTS.values()}
+             and all(p=={pid} for a,p in observed),"CANDIDATE_STEADY_LISTENER")
+        return pid
+    return s
+def activate_private_candidate(boot,own,raw,passwords,review):
+    # Start only the separate candidate; production routing and durable restart
+    # remain prohibited. Actual protocol receipt is created only after tests.
+    boot.existing_mail()
+    need(boot.show(boot.STEADY)["ActiveState"]=="active" and
+         unit_identity(boot)["ActiveState"]=="inactive","CANDIDATE_ACTIVATION_BOUNDARY")
+    boot.ports_free({RECOVERY_PORT,*PORTS.values()})
+    evidence=read(ETC/"bootstrap-evidence.json",32768,0o600)
+    obj=strict(evidence)
+    need(obj.get("scope")=="ACTUAL_PRIVATE_REAL_DOMAIN_REGISTRY" and obj.get("source_sha")==SOURCE
+         and obj.get("review")==review and obj.get("config_sha256")==sha(raw)
+         and obj.get("accounts_sha256")==sha(read(ETC/"accounts.json",16384,0o600))
+         and obj.get("ca_sha256")==sha(read(CA,16384,0o600))
+         and obj.get("registry_readback_verified") is True and obj.get("recovery_stopped") is True,
+         "CANDIDATE_BOOTSTRAP_EVIDENCE")
+    acct=pwd.getpwnam(USER)
+    doc=steady_policy(sha(own),sha(raw),sha(evidence),int(time.time()))
+    write(RUNTIME.parent/"steady-policy.json",canonical(doc),0o440,acct.pw_gid)
+    write(STEADY_PATH,steady_unit().encode(),0o644)
+    checked([SC,"daemon-reload"],"CANDIDATE_STEADY_DAEMON_RELOAD")
+    need(steady_identity(boot)["ActiveState"]=="inactive","CANDIDATE_ALREADY_ACTIVE")
+    attempted=False
+    try:
+        attempted=True
+        checked([SC,"start",STEADY_UNIT],"CANDIDATE_STEADY_START",timeout=105)
+        pid=steady_identity(boot,True)
+        def alive():need(steady_identity(boot,True)==pid,"CANDIDATE_STEADY_PID_CHANGED")
+        qualify_mail(passwords,alive)
+        alive();boot.existing_mail()
+        need(boot.show(boot.STEADY)["ActiveState"]=="active","ORIGINAL_STAGING_CHANGED")
+        write(ETC/"qualification-evidence.json",canonical({
+            "scope":"ACTUAL_PRIVATE_REAL_DOMAIN_CANDIDATE_PROTOCOLS","source_sha":SOURCE,
+            "bootstrap_evidence_sha256":sha(evidence),"policy_sha256":sha(canonical(doc)),
+            "review":review,"actual_smtp_imap_jmap":True,"cross_account_isolation":True,
+            "unauthenticated_and_authenticated_external_relay_denied":True,"real_info_mailbox_empty":True,
+            "private_service_active":True,"automatic_start_enabled":False,"production_cutover":False,
+            "issued_at":int(time.time())}))
+        print("KMJ_MAIL_PRODUCTION_CANDIDATE=PRIVATE_REAL_DOMAIN_CANDIDATE_LIVE",flush=True)
+    except BaseException:
+        if attempted:
+            try:
+                steady_identity(boot);checked([SC,"stop",STEADY_UNIT],"CANDIDATE_STEADY_STOP",timeout=45)
+                need(steady_identity(boot)["ActiveState"]=="inactive","CANDIDATE_STEADY_STOP_NOT_PROVEN")
+                print("KMJ_MAIL_PRODUCTION_CANDIDATE_ROLLBACK=PRIVATE_SERVICE_STOPPED_DATA_RETAINED",flush=True)
+            except BaseException:print("KMJ_MAIL_PRODUCTION_CANDIDATE_ROLLBACK=MANUAL_REVIEW_REQUIRED",flush=True)
+        raise
 def prepare(pr,head,own):
     review=verify_review(pr,head,own)
     boot=old("elite-private-bootstrap-supervisor.py")
@@ -559,6 +895,7 @@ def prepare(pr,head,own):
             "registry_readback_verified":True,"recovery_stopped":True,"issued_at":int(time.time())}))
         (ETC/"recovery-admin").unlink();fsync_dir(ETC)
         print("KMJ_MAIL_PRODUCTION_CANDIDATE_REGISTRY=REAL_DOMAIN_ACCOUNTS_VERIFIED_RECOVERY_STOPPED",flush=True)
+        activate_private_candidate(boot,own,raw,passwords,review)
         print("KMJ_MAIL_PRODUCTION_CANDIDATE="+json.dumps({"domain":DOMAIN,"mailboxes":list(ACCOUNTS),
              "signed_binary_reused":True,"dedicated_database":True,"registry_readback_verified":True,
              "existing_mail_unchanged":True,"production_cutover":False,"automatic_start_enabled":False,
@@ -574,6 +911,8 @@ def main():
     if len(sys.argv)==5 and sys.argv[1]=="--probe-child":
         need(Path(__file__).resolve()==SELF,"INSTALLED_REVIEWED_PROFILE_REQUIRED")
         probe_child(*map(int,sys.argv[2:]));return
+    if sys.argv[1:]==["--steady-child"]:
+        steady_child();return
     if sys.argv[1:]==["--recovery-child"]:
         recovery_child();return
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
