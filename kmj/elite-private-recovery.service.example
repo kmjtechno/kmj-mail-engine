@@ -11,6 +11,7 @@ Group=kmjmailstg
 WorkingDirectory=/var/lib/kmj-mail-engine/staging/data
 ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-private-recovery-launch.py
 LoadCredential=recovery-admin:/etc/kmj-mail-engine/staging/recovery-admin
+LoadCredential=config.json:/etc/kmj-mail-engine/staging/config.json
 NotifyAccess=main
 Restart=no
 TimeoutStartSec=90
@@ -31,6 +32,8 @@ LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET
 IPAddressDeny=any
 IPAddressAllow=127.0.0.1/32
+# Defense in depth; the launcher also enforces TCP ports using Landlock ABI 4
+# and denies non-TCP Internet sockets. Independently qualify IP filtering.
 SocketBindDeny=any
 SocketBindAllow=ipv4:tcp:28444
 ReadWritePaths=/var/lib/kmj-mail-engine/staging/data /var/lib/kmj-mail-engine/staging/logs
