@@ -1,0 +1,39 @@
+name: KMJ Elite legacy mail migration offline contracts
+
+on:
+  pull_request:
+    paths:
+      - 'kmj/elite-legacy-mail-migration-contract.py'
+      - 'kmj/elite-legacy-mail-import-orchestration.py'
+      - 'kmj/test_elite_legacy_mail_migration_contract.py'
+      - 'kmj/test_elite_legacy_mail_import_orchestration.py'
+      - '.github/workflows/kmj-elite-legacy-mail-migration-contract.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/elite-legacy-mail-migration-contract.py'
+      - 'kmj/elite-legacy-mail-import-orchestration.py'
+      - 'kmj/test_elite_legacy_mail_migration_contract.py'
+      - 'kmj/test_elite_legacy_mail_import_orchestration.py'
+      - '.github/workflows/kmj-elite-legacy-mail-migration-contract.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  legacy-migration-contract:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline exact-MIME and bounded import tests
+        run: |
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_legacy_mail_*.py' -v
+          echo 'KMJ_LEGACY_MIGRATION=OFFLINE_CONTRACT_ONLY_NO_MAIL_READ_OR_WRITE'
+      - name: Compile source only
+        run: |
+          python3 -B -m py_compile kmj/elite-legacy-mail-migration-contract.py \
+            kmj/elite-legacy-mail-import-orchestration.py
