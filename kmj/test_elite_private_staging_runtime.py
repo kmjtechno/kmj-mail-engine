@@ -260,4 +260,40 @@ class NativeBootstrapResumeTests(unittest.TestCase):
         with patch.object(self.resume.os,"getuid",return_value=1000):
             with self.assertRaises(self.resume.Refused):self.resume.main()
 
+class ResumeCIProviderTests(unittest.TestCase):
+    def setUp(self):
+        self.resume=load("elite-private-bootstrap-resume")
+        self.head="a"*40
+        self.names=("linux-community","policy-regression","source-contract","author-policy",
+                    "private-runtime-contract","private-bootstrap-contract","Check","Trivy")
+    def checks(self):
+        rows=[{"name":n,"head_sha":self.head,"status":"completed","conclusion":"success",
+               "app":{"slug":"github-advanced-security" if n=="Trivy" else "github-actions"}}
+              for n in self.names]
+        return {"total_count":len(rows),"check_runs":rows}
+    def test_observed_eight_successful_checks(self):
+        self.assertEqual(self.resume.validate_checks(self.checks(),self.head)["Trivy"],
+                         "github-advanced-security")
+    def test_ci_rejects_untrusted_providers_failed_checks_and_incomplete_evidence(self):
+        for index,change in ((0,{"app":{"slug":"github-advanced-security"}}),
+                             (7,{"app":{"slug":"unknown-app"}}),
+                             (7,{"conclusion":"failure"}),(7,{"head_sha":"b"*40}),
+                             (7,{"status":"in_progress"}),(7,{"name":"linux-community"})):
+            d=self.checks();d["check_runs"][index].update(change)
+            with self.subTest(index=index,change=change),self.assertRaises(self.resume.Refused):
+                self.resume.validate_checks(d,self.head)
+        d=self.checks();d["total_count"]+=1
+        with self.assertRaises(self.resume.Refused):self.resume.validate_checks(d,self.head)
+        d=self.checks();del d["check_runs"][5];d["total_count"]-=1
+        with self.assertRaises(self.resume.Refused):self.resume.validate_checks(d,self.head)
+    def test_policy_window_is_bounded_by_signed_manifest_and_preserves_pins(self):
+        prior={"scope":"fixed","source_sha":"a"*40,"config_sha256":"b"*64,
+               "issued_at":1,"expires_at":3601}
+        self.assertEqual(self.resume.fresh_policy(prior,4000,9000),
+                         dict(prior,issued_at=4000,expires_at=7600))
+        self.assertEqual(self.resume.fresh_policy(prior,4000,5200),
+                         dict(prior,issued_at=4000,expires_at=5200))
+        self.assertEqual(prior["issued_at"],1)
+        with self.assertRaises(self.resume.Refused):self.resume.fresh_policy(prior,4000,4899)
+
 if __name__=="__main__":unittest.main()
