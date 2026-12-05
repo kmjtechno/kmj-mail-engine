@@ -14,7 +14,7 @@ KMJ Mail Engine is KMJ TECHNO's independently maintained mail-server product fou
 
 KMJ Mail Engine is intended to provide a **single authoritative** SMTP/JMAP/IMAP mail engine and mailbox store. **KMJ Main Platform** provides customer and owner identity, authorization, licensing, audit, and the KMJ Mail dashboard over guarded standard APIs. The existing production Postfix/OpenDKIM path must remain authoritative until a separately approved, tested, rollback-capable cutover. Never run parallel authoritative mailbox writers, silently migrate messages, or change public MX/DNS from this repository's CI.
 
-This is a Community-only downstream build: explicit `postgres,rocks` feature selection with disabled defaults. Do not enable Enterprise/SEL-only functionality, bypass license controls, or imply that a filename or banner is a licensing clearance.
+This is a Community-only downstream build: explicit PostgreSQL-only (`postgres`) feature selection with disabled defaults. Do not enable Enterprise/SEL-only functionality, bypass license controls, or imply that a filename or banner is a licensing clearance.
 
 ## Development and acceptance
 

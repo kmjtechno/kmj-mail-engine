@@ -2,6 +2,11 @@ name: KMJ disposable PostgreSQL two-account mail runtime
 on:
   pull_request:
     paths:
+      - 'kmj/build-community.sh'
+      - 'kmj/product-identity.json'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'kmj/postgres-mail-smoke.py'
       - 'kmj/postgres-mailbox-restore.py'
       - 'kmj/postgres-native-dump-restore.py'

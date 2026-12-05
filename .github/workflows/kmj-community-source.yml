@@ -29,7 +29,7 @@ jobs:
           identity = json.loads(Path('kmj/product-identity.json').read_text())
           assert identity['product'] == 'KMJ Mail Engine'
           assert identity['binary'] == 'kmj-mail-engine'
-          assert identity['release']['features'] == ['postgres', 'rocks']
+          assert identity['release']['features'] == ['postgres']
           assert identity['release']['enterpriseFeatures'] is False
           source = Path('crates/main/src/main.rs').read_text()
           assert 'SPDX-FileCopyrightText: 2020 Stalwart Labs LLC' in source
@@ -44,7 +44,9 @@ jobs:
           assert 'run_server(async_main())' in source
           build = Path('kmj/build-community.sh').read_text()
           assert '--no-default-features' in build
-          assert '--features postgres,rocks' in build
+          assert '--features postgres' in build
+          assert '--features postgres,rocks' not in build
+          assert 'feature "(enterprise|exchange|dev_mode|rocks)"' in build
           assert 'REFUSED_RESTRICTED_FEATURE' in build
           assert 'target/kmj-community/kmj-mail-engine' in build
           assert Path('LICENSES/AGPL-3.0-only.txt').is_file()
