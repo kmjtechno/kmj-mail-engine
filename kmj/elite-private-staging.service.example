@@ -15,11 +15,12 @@ Type=notify
 User=kmjmailstg
 Group=kmjmailstg
 WorkingDirectory=/var/lib/kmj-mail-engine/staging/data
-# Runs as kmjmailstg, NOT root. This separate preflight is not yet implemented;
-# it must fail closed on a missing, expired, or wrong-SHA activation receipt,
-# verify the immutable runtime and private registry/listener qualification, and
-# cannot grant admission, run privileged commands or read root-only credentials.
-ExecStartPre=/usr/local/libexec/kmj-mail-engine-staging-runtime-preflight
+# Runs as kmjmailstg, NOT root. Review-only implementation lives in
+# kmj/elite-private-runtime-preflight.py; the installed helper must be root-owned
+# and hash-pinned. It refuses a missing, expired, or wrong-SHA activation receipt,
+# verifies runtime/config pins, and accepts only the current Ed25519 admission.
+# It cannot grant admission or run privileged commands.
+ExecStartPre=/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine-staging-runtime-preflight.py
 # Original candidate is 0700/0500 root-only: never chmod it for service use.
 # Root supervisor installs a distinct verified root-owned runtime with narrowly
 # scoped traversal/execute permissions only after the applicable admission gate.
@@ -58,4 +59,5 @@ ReadWritePaths=/var/lib/kmj-mail-engine/staging/data /var/lib/kmj-mail-engine/st
 # This steady-state example cannot bootstrap an empty registry. A separately
 # reviewed private recovery/bootstrap profile must prove loopback-only access,
 # TLS, dedicated DB isolation, listener configuration and clean rollback first.
-# Do not install this example while the non-root preflight or policy review is missing.
+# Do not install this example while the independent review, root activation
+# profile, protected runtime, bootstrap, or host enforcement tests are missing.
