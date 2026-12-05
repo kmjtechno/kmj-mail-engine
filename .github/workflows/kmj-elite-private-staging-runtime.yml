@@ -5,7 +5,7 @@ on:
     paths:
       - 'kmj/elite-private-*.py'
       - 'kmj/elite-private-*.service.example'
-      - 'kmj/test_elite_private_staging_runtime.py'
+      - 'kmj/test_elite_private*.py'
       - '.github/workflows/kmj-elite-private-staging-runtime.yml'
   workflow_dispatch:
 
@@ -23,6 +23,9 @@ jobs:
           persist-credentials: false
       - name: Offline signed runtime, recovery and rollback tests
         run: python3 -B -m unittest discover -s kmj -p test_elite_private_staging_runtime.py -v
+      - name: Consolidated signed-only preflight and bootstrap tests
+        run: |
+          python3 -B -m unittest discover -s kmj -p 'test_elite_private*.py' -v
       - name: Compile private runtime source only
         run: |
           python3 -B -m py_compile kmj/elite-private-*.py
