@@ -76,6 +76,19 @@ def launch():
          "STALWART_RECOVERY_ADMIN":"admin:"+password,
          "STALWART_PUBLIC_URL":"https://127.0.0.1:28443"}
     if "NOTIFY_SOCKET" in os.environ:env["NOTIFY_SOCKET"]=os.environ["NOTIFY_SOCKET"]
+    # Load fixed root-installed confinement module before applying restrictions.
+    import importlib.util
+    policy=Path("/usr/local/libexec/kmj-mail-engine/elite-private-network-confinement.py")
+    for parent in policy.parents:
+        s=parent.lstat()
+        need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022)
+    s=policy.lstat()
+    need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1 and not s.st_mode&0o7022)
+    spec=importlib.util.spec_from_file_location("kmj_mail_network_confinement",policy)
+    network=importlib.util.module_from_spec(spec);spec.loader.exec_module(network)
+    pg_port=network.read_pg_port(CREDENTIALS/"config.json",acct.pw_uid)
+    network.restrict_network(network.PORTS["recovery"],(pg_port,))
+    print("KMJ_MAIL_NETWORK_CONFINEMENT=LANDLOCK_TCP_SECCOMP_ACTIVE",flush=True)
     os.chdir(DATA)
     os.execve(BINARY,[str(BINARY),"--config",str(cfg)],env)
 
