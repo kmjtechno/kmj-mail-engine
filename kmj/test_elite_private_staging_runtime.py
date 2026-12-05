@@ -140,4 +140,42 @@ class PrivateCredentialACLTests(unittest.TestCase):
         with patch.object(module.os,"fstatvfs",return_value=SimpleNamespace(f_flag=0)):
             self.assertFalse(module.private_credential_access(99,meta,uid))
 
+
+class NetworkConfinementTests(unittest.TestCase):
+    def test_filter_decisions(self):
+        import socket
+        module=load("elite-private-network-confinement")
+        def verdict(machine,nr,domain=0,kind=0,protocol=0,arch=None):
+            expected={"x86_64":0xc000003e,"aarch64":0xc00000b7}[machine]
+            data={0:nr,4:expected if arch is None else arch,16:domain,24:kind,32:protocol}
+            program=module.socket_filter_program(machine)
+            pc=0; a=0
+            for _ in range(len(program)+1):
+                code,jt,jf,k=program[pc]
+                if code==0x20:a=data[k];pc+=1
+                elif code==0x15:pc+=1+(jt if a==k else jf)
+                elif code==0x45:pc+=1+(jt if a&k else jf)
+                elif code==0x54:a&=k;pc+=1
+                elif code==0x06:return k
+                else:raise AssertionError("Unexpected filter instruction")
+            raise AssertionError("Filter did not terminate")
+        allow=0x7fff0000
+        deny=0x00050001
+        for machine,nr in (("x86_64",41),("aarch64",198)):
+            for proto in (0,socket.IPPROTO_TCP):
+                self.assertEqual(verdict(machine,nr,socket.AF_INET,socket.SOCK_STREAM,proto),allow)
+            self.assertEqual(verdict(machine,nr,socket.AF_UNIX,socket.SOCK_STREAM),allow)
+            self.assertEqual(verdict(machine,nr,socket.AF_INET,socket.SOCK_DGRAM),deny)
+            self.assertEqual(verdict(machine,nr,socket.AF_INET6,socket.SOCK_STREAM),deny)
+            self.assertEqual(verdict(machine,nr,socket.AF_INET,socket.SOCK_STREAM,132),deny)
+            for call in (425,426,427):self.assertEqual(verdict(machine,call),deny)
+            self.assertEqual(verdict(machine,nr,arch=0),0x80000000)
+        self.assertEqual(verdict("x86_64",0x40000029),deny)
+
+    def test_ports_fail_closed(self):
+        module=load("elite-private-network-confinement")
+        module.ports_valid((28444,),(5432,))
+        for bind,connect in (((),(5432,)),((0,),(5432,)),((28444,28444),(5432,)),((28444,),(65536,)),((True,),(5432,))):
+            with self.assertRaises(module.Refused):module.ports_valid(bind,connect)
+
 if __name__=="__main__":unittest.main()
