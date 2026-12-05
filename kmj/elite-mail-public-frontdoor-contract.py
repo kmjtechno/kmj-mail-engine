@@ -66,19 +66,24 @@ def haproxy_config():
         "    log global",
         "    option tcplog",
         "    timeout connect 5s",
-        "    timeout client 60s",
-        "    timeout server 60s",
+        "    timeout client 5m",
+        "    timeout server 5m",
         "",
     ]
     for label,(_proto,public,private,_implicit) in TCP.items():
+        # IMAP IDLE is long-lived: a one-minute generic TCP timeout would
+        # silently disconnect mail clients. Keep client/server equal.
+        long_idle=label=="imaps993"
         lines.extend([
             "frontend kmj_"+label,
             "    mode tcp",
+            *(["    timeout client 31m"] if long_idle else []),
             "    bind "+PUBLIC_IP+":"+str(public),
             "    default_backend kmj_"+label+"_backend",
             "",
             "backend kmj_"+label+"_backend",
             "    mode tcp",
+            *(["    timeout server 31m"] if long_idle else []),
             # No local or public password, no TLS termination.
             # send-proxy-v2 MUST be accepted only by the dedicated listener.
             "    server stalwart 127.0.0.1:"+str(private)+" send-proxy-v2",
