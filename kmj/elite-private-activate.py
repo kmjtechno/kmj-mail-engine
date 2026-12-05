@@ -65,7 +65,7 @@ def run(args,timeout=15):
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
 def show(unit):
     keys=("LoadState","ActiveState","SubState","MainPID","FragmentPath",
-          "DropInPaths","UnitFileState","User","Group")
+          "DropInPaths","UnitFileState","User","Group","NeedDaemonReload")
     p=run([SYSTEMCTL,"show",unit,*[x for k in keys for x in ("-p",k)]])
     need(p.returncode==0 and len(p.stdout)<=8192,"SYSTEMD_SHOW_FAILED")
     return dict(line.split("=",1) for line in p.stdout.decode().splitlines() if "=" in line)
@@ -115,6 +115,7 @@ def tls_probe():
 def require_service_identity(s):
     need(s.get("LoadState")=="loaded" and
          s.get("FragmentPath")==str(UNIT_PATH) and not s.get("DropInPaths") and
+         s.get("NeedDaemonReload")=="no" and
          s.get("User")=="kmjmailstg" and s.get("Group")=="kmjmailstg" and
          s.get("UnitFileState") in ("static","disabled"),"UNIT_IDENTITY_NOT_APPROVED")
 def verify_policy():
