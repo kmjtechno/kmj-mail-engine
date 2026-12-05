@@ -30,6 +30,7 @@ RUNTIME=Path("/opt/kmj-mail-engine/staging/releases")/SOURCE
 CONFIG=Path("/etc/kmj-mail-engine/staging/config.json")
 CA=Path("/etc/kmj-mail-engine/staging/tls/ca.pem")
 PREFLIGHT=Path("/usr/local/libexec/kmj-mail-engine-staging-runtime-preflight.py")
+NETWORK=Path("/usr/local/libexec/kmj-mail-engine/elite-private-network-confinement.py")
 PORTS={2527,1993,28443}
 SYSTEMCTL="/usr/bin/systemctl"
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C","LC_ALL":"C"}
@@ -121,7 +122,7 @@ def require_service_identity(s):
 def verify_policy():
     p=strict_json(trusted_read(POLICY,8192,0o600))
     fields={"schema","scope","source_sha","unit_sha256","preflight_sha256",
-            "ca_sha256","issued_at","expires_at"}
+            "ca_sha256","network_sha256","issued_at","expires_at"}
     now=int(time.time())
     need(type(p) is dict and set(p)==fields and type(p["schema"]) is int
          and p["schema"]==1 and p["scope"]=="REVIEWED_PRIVATE_STEADY_STATE_ONLY"
@@ -133,6 +134,7 @@ def verify_policy():
     need(sha(raw)==p["unit_sha256"],"REVIEWED_UNIT_HASH_MISMATCH")
     helper=trusted_read(PREFLIGHT,65536)
     need(sha(helper)==p["preflight_sha256"],"REVIEWED_PREFLIGHT_HASH_MISMATCH")
+    need(sha(trusted_read(NETWORK,65536))==p["network_sha256"],"REVIEWED_NETWORK_GUARD_HASH_MISMATCH")
     need(sha(trusted_read(CA,16384))==p["ca_sha256"],"PRIVATE_CA_HASH_MISMATCH")
     preflight=load_preflight(helper)
     receipt=preflight.inspect_receipt(trusted_read(RUNTIME/"activation.json",8192,0o440),now)
