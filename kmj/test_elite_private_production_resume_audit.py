@@ -143,6 +143,7 @@ class CheckpointAuditTests(unittest.TestCase):
         from pathlib import Path
         p=Mock()
         p.ETC=Path("/synthetic/etc")
+        p.CA=Path("/synthetic/etc/tls/ca.pem")
         p.RUNTIME=Path("/synthetic/releases/source/kmj-mail-engine")
         p.STEADY_PATH=Path("/synthetic/steady")
         p.RECOVERY_PORT=38444
@@ -207,6 +208,7 @@ class CheckpointAuditTests(unittest.TestCase):
         from pathlib import Path
         p=Mock()
         p.ETC=Path("/synthetic/etc")
+        p.CA=Path("/synthetic/etc/tls/ca.pem")
         p.RUNTIME=Path("/synthetic/releases/source/kmj-mail-engine")
         p.STEADY_PATH=Path("/synthetic/steady")
         p.RECOVERY_PORT=38444
