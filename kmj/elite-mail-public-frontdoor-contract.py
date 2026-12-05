@@ -93,14 +93,16 @@ def haproxy_config():
 def clamav_milter_spec():
     """Stalwart MtaMilter for every candidate SMTP message at DATA.
 
-    This is only a proposed exact JMAP registry object. No milter process or
+    This is only a proposed typed JMAP registry object. Field names are
+    pinned to the exact signed KMJ source 052c22c7e25eb66057a0c99593dc7804e4aadf2a
+    at crates/registry/src/schema/structs.rs (MtaMilter). No milter process or
     socket is installed/started. In addition to installing ClamAV-milter on
     loopback, the reviewed Stalwart non-root Landlock connect-policy MUST
     permit 127.0.0.1:7357 alongside PG16 port 55433; permitting port access
     without inspecting remote UID/firewall boundary is insufficient.
     """
     return {
-        "hostname":"127.0.0.1",
+        "host":"127.0.0.1",
         "port":MILTER_PORT,
         "stages":{"data":True},
         "enable":{"else":"true"},
@@ -108,9 +110,9 @@ def clamav_milter_spec():
         "protocolVersion":"v6",
         "useTls":False,
         "allowInvalidCerts":False,
-        "timeoutConnect":"5s",
-        "timeoutCommand":"15s",
-        "timeoutData":"60s",
+        "connectTimeout":"5s",
+        "commandTimeout":"15s",
+        "dataTimeout":"60s",
         "maxResponseSize":65536,
     }
 def nginx_jmap_location():
@@ -167,11 +169,11 @@ def plan():
              for spec in TCP.values()),"EXACT_HAPROXY_PEERS")
     need("proxy_ssl_verify on;" in ng and
          "proxy_ssl_name "+MAIL_HOST+";" in ng,"JMAP_TLS_VERIFY")
-    need(av["hostname"]=="127.0.0.1" and av["port"]==7357 and
+    need(av["host"]=="127.0.0.1" and av["port"]==7357 and
          av["stages"]=={"data":True} and av["tempFailOnError"] is True and
          av["enable"]=={"else":"true"} and
-         av["timeoutConnect"]=="5s" and av["timeoutCommand"]=="15s" and
-         av["timeoutData"]=="60s",
+         av["connectTimeout"]=="5s" and av["commandTimeout"]=="15s" and
+         av["dataTimeout"]=="60s",
          "CLAMAV_FAIL_CLOSED_MILTER_ONLY")
     return {
         "scope":"SOURCE_ONLY_NOT_DEPLOYED",
