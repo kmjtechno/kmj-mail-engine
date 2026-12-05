@@ -62,6 +62,8 @@ class CheckpointAuditTests(unittest.TestCase):
             with self.assertRaises(m.Refused):m.classify_registry(self.p,rows)
     def test_get_only_recovery_inspector_always_stops(self):
         services=Mock()
+        services.DOMAIN="kmjtechno.com"
+        services.ACCOUNTS=("info","mail-pilot","qa-private")
         services.start_recovery.return_value=12345
         services.registry.side_effect=lambda boot,pid,password,obj,op,args: (
             {"list":basic()[obj]} if op=="get" and args=={"properties":{
