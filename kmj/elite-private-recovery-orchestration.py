@@ -69,8 +69,9 @@ def provision_registry(transport,bootstrap_id,cert_pem,key_pem,alpha,beta):
         {"properties":["id","name"]}))
     contract.require_empty_listeners(call(transport,"NetworkListener","get",
         {"properties":["id","name"]}))
-    contract.rows(call(transport,"Account","get",
-        {"properties":["id","name"]}),0)
+    contract.rows(call(transport,"Certificate","get",{"properties":["id"]}),0)
+    native_admin=contract.require_native_admin(call(transport,"Account","get",
+        {"properties":["id","@type","name","domainId","roles","description"]}),domain)
     # The existing fixture uses the native singleton bootstrap ID.
     before=contract.rows(call(transport,"SystemSettings","get",
         {"ids":[bootstrap_id],"properties":["id","defaultHostname","defaultDomainId"]}),1)[0]
@@ -80,6 +81,7 @@ def provision_registry(transport,bootstrap_id,cert_pem,key_pem,alpha,beta):
         {"create":{"private":certificate}}),("private",))["private"]
     account_ids=contract.created_ids(call(transport,"Account","set",
         {"create":contract.accounts(domain,alpha,beta)}),contract.NAMES)
+    need(native_admin not in account_ids.values(),"NATIVE_ADMIN_COLLISION")
     contract.require_account_readback(call(transport,"Account","get",
         {"ids":list(account_ids.values()),"properties":["id","@type","name","domainId","roles"]}),
         account_ids,domain)
@@ -94,6 +96,12 @@ def provision_registry(transport,bootstrap_id,cert_pem,key_pem,alpha,beta):
     contract.require_listener_readback(call(transport,"NetworkListener","get",
         {"properties":["id","name","protocol","bind","useTls","implicitTls",
                         "socketReusePort","maxConnections"]}),ids)
+    observed=contract.rows(call(transport,"Account","get",{"properties":
+        ["id","@type","name","domainId","roles","description"]}),3)
+    native=[r for r in observed if r.get("id")==native_admin]
+    need(contract.require_native_admin({"list":native},domain)==native_admin and
+         {r.get("id") for r in observed}=={native_admin,*account_ids.values()},
+         "FINAL_ACCOUNT_SET_MISMATCH")
     # No receipt, no success assertion for TLS or running protocol health.
     return {"domain_id":domain,"account_ids":account_ids,"listener_ids":ids,
             "registry_readback_verified":True,"actual_tls_verified":False,
