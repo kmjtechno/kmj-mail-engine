@@ -1,11 +1,13 @@
 #!/usr/bin/python3
 """Reviewed read-only partial-state audit, then optional guarded recovery GET probe.
 
-This is NOT a provisioning, mail migration, public cutover, routing change or
-restarting workflow. It never edits any database/registry objects, bypasses an
-unreviewed policy, upgrades a package or replaces unrelated files. The opt-in
-renew operation atomically replaces only the existing one-hour root policy,
-with an immutable backup and exact independent review. Probe can ONLY start the
+The --inspect and --probe modes never modify the registry or mail delivery;
+--renew reissues only the original one-hour private policy with an immutable
+backup. A separately reviewed, explicitly invoked --resume mode can finish
+ONLY a proven pristine native-registry checkpoint using the exact pinned
+PR33 provisioning and readback, then start private loopback mail services.
+No data deletion, cluster recreation, public port 25, DNS or auto-start.
+Probe can ONLY start the
 previously installed exact reviewed static recovery unit, issue bounded GET
 requests, and stop it in a finally block. The running candidate PG cluster and
 all existing mail units are explicitly preserved. No secrets or raw messages
@@ -295,6 +297,114 @@ def admit_probe(review_number,head,raw):
     need(sha(exact)==sha(raw),"PROBE_SOURCE_NOT_EXACT_APPROVED_HEAD")
     need(review["head"]==head and review["reviewer"]=="nskmedia","PROBE_INDEPENDENT_REVIEW")
     return review
+def resume_clean_candidate(p,boot,state,original_profile_bytes):
+    """Finish only a precisely proven pristine native-registry checkpoint.
+
+    The original reviewed one-shot bootstrap already installed dedicated PG,
+    TLS, config and its immutable runtime. It reached 29 native tables before
+    failing. This function NEVER recreates/replaces them. An unexpected
+    Account, Certificate, Listener, native singleton or any prior evidence
+    is an immediate non-destructive refusal, not a blind replay.
+    """
+    need(state["policy_remaining"]>=600,"RESUME_POLICY_NEEDS_RENEWAL")
+    need(state["policy"]["profile_sha256"]==sha(original_profile_bytes),
+         "RESUME_REVIEWED_PROFILE_PIN")
+    need(not any(os.path.lexists(x) for x in (
+        p.ETC/"bootstrap-evidence.json",p.ETC/"qualification-evidence.json",
+        p.STEADY_PATH,p.RUNTIME.parent/"steady-policy.json")),
+        "RESUME_ALREADY_ATTEMPTED_OR_CONCURRENT_CHANGE")
+    # Exactly re-read the saved root account secrets and original datastore
+    # byte representation under the exclusive recovery lock.
+    accounts=read_accounts(p)
+    config_bytes=trusted_root(p.ETC/"config.json",8192,0o600)
+    need(config_bytes==p.canonical(state["config"]),"RESUME_CONFIG_NOT_CANONICAL")
+    need(sha(config_bytes)==state["policy"]["config_sha256"],
+         "RESUME_CONFIG_PIN_CHANGED")
+    ca=trusted_root(p.CA,16384,0o600)
+    cert=trusted_root(p.ETC/"tls"/"server.pem",16384,0o600).decode("ascii")
+    key=trusted_root(p.ETC/"tls"/"server.key",16384,0o600).decode("ascii")
+    need(len(ca)>500 and len(cert)>500 and len(key)>500,
+         "RESUME_TLS_MATERIAL_MISSING")
+    boot.existing_mail()
+    boot.ports_free({p.RECOVERY_PORT,*p.PORTS.values()})
+    pid=p.start_recovery(boot)
+    stopped=False
+    ids=None
+    try:
+        token=owner_token(p)
+        call=lambda kind,op,args:p.registry(boot,pid,token,kind,op,args)
+        objects={
+            "Domain":["id","name"],
+            "Account":["id","name"],
+            "Certificate":["id"],
+            "NetworkListener":["id","name"],
+            "MtaStageRcpt":["id"],
+            "SystemSettings":["id"],
+        }
+        observed={}
+        for kind,props in objects.items():
+            answer=call(kind,"get",{"properties":props})
+            records=answer.get("list")
+            need(type(records) is list and len(records)<=64,"RESUME_REGISTRY_LIST_BOUND")
+            observed[kind]=records
+        check=classify_registry(p,observed)
+        need(check["class"]=="INITIAL_BOOTSTRAP_ONLY",
+             "PARTIAL_REGISTRY_REQUIRES_IDEMPOTENT_REVIEW_NO_REPLAY")
+        boot_id=p.oid(p.rows(call("SystemSettings","get",{"properties":["id"]}),1)[0]["id"])
+        need(boot_id==p.oid(observed["SystemSettings"][0]["id"]),
+             "RESUME_SYSTEM_SINGLETON_DRIFT")
+        need(state["policy"]["expires_at"]-int(time.time())>=300,
+             "RESUME_RECOVERY_POLICY_EXPIRING")
+        # Existing pristine checkpoint ONLY. The original reviewed
+        # candidate's exact registry function completes and independently
+        # re-reads real-domain recipient, relay, cert, accounts and listeners.
+        ids=p.provision(call,boot_id,accounts,cert,key)
+        p.stop_recovery(boot)
+        stopped=True
+    finally:
+        if not stopped:
+            try:p.stop_recovery(boot)
+            except BaseException:
+                print("KMJ_RESUME_RECOVERY_STOP=MANUAL_REVIEW_REQUIRED",flush=True)
+                raise
+    need(type(ids) is dict and
+         set(ids)=={"domain_id","account_ids","listener_ids","certificate_id"},
+         "RESUME_REGISTRY_EVIDENCE_NOT_COMPLETE")
+    boot.existing_mail()
+    need(boot.show(boot.STEADY).get("ActiveState")=="active",
+         "RESUME_ORIGINAL_STAGING_CHANGED")
+    # Recheck original root config and all protected SHA pins before
+    # persisting evidence. The original candidate only accepts a new,
+    # absent receipt (O_EXCL), and never overwrites previous evidence.
+    need(trusted_root(p.ETC/"config.json",8192,0o600)==config_bytes and
+         trusted_root(p.ETC/"accounts.json",16384,0o600)==
+         p.canonical({"domain":p.DOMAIN,"accounts":accounts}),
+         "RESUME_ORIGINAL_SECRETS_CHANGED")
+    review=state["review"]
+    witness=p.canonical({
+        "scope":"ACTUAL_PRIVATE_REAL_DOMAIN_REGISTRY",
+        "source_sha":p.SOURCE,"review":review,
+        "config_sha256":sha(config_bytes),
+        "accounts_sha256":sha(trusted_root(p.ETC/"accounts.json",16384,0o600)),
+        "ca_sha256":sha(ca),
+        **ids,"registry_readback_verified":True,
+        "recovery_stopped":True,"issued_at":int(time.time()),
+    })
+    p.write(p.ETC/"bootstrap-evidence.json",witness)
+    need(trusted_root(p.ETC/"bootstrap-evidence.json",32768,0o600)==witness,
+         "RESUME_BOOTSTRAP_EVIDENCE_READBACK")
+    # The recovery credential is deleted ONLY after the unit is proven
+    # stopped and registry receipt safely persisted. Leave all mail data.
+    need(p.unit_identity(boot).get("ActiveState")=="inactive",
+         "RESUME_RECOVERY_STOP_NOT_PROVEN")
+    p.ETC.joinpath("recovery-admin").unlink()
+    p.fsync_dir(p.ETC)
+    print("KMJ_CANDIDATE_RESUME_REGISTRY=REAL_DOMAIN_ACCOUNTS_VERIFIED",flush=True)
+    # The original independently reviewed PR33 activation runs only
+    # loopback SMTP/IMAP/JMAP, no port 25, no public MX/routing or autostart.
+    p.activate_private_candidate(boot,original_profile_bytes,config_bytes,accounts,review)
+    print("KMJ_CANDIDATE_RESUME=PRIVATE_LIVE_NO_PUBLIC_CUTOVER",flush=True)
+
 def renew_policy(p,existing,original_raw):
     """Reissue just the exact same 1-hour root policy under a new reviewed PR.
 
@@ -345,7 +455,7 @@ def renew_policy(p,existing,original_raw):
     print("KMJ_CANDIDATE_RECOVERY_POLICY=RENEWED_EXACT_ORIGINAL_SCOPE_ONE_HOUR",flush=True)
 
 def main():
-    need(len(sys.argv)>=2 and sys.argv[1] in ("--inspect","--probe","--renew"),
+    need(len(sys.argv)>=2 and sys.argv[1] in ("--inspect","--probe","--renew","--resume"),
          "FIXED_OPERATION_ONLY")
     if sys.argv[1]=="--inspect":need(len(sys.argv)==2,"INSPECT_NO_ARGUMENTS")
     else:need(len(sys.argv)==4,"PROBE_EXACT_REVIEW_ARGUMENTS")
@@ -359,12 +469,12 @@ def main():
     need(here.parent==Path("/run") and
          re.fullmatch("kmj-mail-resume-[A-Za-z0-9]+[.]py",here.name),"PINNED_RUN_FILE_ONLY")
     own=trusted_root(here,LIMIT,0o600)
-    if sys.argv[1] in ("--probe","--renew"):
+    if sys.argv[1] in ("--probe","--renew","--resume"):
         admit_probe(int(sys.argv[2]),sys.argv[3],own)
     state=inventory(p,old,boot,install)
     if sys.argv[1]=="--inspect":
         print("KMJ_CANDIDATE_RESUME_READ_ONLY=PASS",flush=True);return
-    if sys.argv[1]=="--probe":
+    if sys.argv[1] in ("--probe","--resume"):
         need(state["policy_remaining"]>=180,"RECOVERY_POLICY_EXPIRED_NO_BYPASS")
     # Distinct exclusive lock held for a bounded registry GET or exact-policy renewal.
     # No on-disk mutex creation, no persistent worker, no automatic retry.
@@ -378,6 +488,13 @@ def main():
         except BlockingIOError:raise Refused("PARALLEL_RESUME_IN_PROGRESS") from None
         if sys.argv[1]=="--renew":
             renew_policy(p,state["policy"],own_profile_bytes())
+            return
+        if sys.argv[1]=="--resume":
+            # Inventory is repeated under the exclusive lock to detect
+            # intervening changes before the first side effect.
+            second=inventory(p,old,boot,install)
+            need(second["review"]==state["review"],"RESUME_REVIEW_DRIFT")
+            resume_clean_candidate(p,boot,second,own_profile_bytes())
             return
         # This is deliberately GET-only. No auto-provision after reading an
         # unknown partial registry; a separate reviewed idempotent continuation
