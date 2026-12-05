@@ -31,7 +31,7 @@ class KmjBrandContract(unittest.TestCase):
         self.assertEqual(manifest["binary"], "kmj-mail-engine")
         self.assertEqual(manifest["serviceName"], "kmj-mail-engine.service")
         self.assertEqual(manifest["release"]["status"], "source-only")
-        self.assertEqual(manifest["release"]["features"], ["postgres", "rocks"])
+        self.assertEqual(manifest["release"]["features"], ["postgres"])
         self.assertIs(manifest["release"]["enterpriseFeatures"], False)
         self.assertEqual(manifest["branding"]["repositoryLanding"], "KMJ_FIRST_PARTY")
         self.assertEqual(manifest["branding"]["runtimeAdminUi"], "NOT_YET_BRANDED")

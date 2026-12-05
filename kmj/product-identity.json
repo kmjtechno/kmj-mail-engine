@@ -9,8 +9,7 @@
   "release": {
     "status": "source-only",
     "features": [
-      "postgres",
-      "rocks"
+      "postgres"
     ],
     "enterpriseFeatures": false
   },

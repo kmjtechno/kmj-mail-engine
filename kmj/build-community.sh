@@ -21,9 +21,9 @@ fi
 features="$(mktemp)"
 trap 'rm -f -- "$features"' EXIT
 cargo tree --locked -p stalwart --no-default-features \
-  --features postgres,rocks -e features --prefix none > "$features"
+  --features postgres -e features --prefix none > "$features"
 
-if grep -Eq 'feature "(enterprise|exchange|dev_mode)"' "$features"; then
+if grep -Eq 'feature "(enterprise|exchange|dev_mode|rocks)"|(^|[[:space:]])(librocksdb-sys|rocksdb) v' "$features"; then
   echo 'KMJ_COMMUNITY_BUILD=REFUSED_RESTRICTED_FEATURE' >&2
   exit 2
 fi
@@ -31,7 +31,7 @@ fi
 printf 'SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
 sha256sum Cargo.lock
 cargo build --locked --release -p stalwart --no-default-features \
-  --features postgres,rocks
+  --features postgres
 test -x target/release/stalwart
 version="$(target/release/stalwart --version)"
 [[ "$version" =~ ^KMJ\ Mail\ Engine\ [0-9]+\.[0-9]+\.[0-9]+$ ]]
