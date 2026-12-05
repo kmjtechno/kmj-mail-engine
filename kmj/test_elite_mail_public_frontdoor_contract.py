@@ -35,9 +35,9 @@ class FrontdoorTests(unittest.TestCase):
         props=p["stalwart_listener_props"]
         self.assertEqual(props["kmj-public-proxy-smtp25"]["protocol"],"smtp")
         self.assertFalse(props["kmj-public-proxy-smtp25"]["tlsImplicit"])
-        self.assertTrue(props["kmj-public-proxy-submission465"]["implicitTls"])
-        self.assertFalse(props["kmj-public-proxy-submission587"]["implicitTls"])
-        self.assertTrue(props["kmj-public-proxy-imaps993"]["implicitTls"])
+        self.assertTrue(props["kmj-public-proxy-submission465"]["tlsImplicit"])
+        self.assertFalse(props["kmj-public-proxy-submission587"]["tlsImplicit"])
+        self.assertTrue(props["kmj-public-proxy-imaps993"]["tlsImplicit"])
         self.assertEqual(props["kmj-public-proxy-imaps993"]["protocol"],"imap")
     def test_haproxy_forwards_original_client_ip_and_does_not_terminate_tls(self):
         h=m.haproxy_config()
