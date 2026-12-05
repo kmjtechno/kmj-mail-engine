@@ -117,4 +117,27 @@ class PrivateRuntimeTests(unittest.TestCase):
         with patch.object(tls.os,"getuid",return_value=123):
             with self.assertRaises(tls.Refused):tls.generate(Path("/not-used"))
 
+class PrivateCredentialACLTests(unittest.TestCase):
+    def test_systemd_acl_positive_and_negative_cases(self):
+        import struct
+        from types import SimpleNamespace
+        module=load("elite-private-recovery-launch")
+        uid=12345
+        entries=[(1,4,0xffffffff),(2,4,uid),(4,0,0xffffffff),
+                 (16,4,0xffffffff),(32,0,0xffffffff)]
+        def acl(rows):
+            return struct.pack("<I",2)+b"".join(struct.pack("<HHI",*row) for row in rows)
+        meta=SimpleNamespace(st_mode=0o100440,st_uid=0,st_gid=0)
+        with patch.object(module.os,"fstatvfs",return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            for rows,expected in [(entries,True),(entries+[(2,4,uid+1)],False),
+                ([r if r[0]!=4 else (4,4,0xffffffff) for r in entries],False),
+                ([r if r[0]!=32 else (32,4,0xffffffff) for r in entries],False)]:
+                with patch.object(module.os,"getxattr",return_value=acl(rows)):
+                    self.assertIs(module.private_credential_access(99,meta,uid),expected)
+            with patch.object(module.os,"getxattr",side_effect=OSError):
+                self.assertFalse(module.private_credential_access(99,meta,uid))
+            self.assertTrue(module.private_credential_access(99,SimpleNamespace(st_mode=0o100400,st_uid=uid,st_gid=uid),uid))
+        with patch.object(module.os,"fstatvfs",return_value=SimpleNamespace(f_flag=0)):
+            self.assertFalse(module.private_credential_access(99,meta,uid))
+
 if __name__=="__main__":unittest.main()
