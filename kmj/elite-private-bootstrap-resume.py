@@ -7,7 +7,7 @@ native persisted datastore defaults, the first bootstrap's actual registry
 state, and the exact new independent PR approval/CI. It never calls Bootstrap/set,
 never changes the generated administrator, and never resets a database.
 """
-import hashlib,json,os,pwd,re,secrets,socket,stat,subprocess,sys,time,types
+import hashlib,json,os,pwd,re,secrets,socket,stat,subprocess,sys,time,types,tempfile
 from pathlib import Path
 from urllib.request import Request,urlopen
 
@@ -126,9 +126,35 @@ def fetch(url,maximum=4*1024*1024):
     need(0<len(raw)<=maximum,"GITHUB_RESPONSE_SIZE")
     return raw
 def api(path):return strict(fetch(API+path))
-def verify_review(pr,head,own):
-    """Require actual independent approval and complete successful GitHub checks."""
-    need(type(pr) is int and pr>29 and re.fullmatch("[a-f0-9]{40}",head),"REVIEW_ID_REQUIRED")
+def validate_checks(c,head):
+    """Require complete exact-head successful checks from expected providers.
+
+    GitHub Advanced Security publishes the Trivy check itself; it is not
+    necessarily an Actions job. No arbitrary third-party check is trusted.
+    """
+    rows=c.get("check_runs")
+    need(type(rows) is list and type(c.get("total_count")) is int
+         and c["total_count"]==len(rows) and 0<len(rows)<100,
+         "RESUME_CI_EVIDENCE_INCOMPLETE")
+    results={}
+    for r in rows:
+        name=r.get("name")
+        provider=r.get("app",{}).get("slug")
+        need(type(name) is str and name not in results and
+             r.get("head_sha")==head and r.get("status")=="completed"
+             and r.get("conclusion")=="success","RESUME_CI_NOT_GREEN")
+        need(provider=="github-actions" or
+             (name=="Trivy" and provider=="github-advanced-security"),
+             "RESUME_UNEXPECTED_CHECK_PROVIDER")
+        results[name]=provider
+    required={"linux-community","policy-regression","source-contract","author-policy",
+              "private-runtime-contract","private-bootstrap-contract"}
+    need(required.issubset(results) and all(results[k]=="github-actions" for k in required),
+         "RESUME_REQUIRED_CI_MISSING")
+    return results
+
+def verify_merged_approval(pr,head):
+    need(type(pr) is int and pr>=29 and re.fullmatch("[a-f0-9]{40}",head),"REVIEW_ID_REQUIRED")
     p=api("/pulls/"+str(pr))
     need(p.get("merged") is True and p.get("head",{}).get("sha")==head
          and p.get("base",{}).get("ref")=="main","EXACT_MERGED_RESUME_PR_REQUIRED")
@@ -136,19 +162,21 @@ def verify_review(pr,head,own):
     reviews=api("/pulls/"+str(pr)+"/reviews?per_page=100")
     need(type(reviews) is list and 0<len(reviews)<100,"RESUME_REVIEW_INCOMPLETE")
     approved=[r for r in reviews if r.get("state")=="APPROVED" and r.get("commit_id")==head
-              and r.get("user",{}).get("login")=="nskmedia" and author!="nskmedia"]
-    need(bool(approved) and not any(r.get("state")=="CHANGES_REQUESTED" and r.get("id",0)>max(a["id"] for a in approved)
-         for r in reviews),"INDEPENDENT_RESUME_REVIEW_REQUIRED")
-    c=api("/commits/"+head+"/check-runs?filter=latest&per_page=100")
-    rows=c.get("check_runs")
-    need(type(rows) is list and c.get("total_count")==len(rows) and 0<len(rows)<100
-         and all(r.get("head_sha")==head and r.get("status")=="completed" and r.get("conclusion")=="success"
-                 and r.get("app",{}).get("slug")=="github-actions" for r in rows),"RESUME_CI_NOT_GREEN")
-    names={r.get("name") for r in rows}
-    need({"linux-community","policy-regression","source-contract","author-policy","private-runtime-contract"}.issubset(names),
-         "RESUME_REQUIRED_CI_MISSING")
+              and r.get("user",{}).get("login")=="nskmedia" and author!="nskmedia"
+              and type(r.get("id")) is int and r["id"]>0]
+    need(bool(approved) and not any(r.get("state")=="CHANGES_REQUESTED"
+         and r.get("id",0)>max(a["id"] for a in approved) for r in reviews),
+         "INDEPENDENT_RESUME_REVIEW_REQUIRED")
+    providers=validate_checks(api("/commits/"+head+"/check-runs?filter=latest&per_page=100"),head)
+    return {"pr":pr,"head":head,"review_id":max(r["id"] for r in approved),
+            "reviewer":"nskmedia","check_providers":providers}
+
+def verify_review(pr,head,own):
+    need(pr>29,"REVIEW_ID_REQUIRED")
+    evidence=verify_merged_approval(pr,head)
     exact=fetch("https://raw.githubusercontent.com/"+REPO+"/"+head+"/kmj/"+FILENAME,262144)
     need(sha(exact)==sha(own),"RESUME_SOURCE_NOT_REVIEWED")
+    return evidence
 def trusted_read(path,limit,mode=None):
     for parent in reversed(path.parents):
         s=parent.lstat()
@@ -174,16 +202,144 @@ def check_tls(boot):
     a=boot.run(["/usr/bin/openssl","x509","-in",str(boot.TLS/"server.pem"),"-pubkey","-noout"])
     b=boot.run(["/usr/bin/openssl","pkey","-in",str(boot.TLS/"server.key"),"-pubout"])
     need(a.returncode==b.returncode==0 and a.stdout==b.stdout and a.stdout,"EXISTING_TLS_KEYPAIR_MISMATCH")
+# Original independently reviewed and installed profile. Renew only its exact
+# root policy pins, never replace code, config, runtime, credentials or trust.
+ORIGINAL_ARTIFACTS={
+    "elite-staging-admission.py":"0c6b9955ec0b4b39b553e9c062a837f9ef5a912b248087e6348ec8f0c7090e8d",
+    "elite-private-runtime-install.py":"0c7dae7fb8768f26f1d5e47da85d2b6cfa35a317551594006981b379603c1402",
+    "elite-private-bootstrap-contract.py":"b8634918146b05f4cb260ed762cc00effcd7e126931f34b3b2f607c6d54d3025",
+    "elite-private-recovery-orchestration.py":"9eca944a548ecd5654472b72d476551cd5aa0baa912937cc78f0522d4c367441",
+    "elite-private-recovery-transport.py":"fd705603128af5e6462fd951e8e0bcdb4790984a95ed4e654b8b18405153cf49",
+    "elite-private-recovery-launch.py":"37fb6fcac626a94466d28492b97d55db72dfcf667ef24ff4018d7f4a203a9071",
+    "elite-private-tls.py":"cde80c1236379c35577874fa647099237eccbb90f6958cb92c98c8ea995894be",
+    "elite-private-bootstrap-supervisor.py":BOOT_SHA,
+    "elite-private-network-confinement.py":"6123f2833fb407b1bad9e7961fb5cf6d64fc33bca3d2bfdb4349113e538c3b4c",
+    "elite-private-network-probe.py":"8f0d78cc1b4cf0abe0ec53b1aca242cea9b39c04355277bd10c017cff1cc345e",
+    "elite-private-qualification.py":Q_SHA,
+    "elite-private-activate.py":"3fd90eb9b60d328d5a1dccb90ef067179ea8ac508c11230f740c690aac238063",
+    "elite-private-runtime-preflight.py":"5df8fd5ef0b05c5a33da40158b1f5dd675592dfb9bfe6f6bb3e8dabad4fc9370",
+    "elite-private-recovery.service.example":"39470b8992ba88849e369e3ab35e9e6ac97ecf9091032a61750ca688e225318d",
+    "elite-private-qualification.service.example":"912fe599c22861c02f4535129a172418beb59879f99c4da84663338412dc97c1",
+    "elite-private-staging.service.example":"9a2644d26c8a748b0903cca6ff327b24b7e393b7beb9b0d4d29acd73aaa40480",
+    "elite-private-reviewed-deploy.py":"c2adaf58d8a820bd20593e5f0c7fdc5ee689f614c7b85b0a20fa7041f7d1d897"
+}
+def fresh_policy(p,now,manifest_expires):
+    need(type(now) is int and type(manifest_expires) is int
+         and manifest_expires-now>=900,"SIGNED_MANIFEST_TOO_NEAR_EXPIRY")
+    return dict(p,issued_at=now,expires_at=min(now+3600,manifest_expires))
+
+def renew_exact_policies(boot,q,resume_review):
+    rr=boot.POLICY;qr=q.POLICY
+    old_r=trusted_read(rr,16384,0o600);old_q=trusted_read(qr,16384,0o600)
+    r=strict(old_r);p=strict(old_q);now=int(time.time())
+    for v in (r,p):
+        need(type(v) is dict and type(v.get("issued_at")) is int
+             and type(v.get("expires_at")) is int and
+             v["issued_at"]<=now and v["issued_at"]<v["expires_at"]<=v["issued_at"]+3600,
+             "ORIGINAL_POLICY_TIME_SCHEMA")
+    if min(r["expires_at"],p["expires_at"])-now>=1200:return
+    # This is a fresh verification of the exact old merged approval, not
+    # a fabricated extension of the expired historical review record.
+    original_review=verify_merged_approval(29,ORIGINAL_HEAD)
+    record=strict(trusted_read(ETC/"independent-deployment-review.json",32768,0o600))
+    need(record.get("schema")==1 and record.get("scope")=="INDEPENDENT_EXACT_HEAD_PRIVATE_DEPLOYMENT_REVIEW"
+         and record.get("repository")==REPO and record.get("pull_request")==29
+         and record.get("head")==record.get("reviewed_commit")==record.get("ci_head")==ORIGINAL_HEAD
+         and record.get("signed_source")==SOURCE and record.get("reviewer")=="nskmedia"
+         and record.get("review_id")==6202172208 and original_review["review_id"]>=6202172208
+         and record.get("artifacts")==ORIGINAL_ARTIFACTS,"ORIGINAL_REVIEW_RECORD_MISMATCH")
+    units={"elite-private-recovery.service.example":boot.UNIT_PATH,
+           "elite-private-qualification.service.example":q.UNIT_PATH,
+           "elite-private-staging.service.example":q.STEADY_PATH}
+    for name,digest in ORIGINAL_ARTIFACTS.items():
+        if name=="elite-private-reviewed-deploy.py":continue
+        path=units.get(name,BASE/name)
+        if name=="elite-private-runtime-preflight.py":path=q.PREFLIGHT
+        need(sha(trusted_read(path,262144,0o644 if name in units else 0o444))==digest,
+             "ORIGINAL_INSTALLED_ARTIFACT_DRIFT")
+    cfg=trusted_read(q.CONFIG,8192,0o600);digest=sha(cfg)
+    expect_r={"schema":1,"scope":"REVIEWED_SIGNED_PRIVATE_RECOVERY_ONLY","source_sha":SOURCE,
+        "modules":{n:ORIGINAL_ARTIFACTS[n] for n in boot.FILES},
+        "unit_sha256":ORIGINAL_ARTIFACTS["elite-private-recovery.service.example"],
+        "config_sha256":digest,"issued_at":r["issued_at"],"expires_at":r["expires_at"]}
+    expect_q={"schema":1,"scope":"INDEPENDENTLY_REVIEWED_PRIVATE_QUALIFY_AND_ACTIVATE","source_sha":SOURCE,
+        "qualification_sha256":Q_SHA,"bootstrap_sha256":BOOT_SHA,
+        "activate_sha256":ORIGINAL_ARTIFACTS["elite-private-activate.py"],
+        "network_sha256":ORIGINAL_ARTIFACTS["elite-private-network-confinement.py"],
+        "probe_sha256":ORIGINAL_ARTIFACTS["elite-private-network-probe.py"],
+        "preflight_sha256":ORIGINAL_ARTIFACTS["elite-private-runtime-preflight.py"],
+        "qualification_unit_sha256":ORIGINAL_ARTIFACTS["elite-private-qualification.service.example"],
+        "steady_unit_sha256":ORIGINAL_ARTIFACTS["elite-private-staging.service.example"],
+        "recovery_policy_sha256":sha(old_r),"config_sha256":digest,
+        "issued_at":p["issued_at"],"expires_at":p["expires_at"]}
+    need(canonical(r)==canonical(expect_r) and canonical(p)==canonical(expect_q),
+         "ORIGINAL_POLICY_PINS_CHANGED")
+    preflight=load(q.PREFLIGHT,trusted_read(q.PREFLIGHT,131072,0o444))
+    preflight.inspect_config(cfg,digest)
+    installer=boot.load(boot.FILES[0],trusted_read(BASE/boot.FILES[0],131072,0o444))
+    with installer.trusted_open(installer.CANDIDATE/"manifest.json",8192,0o400) as f:
+        manifest=installer.verify_manifest_pins(f.read(),int(time.time()))
+    signed=installer.load_admission().admit(SOURCE)
+    need(signed.get("owner_signature_verified") is True and signed.get("binary_verified") is True
+         and signed.get("source_sha")==SOURCE and signed.get("binary_sha256")==installer.BINARY,
+         "SIGNED_ADMISSION_REQUIRED")
+    with installer.trusted_open(boot.RUNTIME,installer.BYTES,0o550) as f:
+        s=os.fstat(f.fileno())
+        need(s.st_gid==pwd.getpwnam("kmjmailstg").pw_gid and s.st_size==installer.BYTES
+             and hashlib.file_digest(f,"sha256").hexdigest()==installer.BINARY,"SIGNED_RUNTIME_MISMATCH")
+    boot.existing_mail();boot.identity(boot.show(boot.UNIT))
+    for unit in (boot.UNIT,boot.STEADY,q.UNIT):
+        need(boot.show(unit).get("ActiveState")=="inactive","PRIVATE_UNIT_NOT_INACTIVE")
+    boot.ports_free(boot.PORTS)
+    need(not any(os.path.lexists(x) for x in (boot.CREDENTIAL,boot.EVIDENCE,q.RECEIPT,q.STEADY_POLICY)),
+         "RENEWAL_REQUIRES_PREACTIVATION_STATE")
+    now=int(time.time())
+    nr=fresh_policy(r,now,manifest["expires_at"])
+    nr_raw=(canonical(nr)+"\n").encode()
+    np=fresh_policy(p,now,manifest["expires_at"])
+    np["recovery_policy_sha256"]=sha(nr_raw);np_raw=(canonical(np)+"\n").encode()
+    # Archive both previous policies, record current remote review evidence,
+    # then atomically replace only these two fixed root-owned policy files.
+    stamp=str(now)+"-"+secrets.token_hex(6)
+    boot.write_new(ETC/("recovery-policy-before-resume-"+stamp+".json"),old_r)
+    boot.write_new(ETC/("qualification-policy-before-resume-"+stamp+".json"),old_q)
+    audit={"scope":"EXACT_ORIGINAL_PROFILE_REVIEW_REVALIDATED_FOR_RESUME","source_sha":SOURCE,
+           "original_review":original_review,"resume_review":resume_review,
+           "old_recovery_sha256":sha(old_r),"old_qualification_sha256":sha(old_q),
+           "new_recovery_sha256":sha(nr_raw),"new_qualification_sha256":sha(np_raw),
+           "issued_at":now,"expires_at":nr["expires_at"]}
+    boot.write_new(ETC/("resume-review-renewal-"+stamp+".json"),(canonical(audit)+"\n").encode())
+    def replace(path,raw,expected):
+        need(trusted_read(path,16384,0o600)==expected,"POLICY_CONCURRENT_CHANGE")
+        fd,tmp=tempfile.mkstemp(prefix=".resume-policy-",dir=ETC)
+        try:
+            with os.fdopen(fd,"wb") as f:
+                os.fchmod(f.fileno(),0o600);f.write(raw);f.flush();os.fsync(f.fileno())
+            need(trusted_read(path,16384,0o600)==expected,"POLICY_CONCURRENT_CHANGE")
+            os.replace(tmp,path);boot.syncdir(ETC)
+        finally:
+            if os.path.lexists(tmp):os.unlink(tmp)
+    replace(rr,nr_raw,old_r)
+    try:replace(qr,np_raw,old_q)
+    except BaseException:
+        # If the second rename happened before a directory fsync failure,
+        # restore it as well. Never overwrite a concurrently changed policy.
+        if trusted_read(qr,16384,0o600)==np_raw:replace(qr,old_q,np_raw)
+        replace(rr,old_r,nr_raw)
+        raise
+    print("KMJ_MAIL_RESUME_POLICY=EXACT_ORIGINAL_REVIEW_REVALIDATED",flush=True)
+
 def main():
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
          and len(sys.argv)==4 and sys.argv[1]=="--resume-reviewed-private-bootstrap-only",
          "FIXED_ELITE_OWNER_SCOPE")
     # Owner launches a SHA-256 checked download from a root-only /run path.
     own=trusted_read(Path(__file__).resolve(),262144)
-    verify_review(int(sys.argv[2]),sys.argv[3],own)
+    resume_review=verify_review(int(sys.argv[2]),sys.argv[3],own)
     qraw=trusted_read(Q,131072,0o444);braw=trusted_read(BOOT,131072,0o444)
     need(sha(qraw)==Q_SHA and sha(braw)==BOOT_SHA,"ORIGINAL_APPROVED_MODULES_CHANGED")
     q=load(Q,qraw);boot=load(BOOT,braw)
+    renew_exact_policies(boot,q,resume_review)
     p,raw=q.check_policy(int(time.time()))
     need(raw["bootstrap_sha256"]==braw and raw["qualification_sha256"]==qraw,"ORIGINAL_POLICY_DRIFT")
     bp,modules,cfg=boot.verify_policy()
