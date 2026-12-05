@@ -58,8 +58,9 @@ def date(x,optional=False):
     need(1970<=v.year<=2100,"SOURCE_DATE_RANGE")
     return v
 def text(x,limit,header=False):
-    need(type(x) is str and len(x.encode("utf-8"))<=limit and "\0" not in x and
-         not any(0xD800<=ord(c)<=0xDFFF for c in x),"SOURCE_TEXT_BOUND")
+    need(type(x) is str and "\0" not in x and
+         not any(0xD800<=ord(c)<=0xDFFF for c in x),"SOURCE_TEXT_ENCODING")
+    need(len(x.encode("utf-8"))<=limit,"SOURCE_TEXT_BOUND")
     if header:
         need("\r" not in x and "\n" not in x and not any(ord(c)<32 for c in x),
              "SOURCE_HEADER_INJECTION")
