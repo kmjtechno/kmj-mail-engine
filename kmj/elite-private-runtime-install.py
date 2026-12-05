@@ -28,6 +28,7 @@ ROOT=Path("/opt/kmj-mail-engine/staging/releases")
 CANDIDATE=Path("/var/lib/kmj-mail-engine/staging/candidates")/SOURCE
 ADMISSION=Path("/usr/local/libexec/kmj-mail-engine/elite-staging-admission.py")
 HELPER=ADMISSION.with_name("elite-private-runtime-install.py")
+ADMISSION_SHA256="0c6b9955ec0b4b39b553e9c062a837f9ef5a912b248087e6348ec8f0c7090e8d"
 CONFIRM="--install-signed-private-runtime-only"
 
 class Refused(Exception): pass
@@ -125,6 +126,7 @@ def load_admission():
     # profile. The fixed root-owned directory is the trust boundary here.
     with trusted_open(ADMISSION,65536) as f:
         data=f.read()
+    need(hashlib.sha256(data).hexdigest()==ADMISSION_SHA256,"ADMISSION_HELPER_PIN_MISMATCH")
     spec=importlib.util.spec_from_loader("trusted_mail_admission",loader=None)
     import types
     module=types.ModuleType(spec.name)
