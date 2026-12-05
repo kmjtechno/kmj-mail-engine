@@ -9,7 +9,7 @@ No production mail/DNS changes, public listeners, database deletes or autostart.
 """
 import base64
 import hashlib
-import http.client
+from http.client import HTTPSConnection
 import imaplib
 import json
 import os
@@ -173,8 +173,11 @@ def smtp_tls(ctx):
         return s
     except BaseException:s.close();raise
 def http(ctx,user,password,path,body=None):
+    need(user in ("alpha@"+DOMAIN,"beta@"+DOMAIN) and
+         ((path=="/jmap/session" and body is None) or (path=="/jmap/" and type(body) is dict)),
+         "FIXED_PRIVATE_JMAP_REQUEST")
     token=base64.b64encode((user+":"+password).encode("ascii")).decode("ascii")
-    conn=http.client.HTTPSConnection("127.0.0.1",PORTS["jmap"],context=ctx,timeout=10)
+    conn=HTTPSConnection("127.0.0.1",PORTS["jmap"],context=ctx,timeout=10)
     try:
         conn.request("GET" if body is None else "POST",path,
              None if body is None else json.dumps(body).encode(),
@@ -192,11 +195,109 @@ def call(ctx,user,password,method,args):
     need(type(rows) is list and len(rows)==1 and type(rows[0]) is list and len(rows[0])==3
          and rows[0][2]=="kmj-qual" and type(rows[0][1]) is dict,"JMAP_ENVELOPE")
     return rows[0][0],rows[0][1]
+MAX_MAILBOX=128
+MAX_MESSAGE=65536
+ID_RE=re.compile("[A-Za-z0-9_-]{1,255}\\Z")
+UID_RE=re.compile(rb"[1-9][0-9]*\\Z")
+
+def imap_ids(c):
+    # A selected mailbox can have a stale sequence/UID view until NOOP.
+    need(c.noop()[0]=="OK","IMAP_NOOP")
+    typ,data=c.uid("SEARCH",None,"ALL")
+    need(typ=="OK" and type(data) is list and len(data)==1 and type(data[0]) is bytes,
+         "IMAP_SEARCH")
+    ids=data[0].split()
+    need(len(ids)<=MAX_MAILBOX and len(set(ids))==len(ids)
+         and all(UID_RE.fullmatch(i) for i in ids),"IMAP_MAILBOX_BOUND")
+    return ids
+
+def imap_message(c,uid):
+    # Fetch only a bounded synthetic message; never print content.
+    typ,data=c.uid("FETCH",uid,"(RFC822.SIZE)")
+    need(typ=="OK" and type(data) is list and len(data)==1 and type(data[0]) is bytes,
+         "IMAP_SIZE")
+    size=re.findall(rb"RFC822\\.SIZE ([0-9]+)",data[0],flags=re.I)
+    need(len(size)==1 and 0<int(size[0])<=MAX_MESSAGE,"IMAP_MESSAGE_BOUND")
+    typ,data=c.uid("FETCH",uid,"(BODY.PEEK[])")
+    payload=[x[1] for x in data if type(x) is tuple and len(x)==2 and type(x[1]) is bytes]
+    need(typ=="OK" and len(payload)==1 and len(payload[0])==int(size[0]),"IMAP_FETCH")
+    return message_from_bytes(payload[0],policy=policy.default)
+
+def check_imap_witness(c,own,foreign,recipient,sender):
+    msg,nonce=own
+    other_id=str(foreign[0]["Message-ID"])
+    own_id=str(msg["Message-ID"])
+    cache={}
+    deadline=time.monotonic()+60
+    while True:
+        ids=imap_ids(c)
+        for uid in ids:
+            if uid not in cache:cache[uid]=imap_message(c,uid)
+        visible=[cache[uid] for uid in ids]
+        need(not any(str(m["Message-ID"])==other_id for m in visible),"IMAP_CROSS_ACCOUNT_LEAK")
+        matches=[m for m in visible if str(m["Message-ID"])==own_id]
+        need(len(matches)<=1,"IMAP_DUPLICATE_WITNESS")
+        if matches:
+            observed=matches[0];body=observed.get_body(preferencelist=("plain",))
+            need(str(observed["Subject"])==str(msg["Subject"])
+                 and str(observed["From"])==sender and str(observed["To"])==recipient
+                 and body is not None and body.get_content().strip()=="KMJ synthetic private qualification "+nonce,
+                 "IMAP_WITNESS_MISMATCH")
+            return
+        if time.monotonic()>=deadline:
+            raise Refused("IMAP_INBOX_EMPTY_AFTER_DELIVERY" if not ids else "IMAP_EXACT_WITNESS_NOT_IN_INBOX")
+        time.sleep(1)
+
+def jmap_messages(ctx,user,password,aid):
+    m,d=call(ctx,user,password,"Email/query",
+             {"accountId":aid,"limit":MAX_MAILBOX+1,"calculateTotal":True})
+    ids=d.get("ids")
+    need(m=="Email/query" and d.get("accountId")==aid and type(ids) is list
+         and type(d.get("total")) is int and d["total"]==len(ids)<=MAX_MAILBOX
+         and d.get("position")==0 and all(type(i) is str and ID_RE.fullmatch(i) for i in ids)
+         and len(set(ids))==len(ids),"JMAP_COMPLETE_MAILBOX_BOUND")
+    out=[]
+    for start in range(0,len(ids),20):
+        part=ids[start:start+20]
+        m,d=call(ctx,user,password,"Email/get",{"accountId":aid,"ids":part,
+            "properties":["id","subject","messageId","from","to"]})
+        rows=d.get("list")
+        need(m=="Email/get" and d.get("accountId")==aid and d.get("notFound")==[]
+             and type(rows) is list and len(rows)==len(part)
+             and all(type(x) is dict and type(x.get("id")) is str for x in rows)
+             and {x["id"] for x in rows}==set(part),"JMAP_GET")
+        out.extend(rows)
+    return out
+
+def check_jmap_witness(ctx,user,password,aid,own,foreign,sender):
+    msg,nonce=own
+    own_id=nonce+"@"+DOMAIN
+    other_id=foreign[1]+"@"+DOMAIN
+    deadline=time.monotonic()+60
+    while True:
+        rows=jmap_messages(ctx,user,password,aid)
+        need(all(x.get("messageId") is None or
+                 (type(x["messageId"]) is list and all(type(i) is str for i in x["messageId"]))
+                 for x in rows),"JMAP_MESSAGE_ID_SCHEMA")
+        need(not any(other_id in (x.get("messageId") or []) for x in rows),"JMAP_CROSS_ACCOUNT_LEAK")
+        matches=[x for x in rows if own_id in (x.get("messageId") or [])]
+        need(len(matches)<=1,"JMAP_DUPLICATE_WITNESS")
+        if matches:
+            item=matches[0]
+            need(item.get("messageId")==[own_id] and item.get("subject")==str(msg["Subject"])
+                 and type(item.get("from")) is list and len(item["from"])==1
+                 and type(item["from"][0]) is dict and item["from"][0].get("email")==sender
+                 and type(item.get("to")) is list and len(item["to"])==1
+                 and type(item["to"][0]) is dict and item["to"][0].get("email")==user,
+                 "JMAP_WITNESS_MISMATCH")
+            return item["id"]
+        if time.monotonic()>=deadline:raise Refused("JMAP_EXACT_WITNESS_MISSING")
+        time.sleep(1)
+
 def qualify_mail(accounts,alive):
     ctx=ssl.create_default_context(cafile=str(CA));ctx.minimum_version=ssl.TLSVersion.TLSv1_2
     names=("alpha","beta");users={k:k+"@"+DOMAIN for k in names}
     witness={}
-    # An unauthenticated outside recipient must be denied before DATA.
     with smtp_tls(ctx) as s:
         code,_=s.mail(users["alpha"])
         if code==250:code,_=s.rcpt("blocked@example.test")
@@ -221,53 +322,25 @@ def qualify_mail(accounts,alive):
             need(s.rset()[0]==250,"SMTP_RESET")
             need(not s.sendmail(users[sender],[users[recipient]],msg.as_bytes()),"SMTP_DELIVERY_FAILED")
         witness[recipient]=(msg,nonce)
+    print("KMJ_MAIL_SMTP_AUTHENTICATED_ACCEPTANCE=PASS",flush=True)
     jmap={}
     for name in names:
-        alive();msg,nonce=witness[name];other="beta" if name=="alpha" else "alpha"
+        alive();other="beta" if name=="alpha" else "alpha"
         with imaplib.IMAP4_SSL("127.0.0.1",PORTS["imap"],ssl_context=ctx,timeout=12) as c:
             need(c.login(users[name],accounts[name])[0]=="OK","IMAP_LOGIN")
             need(c.select("INBOX",readonly=True)[0]=="OK","IMAP_INBOX")
-            deadline=time.monotonic()+30;ids=[]
-            while time.monotonic()<deadline:
-                typ,data=c.uid("SEARCH",None,"SUBJECT",'"'+str(msg["Subject"])+'"')
-                need(typ=="OK" and type(data) is list and len(data)==1 and type(data[0]) is bytes,"IMAP_SEARCH")
-                ids=data[0].split()
-                if ids:break
-                time.sleep(1)
-            need(len(ids)==1 and re.fullmatch(rb"[1-9][0-9]*",ids[0]),"IMAP_WITNESS_MISSING")
-            typ,data=c.uid("FETCH",ids[0],"(BODY.PEEK[])")
-            payload=[x[1] for x in data if type(x) is tuple and len(x)==2 and type(x[1]) is bytes]
-            need(typ=="OK" and len(payload)==1 and len(payload[0])<=65536,"IMAP_FETCH")
-            observed=message_from_bytes(payload[0],policy=policy.default)
-            need(str(observed["Message-ID"])==str(msg["Message-ID"]) and str(observed["From"])==users[other]
-                 and str(observed["To"])==users[name] and nonce in observed.get_body(preferencelist=("plain",)).get_content(),
-                 "IMAP_WITNESS_MISMATCH")
-            typ,data=c.uid("SEARCH",None,"SUBJECT",'"'+str(witness[other][0]["Subject"])+'"')
-            need(typ=="OK" and data==[b""],"IMAP_CROSS_ACCOUNT_LEAK")
+            check_imap_witness(c,witness[name],witness[other],users[name],users[other])
+        print("KMJ_MAIL_IMAP_EXACT_WITNESS="+name.upper()+"_PASS",flush=True)
         session=http(ctx,users[name],accounts[name],"/jmap/session")
         caps=session.get("capabilities",{});aid=session.get("primaryAccounts",{}).get(MAIL)
-        need(CORE in caps and MAIL in caps and type(aid) is str and re.fullmatch("[A-Za-z0-9_-]{1,255}",aid)
-             and set(session.get("accounts",{}))=={aid},"JMAP_ACCOUNT_IDENTITY")
-        deadline=time.monotonic()+30;ids=[]
-        while time.monotonic()<deadline:
-            m,d=call(ctx,users[name],accounts[name],"Email/query",
-                     {"accountId":aid,"filter":{"subject":str(msg["Subject"])},"limit":2})
-            need(m=="Email/query" and d.get("accountId")==aid and type(d.get("ids")) is list,"JMAP_QUERY")
-            ids=d["ids"]
-            if ids:break
-            time.sleep(1)
-        need(len(ids)==1 and type(ids[0]) is str and re.fullmatch("[A-Za-z0-9_-]{1,255}",ids[0]),"JMAP_WITNESS_MISSING")
-        m,d=call(ctx,users[name],accounts[name],"Email/get",
-            {"accountId":aid,"ids":ids,"properties":["id","subject","messageId","from","to"]})
-        rows=d.get("list")
-        need(m=="Email/get" and d.get("accountId")==aid and d.get("notFound")==[] and
-             type(rows) is list and len(rows)==1,"JMAP_GET")
-        item=rows[0]
-        need(item.get("id")==ids[0] and item.get("subject")==str(msg["Subject"])
-             and item.get("messageId")==[nonce+"@"+DOMAIN]
-             and len(item.get("from",[]))==1 and item["from"][0].get("email")==users[other]
-             and len(item.get("to",[]))==1 and item["to"][0].get("email")==users[name],"JMAP_WITNESS_MISMATCH")
-        jmap[name]=(aid,ids[0])
+        own=session.get("accounts",{})
+        need(CORE in caps and MAIL in caps and type(aid) is str and ID_RE.fullmatch(aid)
+             and type(own) is dict and set(own)=={aid} and type(own[aid]) is dict
+             and own[aid].get("isPersonal") is True and MAIL in own[aid].get("accountCapabilities",{}),
+             "JMAP_ACCOUNT_IDENTITY")
+        eid=check_jmap_witness(ctx,users[name],accounts[name],aid,witness[name],witness[other],users[other])
+        jmap[name]=(aid,eid)
+        print("KMJ_MAIL_JMAP_EXACT_WITNESS="+name.upper()+"_PASS",flush=True)
     need(jmap["alpha"][0]!=jmap["beta"][0],"JMAP_ACCOUNT_COLLISION")
     for name,other in (("alpha","beta"),("beta","alpha")):
         m,d=call(ctx,users[name],accounts[name],"Email/get",
@@ -275,6 +348,16 @@ def qualify_mail(accounts,alive):
         need(m=="error" and d.get("type") in ("forbidden","accountNotFound") and
              not any(k in d for k in ("list","ids","notFound")),"JMAP_CROSS_ACCOUNT_NOT_DENIED")
     alive()
+
+def wait_private_timewait():
+    deadline=time.monotonic()+90
+    while True:
+        r=run(["/usr/bin/ss","-H","-tan","state","time-wait",
+               "( sport = :28444 or sport = :2527 or sport = :1993 or sport = :28443 )"])
+        need(r.returncode==0,"PRIVATE_TIME_WAIT_QUERY")
+        if not r.stdout.strip():return
+        need(time.monotonic()<deadline,"PRIVATE_TIME_WAIT_NOT_DRAINED")
+        time.sleep(2)
 def identity(boot):
     s=boot.show(UNIT)
     need(s.get("LoadState")=="loaded" and s.get("FragmentPath")==str(UNIT_PATH) and not s.get("DropInPaths")
@@ -311,6 +394,7 @@ def main():
     other=pg_isolation(boot,cfg)
     print("KMJ_MAIL_PERMANENT_PG_ISOLATION=PASS",flush=True)
     # Verify the exact installed network module against actual host controls.
+    wait_private_timewait()
     probe=run(["/usr/bin/python3","-I","-B",str(PROBE),"--verify-host-only"],timeout=100)
     need(probe.returncode==0 and b"KMJ_MAIL_NETWORK_ENFORCEMENT=LANDLOCK_SECCOMP_AND_HOST_IP_FILTER_PASS" in probe.stdout.splitlines(),"NETWORK_ENFORCEMENT_NOT_PROVEN")
     print("KMJ_MAIL_PERMANENT_NETWORK_ENFORCEMENT=PASS",flush=True)
@@ -337,6 +421,7 @@ def main():
             r=run([SC,"stop",UNIT],timeout=40)
             need(r.returncode==0 and identity(boot).get("ActiveState")=="inactive","QUALIFICATION_STOP_NOT_VERIFIED")
             boot.ports_free(boot.PORTS);stopped=True
+    wait_private_timewait()
     need(stopped and int(time.time())<p["expires_at"],"QUALIFICATION_NOT_COMPLETE")
     boot.existing_mail()
     now=int(time.time())
