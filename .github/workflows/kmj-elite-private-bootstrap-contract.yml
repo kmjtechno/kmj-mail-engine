@@ -1,0 +1,34 @@
+name: KMJ Elite private bootstrap contract
+
+on:
+  pull_request:
+    paths:
+      - 'kmj/elite-private-bootstrap-contract.py'
+      - 'kmj/test_elite_private_bootstrap_contract.py'
+      - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/elite-private-bootstrap-contract.py'
+      - 'kmj/test_elite_private_bootstrap_contract.py'
+      - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  private-bootstrap-contract:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate private registry payloads and negative controls
+        run: python3 -B -m unittest discover -s kmj -p test_elite_private_bootstrap_contract.py -v
+      - name: Source compilation only
+        run: |
+          python3 -B -m py_compile kmj/elite-private-bootstrap-contract.py
+          echo 'KMJ_ELITE_PRIVATE_BOOTSTRAP_CONTRACT=OFFLINE_SOURCE_TESTS_ONLY'

@@ -1,0 +1,41 @@
+# Reviewed, temporary private runtime qualification. Never enable.
+# Root qualification supervisor checks exact signed admission, bootstrap evidence,
+# independently reviewed unit/module pins, and current host enforcement first.
+[Unit]
+Description=KMJ Mail Engine temporary private qualification
+After=postgresql.service
+[Service]
+Type=notify
+User=kmjmailstg
+Group=kmjmailstg
+WorkingDirectory=/var/lib/kmj-mail-engine/staging/data
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-private-network-confinement.py --qualification
+LoadCredential=config.json:/etc/kmj-mail-engine/staging/config.json
+NotifyAccess=main
+Restart=no
+TimeoutStartSec=90
+TimeoutStopSec=30
+RuntimeMaxSec=300
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:2527
+SocketBindAllow=ipv4:tcp:1993
+SocketBindAllow=ipv4:tcp:28443
+ReadWritePaths=/var/lib/kmj-mail-engine/staging/data /var/lib/kmj-mail-engine/staging/logs
+# No Install section. Stop and verify before steady-state activation.

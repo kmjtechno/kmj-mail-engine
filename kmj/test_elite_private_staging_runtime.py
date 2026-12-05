@@ -1,0 +1,214 @@
+"""Offline tests only; no host service/DB/port writes and no real credentials."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+def load(name):
+    spec=importlib.util.spec_from_file_location(name.replace("-","_"),
+        Path(__file__).with_name(name+".py"))
+    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
+
+install=load("elite-private-runtime-install")
+boot=load("elite-private-bootstrap-supervisor")
+orchestrate=load("elite-private-recovery-orchestration")
+activate=load("elite-private-activate")
+transport=load("elite-private-recovery-transport")
+tls=load("elite-private-tls")
+
+class PrivateRuntimeTests(unittest.TestCase):
+    NOW=1796457600
+    def manifest(self,**change):
+        x={"schema":1,"scope":"ELITE_STAGING_ONLY","host":"KMJ-elite",
+            "source_sha":install.SOURCE,"cargo_lock_sha256":install.LOCK,
+            "binary_sha256":install.BINARY,"binary_bytes":install.BYTES,
+            "ci_run_id":install.CI,"issued_at":self.NOW-10,"expires_at":self.NOW+20}
+        x.update(change);return json.dumps(x).encode()
+    def verify(self,raw):
+        with patch.object(install,"MANIFEST",hashlib.sha256(raw).hexdigest()):
+            return install.verify_manifest_pins(raw,self.NOW)
+    def test_manifest_pins_and_expiry(self):
+        self.assertEqual(self.verify(self.manifest())["source_sha"],install.SOURCE)
+        for change in ({"scope":"PRODUCTION"},{"source_sha":"0"*40},
+                       {"ci_run_id":False},{"binary_bytes":1},
+                       {"expires_at":self.NOW},{"issued_at":self.NOW+1}):
+            with self.subTest(change=change),self.assertRaises(install.Refused):
+                self.verify(self.manifest(**change))
+    def test_manifest_hash_must_match(self):
+        with self.assertRaises(install.Refused):
+            install.verify_manifest_pins(self.manifest(),self.NOW)
+    def test_runtime_requires_fixed_root_operation(self):
+        with patch.object(install.os,"getuid",return_value=123):
+            with self.assertRaises(install.Refused):install.main()
+    def test_bootstrap_requires_fixed_root_operation(self):
+        with patch.object(boot.os,"getuid",return_value=123):
+            with self.assertRaises(boot.Refused):boot.main()
+    def test_activation_requires_fixed_root_operation(self):
+        with patch.object(activate.os,"getuid",return_value=123):
+            with self.assertRaises(activate.Refused):activate.main()
+    def test_missing_runtime_receipt_is_not_created(self):
+        with patch.object(activate,"trusted_read",side_effect=FileNotFoundError):
+            with self.assertRaises(FileNotFoundError):activate.verify_policy()
+    def test_parse_established_server_side_peer(self):
+        rows=boot.socket_rows([
+            '0 0 127.0.0.1:28444 127.0.0.1:51234 users:(("mail",pid=123,fd=9))',
+            '0 0 127.0.0.1:51234 127.0.0.1:28444 users:(("python",pid=1,fd=7))'])
+        self.assertEqual(rows[0],("127.0.0.1:28444","127.0.0.1:51234",{123}))
+        with patch.object(boot,"current_pid",return_value=123),patch.object(boot,"sockets",return_value=[
+            '0 0 127.0.0.1:28444 127.0.0.1:51234 users:(("mail",pid=123,fd=9))']):
+            self.assertTrue(boot.peer_guard(123,("127.0.0.1",51234),("127.0.0.1",28444)))
+    def test_peer_guard_rejects_changed_pid(self):
+        with patch.object(boot,"current_pid",return_value=456):
+            with self.assertRaises(boot.Refused):
+                boot.peer_guard(123,("127.0.0.1",51234),("127.0.0.1",28444))
+    def test_peer_guard_rejects_public_endpoint(self):
+        with self.assertRaises(boot.Refused):
+            boot.peer_guard(123,("127.0.0.1",51234),("192.0.2.1",28444))
+    def test_recovery_transport_requires_credentials_and_peer_guard(self):
+        with self.assertRaises(transport.Refused):
+            transport.RecoveryTransport("short",lambda a,b:True)
+        with self.assertRaises(transport.Refused):
+            transport.RecoveryTransport("x"*40,None)
+    def test_peer_rejection_closes_before_auth(self):
+        class FakeSocket:
+            def getsockname(self):return ("127.0.0.1",51234)
+            def getpeername(self):return ("127.0.0.1",28444)
+            def close(self):pass
+        c=transport.GuardedConnection(lambda local,remote:False)
+        def connected(_):c.sock=FakeSocket()
+        with patch.object(transport.http.client.HTTPConnection,"connect",connected):
+            with self.assertRaises(transport.Refused):c.connect()
+        self.assertIsNone(c.sock)
+    def test_socket_activation_rejects_wrong_pid_bind_or_extra_listener(self):
+        ok=[("127.0.0.1",p,{123}) for p in activate.PORTS]
+        activate.validate_socket_rows(ok,123)
+        for rows in (ok+[("127.0.0.1",9876,{123})],
+                     [("0.0.0.0",p,{123}) for p in activate.PORTS],
+                     [("127.0.0.1",p,{456}) for p in activate.PORTS]):
+            with self.assertRaises(activate.Refused):activate.validate_socket_rows(rows,123)
+        with self.assertRaises(activate.Refused):activate.validate_socket_rows(ok)
+    def test_activation_failure_stops_only_fixed_private_unit(self):
+        with patch.object(activate,"production_healthy"),patch.object(activate,"verify_policy"),patch.object(activate,"show",return_value={"ActiveState":"inactive"}),patch.object(activate,"require_service_identity"),patch.object(activate,"listener_rows",return_value=[]),patch.object(activate,"run") as run,patch.object(activate,"stop_private") as stop:
+            run.return_value.returncode=1
+            with self.assertRaises(activate.Refused):activate.activate()
+            stop.assert_called_once_with()
+            self.assertEqual(run.call_args.args[0],[activate.SYSTEMCTL,"start",activate.UNIT])
+    def test_bootstrap_ack_does_not_claim_running_service(self):
+        c=orchestrate.contract
+        cfg={"@type":"PostgreSql","host":"127.0.0.1","port":5432,"database":c.DB,
+            "authUsername":c.ROLE,"authSecret":{"@type":"Value","secret":"s"*40},
+            "poolMaxConnections":4,"useTls":False,"allowInvalidCerts":False}
+        raw=json.dumps(cfg).encode()
+        def fake(body):
+            method,args,tag=json.loads(body)["methodCalls"][0]
+            result={"list":[{"id":"boot"}]} if method.endswith("/get") else {"updated":{"boot":None}}
+            return json.dumps({"methodResponses":[[method,result,tag]]}).encode()
+        result=orchestrate.initial_bootstrap(fake,raw,hashlib.sha256(raw).hexdigest())
+        self.assertTrue(result["bootstrap_update_acknowledged"])
+        self.assertFalse(result["registry_verified"])
+    def test_invalid_certificate_fails_without_network(self):
+        with self.assertRaises(orchestrate.contract.ContractError):
+            orchestrate.certificate_payload("invalid","invalid")
+    def test_tls_refuses_nonroot_before_filesystem(self):
+        with patch.object(tls.os,"getuid",return_value=123):
+            with self.assertRaises(tls.Refused):tls.generate(Path("/not-used"))
+
+class PrivateCredentialACLTests(unittest.TestCase):
+    def test_systemd_acl_positive_and_negative_cases(self):
+        import struct
+        from types import SimpleNamespace
+        module=load("elite-private-recovery-launch")
+        uid=12345
+        entries=[(1,4,0xffffffff),(2,4,uid),(4,0,0xffffffff),
+                 (16,4,0xffffffff),(32,0,0xffffffff)]
+        def acl(rows):
+            return struct.pack("<I",2)+b"".join(struct.pack("<HHI",*row) for row in rows)
+        meta=SimpleNamespace(st_mode=0o100440,st_uid=0,st_gid=0)
+        with patch.object(module.os,"fstatvfs",return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            for rows,expected in [(entries,True),(entries+[(2,4,uid+1)],False),
+                ([r if r[0]!=4 else (4,4,0xffffffff) for r in entries],False),
+                ([r if r[0]!=32 else (32,4,0xffffffff) for r in entries],False)]:
+                with patch.object(module.os,"getxattr",return_value=acl(rows)):
+                    self.assertIs(module.private_credential_access(99,meta,uid),expected)
+            with patch.object(module.os,"getxattr",side_effect=OSError):
+                self.assertFalse(module.private_credential_access(99,meta,uid))
+            self.assertTrue(module.private_credential_access(99,SimpleNamespace(st_mode=0o100400,st_uid=uid,st_gid=uid),uid))
+        with patch.object(module.os,"fstatvfs",return_value=SimpleNamespace(f_flag=0)):
+            self.assertFalse(module.private_credential_access(99,meta,uid))
+
+
+class NetworkConfinementTests(unittest.TestCase):
+    def test_filter_decisions(self):
+        import socket
+        module=load("elite-private-network-confinement")
+        def verdict(machine,nr,domain=0,kind=0,protocol=0,arch=None):
+            expected={"x86_64":0xc000003e,"aarch64":0xc00000b7}[machine]
+            data={0:nr,4:expected if arch is None else arch,16:domain,24:kind,32:protocol}
+            program=module.socket_filter_program(machine)
+            pc=0; a=0
+            for _ in range(len(program)+1):
+                code,jt,jf,k=program[pc]
+                if code==0x20:a=data[k];pc+=1
+                elif code==0x15:pc+=1+(jt if a==k else jf)
+                elif code==0x45:pc+=1+(jt if a&k else jf)
+                elif code==0x54:a&=k;pc+=1
+                elif code==0x06:return k
+                else:raise AssertionError("Unexpected filter instruction")
+            raise AssertionError("Filter did not terminate")
+        allow=0x7fff0000
+        deny=0x00050001
+        for machine,nr in (("x86_64",41),("aarch64",198)):
+            for proto in (0,socket.IPPROTO_TCP):
+                self.assertEqual(verdict(machine,nr,socket.AF_INET,socket.SOCK_STREAM,proto),allow)
+            self.assertEqual(verdict(machine,nr,socket.AF_UNIX,socket.SOCK_STREAM),allow)
+            self.assertEqual(verdict(machine,nr,socket.AF_INET,socket.SOCK_DGRAM),deny)
+            self.assertEqual(verdict(machine,nr,socket.AF_INET6,socket.SOCK_STREAM),deny)
+            self.assertEqual(verdict(machine,nr,socket.AF_INET,socket.SOCK_STREAM,132),deny)
+            for call in (425,426,427):self.assertEqual(verdict(machine,call),deny)
+            self.assertEqual(verdict(machine,nr,arch=0),0x80000000)
+        self.assertEqual(verdict("x86_64",0x40000029),deny)
+
+    def test_ports_fail_closed(self):
+        module=load("elite-private-network-confinement")
+        module.ports_valid((28444,),(5432,))
+        for bind,connect in (((),(5432,)),((0,),(5432,)),((28444,28444),(5432,)),((28444,),(65536,)),((True,),(5432,))):
+            with self.assertRaises(module.Refused):module.ports_valid(bind,connect)
+
+class ConsolidatedDeploymentTests(unittest.TestCase):
+    def review(self,module):
+        head="a"*40
+        return {"schema":1,"scope":"INDEPENDENT_EXACT_HEAD_PRIVATE_DEPLOYMENT_REVIEW",
+                "repository":"kmjtechno/kmj-mail-engine","pull_request":29,"head":head,
+                "signed_source":module.SOURCE,"reviewer":"independent-reviewer","review_id":123,
+                "reviewed_commit":head,"ci_head":head,
+                "ci_checks":{name:"success" for name in ("private-runtime-contract",
+                    "private-bootstrap-contract","linux-community","source-contract","policy-regression")},
+                "artifacts":{name:"b"*64 for name in module.FILES},
+                "issued_at":1000,"expires_at":1500}
+    def test_review_exact_head_green_complete_only(self):
+        module=load("elite-private-reviewed-deploy")
+        module.check_review(self.review(module),1100)
+        for field,value in (("ci_head","c"*40),("reviewed_commit","c"*40),
+                            ("expires_at",1099),("review_id",0),("signed_source","0"*40)):
+            p=self.review(module);p[field]=value
+            with self.subTest(field=field),self.assertRaises(module.Refused):module.check_review(p,1100)
+        for field,key,value in (("ci_checks","linux-community","pending"),
+                                ("ci_checks","private-runtime-contract","failure"),
+                                ("artifacts","elite-private-network-confinement.py","missing")):
+            p=self.review(module);p[field][key]=value
+            with self.subTest(field=field,key=key),self.assertRaises(module.Refused):module.check_review(p,1100)
+        p=self.review(module);del p["artifacts"]["elite-private-qualification.py"]
+        with self.assertRaises(module.Refused):module.check_review(p,1100)
+    def test_qualification_refuses_without_actual_bootstrap_receipt(self):
+        q=load("elite-private-qualification")
+        with patch.object(q,"read",side_effect=FileNotFoundError):
+            with self.assertRaises(FileNotFoundError):q.check_policy(1100)
+    def test_qualification_never_accepts_untrusted_json_duplicates(self):
+        q=load("elite-private-qualification")
+        with self.assertRaises(q.Refused):q.strict(b'{"scope":"valid","scope":"invalid"}')
+
+if __name__=="__main__":unittest.main()
