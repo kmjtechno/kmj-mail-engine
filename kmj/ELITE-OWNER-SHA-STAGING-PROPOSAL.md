@@ -71,6 +71,31 @@ No `systemctl`, database creation, firewall, DNS, Postfix or production
 operation is granted by this proposal or its verifier. The existing
 `kmj/elite-staging-admission.py` remains unchanged.
 
+
+## KMJ-elite private port and OS-identity findings (2026-12-05)
+
+The authorized read-only \`48-mail-private-port-selection-readonly.py\` check
+found \`127.0.0.1:2527\` (SMTP), \`127.0.0.1:1993\` (IMAP), and
+\`127.0.0.1:28443\` (HTTPS JMAP) not listening at inspection time.
+\`18443\` was already occupied and MUST NOT be taken over or shut down.
+None of these private ports has yet been reserved, and the free-port check
+must be repeated immediately before any service start.
+
+The system's \`kmjmailstg\` service account was absent and the proposed
+staging unit was not installed. Separate owner-confirmed helper
+\`49-mail-staging-service-identity.py\` was hash-verified in the Main Platform
+CodeBridge operations checkout for optionally creating a locked/non-login
+\`kmjmailstg\` local OS account with isolated 0700 data and logs directories.
+It is not executed by this documentation or PR. It does not enable PostgreSQL
+login, activate services, or authorize production deployment.
+
+Database and role \`kmj_mail_engine_staging\` /
+\`kmj_mail_engine_staging_svc\` are present, owned separately, and
+independently verified dormant with \`ALLOW_CONNECTIONS=false\`,
+\`NOLOGIN\`, no role password, and no PUBLIC CONNECT permission.
+Opening these privileges, provisioning credentials, and starting the Mail
+Engine are separate reviewed steps; the DB is NOT yet application-ready.
+
 ## Desired eventual one-command operator flow
 
 After independent review and installation of the root-owned profile:
