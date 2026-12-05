@@ -25,9 +25,9 @@ def listen(address,port):
     s=socket.socket()
     try:s.bind((address,port));s.listen(8);return s
     except BaseException:s.close();raise
-def refused(call,reason):
+def refused(call,reason,extra=()):
     try:call()
-    except OSError as e:need(e.errno in (errno.EACCES,errno.EPERM),reason+"_ERRNO")
+    except OSError as e:need(e.errno in (errno.EACCES,errno.EPERM,*extra),reason+"_ERRNO")
     else:raise RuntimeError(reason+"_ALLOWED")
 def child(mode,good,bad,forbidden):
     acct=pwd.getpwnam(network.USER)
@@ -36,7 +36,8 @@ def child(mode,good,bad,forbidden):
     for family,kind,proto in ((socket.AF_INET,socket.SOCK_DGRAM,0),
                               (socket.AF_INET,socket.SOCK_RAW,0),
                               (socket.AF_INET6,socket.SOCK_STREAM,0)):
-        refused(lambda:socket.socket(family,kind,proto).close(),"NON_TCP_SOCKET")
+        refused(lambda:socket.socket(family,kind,proto).close(),"NON_TCP_SOCKET",
+                (errno.EAFNOSUPPORT,) if family==socket.AF_INET6 else ())
     held=[]
     try:
         for port in network.PORTS[mode]:held.append(listen("127.0.0.1",port))
@@ -58,6 +59,10 @@ def probe(mode):
     good=listen("127.0.0.1",0);bad=listen("127.0.0.1",0)
     g=good.getsockname()[1];b=bad.getsockname()[1]
     denied=listen("127.0.0.2",g)
+    # Positive control: the denied-address endpoint is actually reachable
+    # without the unit IP policy, not merely a missing route or listener.
+    with socket.create_connection(("127.0.0.2",g),timeout=2):pass
+    control,_=denied.accept();control.close()
     with socket.socket() as s:s.bind(("127.0.0.1",0));f=s.getsockname()[1]
     need(f not in (g,b,*network.PORTS[mode]),"PORT_COLLISION")
     name="kmj-mail-network-probe-"+uuid.uuid4().hex[:12]+".service"
