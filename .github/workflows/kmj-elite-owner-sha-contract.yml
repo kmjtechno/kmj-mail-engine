@@ -1,0 +1,32 @@
+name: KMJ Elite owner SHA private staging contract
+
+on:
+  pull_request:
+    paths:
+      - 'kmj/elite-owner-sha-staging.py'
+      - 'kmj/test_elite_owner_sha_staging.py'
+      - 'kmj/ELITE-OWNER-SHA-STAGING-PROPOSAL.md'
+      - '.github/workflows/kmj-elite-owner-sha-contract.yml'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  owner-sha-contract:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Strict offline owner approval validation tests
+        run: python3 -B -m unittest discover -s kmj -p test_elite_owner_sha_staging.py -v
+      - name: No runtime service installation from owner SHA contract
+        run: |
+          python3 -B -m py_compile kmj/elite-owner-sha-staging.py
+          test ! -e kmj/mail-secret.pem
+          echo 'KMJ_OWNER_SHA_CONTRACT=SOURCE_TESTED_NOT_DEPLOYED'
