@@ -21,6 +21,9 @@ class ClamavMilterBridgeTests(unittest.TestCase):
                           "ListenStream=*:"):
             self.assertNotIn(forbidden,p["socket_unit"])
         self.assertIn("Accept=no",p["socket_unit"])
+        self.assertIn("Requires=clamav-milter.service",p["socket_unit"])
+        self.assertIn("After=clamav-milter.service",p["socket_unit"])
+        self.assertIn("ConditionPathExists=/run/clamav/clamav-milter.ctl",p["socket_unit"])
     def test_no_legacy_mail_config_or_clamav_change(self):
         p=b.preview()
         for key in ("modifies_postfix","modifies_opendkim",
