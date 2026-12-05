@@ -376,16 +376,59 @@ def create_json(path,obj,gid,mode):
             f.flush();os.fchown(f.fileno(),0,gid);os.fchmod(f.fileno(),mode);os.fsync(f.fileno())
         syncdir(path.parent)
     except BaseException:path.unlink();raise
+def reviewed_qualification_resume():
+    # The current host has the old PR29 qualification file and policy pins.
+    # Run the newly reviewed code from a root-owned temporary file, never
+    # overwrite the old installed profile or fabricate its approval.
+    need(len(sys.argv)==4 and sys.argv[1]=="--resume-reviewed-private-qualification-only",
+         "FIXED_QUALIFICATION_RESUME_OPERATION")
+    own_path=Path(__file__).resolve()
+    need(own_path.parent==Path("/run") and re.fullmatch(r"kmj-mail-qualify-[A-Za-z0-9]+\\.py",own_path.name),
+         "FIXED_ROOT_RESUME_DOWNLOAD_PATH")
+    own=read(own_path,262144,0o600)
+    pr=int(sys.argv[2]);head=sys.argv[3]
+    need(pr>31 and re.fullmatch("[a-f0-9]{40}",head),"REVIEW_ID_REQUIRED")
+    old_q=read(SELF,131072,0o444);old_boot=read(BOOT,131072,0o444)
+    need(sha(old_q)=="4bc788730aceb9a6a11b3422f9141701c17e8f780f4a429c28becfb940bb159c"
+         and sha(old_boot)=="622833098e0d4ee113399e3abdb10185dddfa37794ed2ba0fe364d3099604270",
+         "ORIGINAL_APPROVED_PROFILE_DRIFT")
+    # Verify the new exact merged approval with the previously reviewed,
+    # byte-pinned PR31 GitHub validator before executing any new remote helper.
+    from urllib.request import Request,urlopen
+    url="https://raw.githubusercontent.com/kmjtechno/kmj-mail-engine/c54b48709b7e43636a9365a312a8d9c489d6a266/kmj/elite-private-bootstrap-resume.py"
+    with urlopen(Request(url,headers={"User-Agent":"KMJ-Qualification-Resume"}),timeout=20) as resp:
+        verifier_raw=resp.read(262145)
+    need(len(verifier_raw)<=262144 and sha(verifier_raw)=="956448ceb58320794384772d1e0fb284691ca3246d2d88e7444a4551bc5ca895",
+         "ORIGINAL_REVIEW_VERIFIER_PIN")
+    verifier=load(BASE/"elite-private-bootstrap-resume.py",verifier_raw)
+    evidence=verifier.verify_merged_approval(pr,head)
+    root="https://raw.githubusercontent.com/kmjtechno/kmj-mail-engine/"+head+"/kmj/"
+    exact=verifier.fetch(root+"elite-private-qualification.py",262144)
+    need(sha(exact)==sha(own),"QUALIFICATION_RESUME_SOURCE_NOT_REVIEWED")
+    # The same independently reviewed commit contains the renewal helper.
+    renewal=load(BASE/"elite-private-bootstrap-resume.py",
+                 verifier.fetch(root+"elite-private-bootstrap-resume.py",262144))
+    historical=renewal.renew_exact_policies(load(BOOT,old_boot),load(SELF,old_q),
+                                           evidence,qualification_only=True)
+    need(type(historical) is dict,"BOOTSTRAP_HISTORY_NOT_VERIFIED")
+    print("KMJ_MAIL_QUALIFICATION_RESUME=EXACT_REVIEW_AND_BOOTSTRAP_VERIFIED",flush=True)
+    return historical
+
 def main():
-    need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
-         and Path(__file__).resolve()==SELF and sys.argv[1:]==["--qualify-and-activate-reviewed-private-only"],
+    need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
          "FIXED_REVIEWED_ELITE_ROOT_SCOPE")
+    historical=None
+    if sys.argv[1:2]==["--resume-reviewed-private-qualification-only"]:
+        historical=reviewed_qualification_resume()
+    else:
+        need(Path(__file__).resolve()==SELF and sys.argv[1:]==["--qualify-and-activate-reviewed-private-only"],
+             "FIXED_REVIEWED_ELITE_ROOT_SCOPE")
     p,raw=check_policy(int(time.time()))
     boot=load(BOOT,raw["bootstrap_sha256"]);act=load(ACT,raw["activate_sha256"])
     preflight=load(PREFLIGHT,raw["preflight_sha256"])
     bp,_,cfgraw=boot.verify_policy()
     need(p["expires_at"]<=bp["expires_at"] and cfgraw==raw["config_sha256"],"ADMISSION_OR_CONFIG_DRIFT")
-    cfg,accounts,e=verify_bootstrap(p,boot,preflight,cfgraw)
+    cfg,accounts,e=verify_bootstrap(historical if historical is not None else p,boot,preflight,cfgraw)
     need(not os.path.lexists(RECEIPT) and not os.path.lexists(STEADY_POLICY),"ACTIVATION_STATE_ALREADY_EXISTS")
     boot.existing_mail();act.require_service_identity(boot.show(STEADY))
     need(boot.show(STEADY).get("ActiveState")=="inactive" and boot.show(boot.UNIT).get("ActiveState")=="inactive"
