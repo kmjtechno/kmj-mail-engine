@@ -197,8 +197,8 @@ def call(ctx,user,password,method,args):
     return rows[0][0],rows[0][1]
 MAX_MAILBOX=128
 MAX_MESSAGE=65536
-ID_RE=re.compile("[A-Za-z0-9_-]{1,255}\\Z")
-UID_RE=re.compile(rb"[1-9][0-9]*\\Z")
+ID_RE=re.compile("[A-Za-z0-9_-]{1,255}")
+UID_RE=re.compile(rb"[1-9][0-9]*")
 
 def imap_ids(c):
     # A selected mailbox can have a stale sequence/UID view until NOOP.
@@ -216,7 +216,7 @@ def imap_message(c,uid):
     typ,data=c.uid("FETCH",uid,"(RFC822.SIZE)")
     need(typ=="OK" and type(data) is list and len(data)==1 and type(data[0]) is bytes,
          "IMAP_SIZE")
-    size=re.findall(rb"RFC822\\.SIZE ([0-9]+)",data[0],flags=re.I)
+    size=re.findall(rb"RFC822[.]SIZE ([0-9]+)",data[0],flags=re.I)
     need(len(size)==1 and 0<int(size[0])<=MAX_MESSAGE,"IMAP_MESSAGE_BOUND")
     typ,data=c.uid("FETCH",uid,"(BODY.PEEK[])")
     payload=[x[1] for x in data if type(x) is tuple and len(x)==2 and type(x[1]) is bytes]
@@ -383,7 +383,7 @@ def reviewed_qualification_resume():
     need(len(sys.argv)==4 and sys.argv[1]=="--resume-reviewed-private-qualification-only",
          "FIXED_QUALIFICATION_RESUME_OPERATION")
     own_path=Path(__file__).resolve()
-    need(own_path.parent==Path("/run") and re.fullmatch(r"kmj-mail-qualify-[A-Za-z0-9]+\\.py",own_path.name),
+    need(own_path.parent==Path("/run") and re.fullmatch(r"kmj-mail-qualify-[A-Za-z0-9]+[.]py",own_path.name),
          "FIXED_ROOT_RESUME_DOWNLOAD_PATH")
     own=read(own_path,262144,0o600)
     pr=int(sys.argv[2]);head=sys.argv[3]
