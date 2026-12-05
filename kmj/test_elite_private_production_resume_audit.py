@@ -96,6 +96,21 @@ class CheckpointAuditTests(unittest.TestCase):
             self.assertEqual(m.owner_token(p),"X"*64)
         with patch.object(m,"trusted_root",return_value=b"short\n"):
             with self.assertRaises(m.Refused):m.owner_token(p)
+    def test_renewal_refuses_unneeded_policy_without_file_access(self):
+        p=Mock()
+        with patch.object(m.time,"time",return_value=1_000_000):
+            with self.assertRaisesRegex(m.Refused,"POLICY_RENEWAL_NOT_NEEDED"):
+                m.renew_policy(p,{"expires_at":1_010_000},b"pin")
+        p.assert_not_called()
+    def test_renew_policy_preserves_scope_by_construction(self):
+        import inspect
+        src=inspect.getsource(m.renew_policy)
+        self.assertIn("updated=dict(existing,issued_at=now,expires_at=now+3600)",src)
+        self.assertIn('existing["profile_sha256"]==sha(original_raw)',src)
+        self.assertIn('os.replace(tmp,policy_path)',src)
+        self.assertNotIn("p.pgsql(",src)
+        self.assertNotIn("p.provision(",src)
+        self.assertNotIn("p.start_recovery(",src)
     def test_duplicate_json_field_refused(self):
         with self.assertRaises(m.Refused):m.strict(b'{"secret":1,"secret":2}')
     def test_no_registry_writes_in_probe_source(self):
