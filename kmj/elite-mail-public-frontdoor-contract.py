@@ -42,7 +42,7 @@ def listeners():
             "protocol":protocol,
             "bind":{"127.0.0.1:"+str(private):True},
             "useTls":True,
-            "implicitTls":implicit,
+            "tlsImplicit":implicit,
             "socketReusePort":False,
             "maxConnections":32,
             # Stalwart accepts PROXY v1/v2 only from the trusted network on
@@ -91,7 +91,7 @@ def haproxy_config():
         ])
     return "\n".join(lines).rstrip()+"\n"
 def clamav_milter_spec():
-    """Stalwart MtaMilter for unauthenticated Internet SMTP at DATA.
+    """Stalwart MtaMilter for every candidate SMTP message at DATA.
 
     This is only a proposed exact JMAP registry object. No milter process or
     socket is installed/started. In addition to installing ClamAV-milter on
@@ -103,14 +103,14 @@ def clamav_milter_spec():
         "hostname":"127.0.0.1",
         "port":MILTER_PORT,
         "stages":["data"],
-        "enable":{"else":"listener == 'kmj-public-proxy-smtp25'"},
+        "enable":{"else":"true"},
         "tempFailOnError":True,
         "protocolVersion":"v6",
         "useTls":False,
         "allowInvalidCerts":False,
-        "timeoutConnect":"5s",
-        "timeoutCommand":"15s",
-        "timeoutData":"60s",
+        "connectTimeout":"5s",
+        "commandTimeout":"15s",
+        "dataTimeout":"60s",
         "maxResponseSize":65536,
     }
 def nginx_jmap_location():
@@ -169,7 +169,9 @@ def plan():
          "proxy_ssl_name "+MAIL_HOST+";" in ng,"JMAP_TLS_VERIFY")
     need(av["hostname"]=="127.0.0.1" and av["port"]==7357 and
          av["stages"]==["data"] and av["tempFailOnError"] is True and
-         av["enable"]=={"else":"listener == 'kmj-public-proxy-smtp25'"},
+         av["enable"]=={"else":"true"} and
+         av["connectTimeout"]=="5s" and av["commandTimeout"]=="15s" and
+         av["dataTimeout"]=="60s",
          "CLAMAV_FAIL_CLOSED_MILTER_ONLY")
     return {
         "scope":"SOURCE_ONLY_NOT_DEPLOYED",
