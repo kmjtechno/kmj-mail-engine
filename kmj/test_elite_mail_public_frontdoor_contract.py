@@ -49,6 +49,17 @@ class FrontdoorTests(unittest.TestCase):
                           "/etc/letsencrypt/live/mail.kmjtechno.com/privkey.pem"):
             self.assertNotIn(forbidden,h)
         self.assertIn("REVIEW-ONLY",h)
+    def test_long_lived_imap_idle_does_not_timeout_after_one_minute(self):
+        h=m.haproxy_config()
+        self.assertIn("timeout client 5m",h)
+        self.assertIn("timeout server 5m",h)
+        imap_front=h.split("frontend kmj_imaps993",1)[1].split("backend kmj_imaps993_backend",1)[0]
+        imap_back=h.split("backend kmj_imaps993_backend",1)[1]
+        self.assertIn("timeout client 31m",imap_front)
+        self.assertIn("timeout server 31m",imap_back)
+        self.assertNotIn("timeout client 60s",h)
+        self.assertNotIn("timeout server 60s",h)
+
     def test_jmap_tls_verifies_internal_ca_and_public_hostname(self):
         n=m.nginx_jmap_location()
         for required in ("location ^~ /jmap/","proxy_pass https://127.0.0.1:38443;",
