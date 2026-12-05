@@ -17,6 +17,25 @@ CREDENTIALS=Path("/run/credentials/kmj-mail-engine-recovery.service")
 def need(ok):
     if not ok:raise ValueError("RECOVERY_LAUNCH_REFUSED")
 
+def private_credential_access(fd, s, service_uid):
+    """Recognize only systemd read-only owner-only or exact named-user ACL."""
+    if not os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+        return False
+    mode=stat.S_IMODE(s.st_mode)
+    if mode in (0o400,0o600):
+        return s.st_uid==service_uid
+    if mode!=0o440 or s.st_uid!=0 or s.st_gid!=0:
+        return False
+    import struct
+    try:
+        acl=os.getxattr(fd,"system.posix_acl_access")
+        expected={(1,4,0xffffffff),(2,4,service_uid),(4,0,0xffffffff),
+                  (16,4,0xffffffff),(32,0,0xffffffff)}
+        return (len(acl)==44 and struct.unpack_from("<I",acl)[0]==2
+                and set(struct.iter_unpack("<HHI",acl[4:]))==expected)
+    except (OSError,ValueError,struct.error):
+        return False
+
 def launch():
     acct=pwd.getpwnam("kmjmailstg")
     need(len(sys.argv)==1 and acct.pw_uid>0 and
@@ -38,8 +57,8 @@ def launch():
     with os.fdopen(fd,"rb") as f:
         s=os.fstat(f.fileno())
         need(stat.S_ISREG(s.st_mode) and s.st_uid in (0,acct.pw_uid)
-             and s.st_nlink==1 and stat.S_IMODE(s.st_mode) in (0o400,0o600)
-             and 32<=s.st_size<=129)
+             and s.st_nlink==1 and 32<=s.st_size<=129)
+        need(private_credential_access(f.fileno(),s,acct.pw_uid))
         password=f.read(130).decode("ascii").rstrip("\n")
         need(re.fullmatch("[A-Za-z0-9_-]{32,128}",password) is not None)
     s=DATA.lstat()
