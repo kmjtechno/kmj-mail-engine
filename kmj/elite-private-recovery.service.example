@@ -1,0 +1,37 @@
+# REVIEW ONLY. Install only through the independently reviewed signed root profile.
+# Never enable or start manually before admission and recovery-specific qualification.
+[Unit]
+Description=KMJ Mail Engine isolated private recovery
+After=postgresql.service
+ConditionPathExists=/etc/kmj-mail-engine/staging/recovery-admin
+[Service]
+Type=notify
+User=kmjmailstg
+Group=kmjmailstg
+WorkingDirectory=/var/lib/kmj-mail-engine/staging/data
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-private-recovery-launch.py
+LoadCredential=recovery-admin:/etc/kmj-mail-engine/staging/recovery-admin
+NotifyAccess=main
+Restart=no
+TimeoutStartSec=90
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:28444
+ReadWritePaths=/var/lib/kmj-mail-engine/staging/data /var/lib/kmj-mail-engine/staging/logs
+# No Install section; no automatic startup.
