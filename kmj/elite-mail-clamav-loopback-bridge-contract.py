@@ -36,6 +36,8 @@ def socket_unit():
         "# SOURCE ONLY - never copy without exact reviewed ELITE admission",
         "[Unit]",
         "Description=KMJ Mail ClamAV Milter local-only TCP bridge",
+        "Requires=clamav-milter.service",
+        "After=clamav-milter.service",
         "ConditionPathExists="+ORIGINAL_UNIX,
         "[Socket]",
         "ListenStream="+LISTEN,
@@ -102,7 +104,7 @@ def admission_checks():
         "tcp_to_existing_unix_milter_handshake_verified",
         "milter_unavailable_rejects_or_4xx_and_never_silent_accept",
         "private_stalwart_real_data_eicar_test_then_clean_accept",
-        "bound_72h_gate_for_first_public_port25_migration",
+        "new_public_mail_handoff_requires_separate_review_and_proof",
         "owner_rollback_retains_postfix_open_dkim_clamav_backup",
     ]
 def preview():
