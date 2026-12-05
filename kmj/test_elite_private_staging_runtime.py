@@ -211,4 +211,53 @@ class ConsolidatedDeploymentTests(unittest.TestCase):
         q=load("elite-private-qualification")
         with self.assertRaises(q.Refused):q.strict(b'{"scope":"valid","scope":"invalid"}')
 
+class NativeBootstrapResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.resume=load("elite-private-bootstrap-resume")
+        self.contract=load("elite-private-bootstrap-contract")
+        self.cfg={"@type":"PostgreSql","host":"127.0.0.1","port":5432,
+            "database":"kmj_mail_engine_staging","authUsername":"kmj_mail_engine_staging_svc",
+            "authSecret":{"@type":"Value","secret":"x"*48},"poolMaxConnections":4,
+            "useTls":False,"allowInvalidCerts":False}
+    def test_native_serialized_defaults_and_exact_secret(self):
+        full=dict(self.cfg,connectTimeout=15000,responseTimeout=120000,poolRecyclingMethod="fast",options=None)
+        raw=json.dumps(self.cfg).encode()
+        self.assertTrue(self.resume.native_datastore(self.cfg,full))
+        self.assertEqual(self.contract.persisted_datastore(raw,hashlib.sha256(raw).hexdigest(),json.dumps(full).encode()),self.cfg)
+        for change in ({"connectTimeout":15001},{"responseTimeout":True},
+                       {"poolRecyclingMethod":"verified"},{"options":"changed"},
+                       {"host":"127.0.0.2"},{"authSecret":{"@type":"Value","secret":"y"*48}},
+                       {"readReplicas":[]},{"poolMaxConnections":True}):
+            with self.subTest(change=list(change)),self.assertRaises(self.resume.Refused):
+                self.resume.native_datastore(self.cfg,dict(full,**change))
+            with self.assertRaises(self.contract.ContractError):
+                self.contract.persisted_datastore(raw,hashlib.sha256(raw).hexdigest(),json.dumps(dict(full,**change)).encode())
+        with self.assertRaises(self.resume.Refused):
+            self.resume.native_datastore(self.cfg,self.cfg)
+    def test_native_singleton_notfound_only_after_initialization(self):
+        def body(result,method="x:Bootstrap/get",tag="kmj-private"):
+            return json.dumps({"methodResponses":[[method,result,tag]]}).encode()
+        self.assertEqual(self.resume.singleton_from_initialized_bootstrap(body({"list":[],"notFound":["singleton"]}),self.contract),"singleton")
+        for raw in (body({"list":[{"id":"singleton"}],"notFound":[]}),
+                    body({"list":[],"notFound":[]}),
+                    body({"list":[],"notFound":["one","two"]}),
+                    body({"list":[],"notFound":["singleton"]},"error")):
+            with self.assertRaises(self.resume.Refused):
+                self.resume.singleton_from_initialized_bootstrap(raw,self.contract)
+    def test_native_admin_is_preserved_without_allowing_unknown_accounts(self):
+        admin={"id":"admin-id","@type":"User","name":"admin","domainId":"domain-id",
+               "roles":{"@type":"Admin"},"description":"System administrator"}
+        self.assertEqual(self.resume.expected_admin({"list":[admin]},self.contract,"domain-id"),"admin-id")
+        self.assertEqual(self.contract.require_native_admin({"list":[admin]},"domain-id"),"admin-id")
+        for change in ({"name":"other"},{"roles":{"@type":"User"}},
+                       {"description":"custom"},{"domainId":"other"}):
+            with self.assertRaises(self.resume.Refused):
+                self.resume.expected_admin({"list":[dict(admin,**change)]},self.contract,"domain-id")
+        with self.assertRaises(self.contract.ContractError):
+            self.resume.expected_admin({"list":[admin,dict(admin,id="another") ]},self.contract,"domain-id")
+    def test_duplicate_json_and_wrong_resume_scope_refused(self):
+        with self.assertRaises(self.resume.Refused):self.resume.strict(b'{"options":null,"options":"changed"}')
+        with patch.object(self.resume.os,"getuid",return_value=1000):
+            with self.assertRaises(self.resume.Refused):self.resume.main()
+
 if __name__=="__main__":unittest.main()
