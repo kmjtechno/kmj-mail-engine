@@ -29,6 +29,7 @@ POLICY=ETC/"approved-private-recovery.json"
 CONFIG=ETC/"config.json"
 CREDENTIAL=ETC/"recovery-admin"
 ACCOUNTS=ETC/"qualification-accounts.json"
+EVIDENCE=ETC/"bootstrap-evidence.json"
 TLS=ETC/"tls"
 DATA=Path("/var/lib/kmj-mail-engine/staging/data")
 RECOVERY_CONFIG=DATA/"recovery-config.json"
@@ -244,7 +245,7 @@ def main():
     need(show(UNIT).get("ActiveState")=="inactive" and show(STEADY).get("ActiveState")=="inactive",
          "PRIVATE_UNITS_NOT_INACTIVE")
     ports_free(PORTS);verify_empty_database()
-    for path in (CREDENTIAL,ACCOUNTS,TLS,RECOVERY_CONFIG):
+    for path in (CREDENTIAL,ACCOUNTS,TLS,RECOVERY_CONFIG,EVIDENCE):
         need(not os.path.lexists(path),"EXISTING_RECOVERY_STATE_NO_OVERWRITE")
     password,alpha,beta=(secrets.token_urlsafe(48) for _ in range(3))
     need(len({password,alpha,beta})==3,"SYNTHETIC_SECRET_COLLISION")
@@ -271,6 +272,16 @@ def main():
         stop();stopped=True
         need(second["registry_readback_verified"] is True,"REGISTRY_READBACK_FAILED")
         existing_mail();ports_free(PORTS)
+        # Root-owned evidence exists only after actual registry readback and
+        # verified recovery shutdown. No credentials or private key included.
+        write_new(EVIDENCE,(json.dumps({"schema":1,"scope":"ACTUAL_PRIVATE_REGISTRY_BOOTSTRAP",
+            "source_sha":SOURCE,"config_sha256":sha(cfg),
+            "accounts_sha256":sha(root_read(ACCOUNTS,8192,0o600)),
+            "ca_sha256":sha(root_read(TLS/"ca.pem",16384,0o600)),
+            "domain_id":second["domain_id"],"account_ids":second["account_ids"],
+            "listener_ids":second["listener_ids"],"registry_readback_verified":True,
+            "recovery_stopped":True,"issued_at":int(time.time())},
+            sort_keys=True,separators=(",",":"))+"\n").encode())
         print("KMJ_MAIL_PRIVATE_BOOTSTRAP="+json.dumps({
             "status":"PRIVATE_REGISTRY_BOOTSTRAPPED_RECOVERY_STOPPED",
             "source_sha":SOURCE,"registry_readback_verified":True,
