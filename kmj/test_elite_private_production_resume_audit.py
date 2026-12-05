@@ -113,6 +113,135 @@ class CheckpointAuditTests(unittest.TestCase):
         self.assertNotIn("p.pgsql(",src)
         self.assertNotIn("p.provision(",src)
         self.assertNotIn("p.start_recovery(",src)
+    def test_resume_requires_unexpired_policy_and_immutable_original(self):
+        fake=Mock()
+        state={"policy_remaining":599,"policy":{"profile_sha256":m.sha(b"old")}}
+        boot=Mock()
+        with self.assertRaisesRegex(m.Refused,"RESUME_POLICY_NEEDS_RENEWAL"):
+            m.resume_clean_candidate(fake,boot,state,b"old")
+        boot.assert_not_called()
+        fake.assert_not_called()
+        state["policy_remaining"]=1000
+        with self.assertRaisesRegex(m.Refused,"RESUME_REVIEWED_PROFILE_PIN"):
+            m.resume_clean_candidate(fake,boot,state,b"different")
+        fake.assert_not_called()
+
+    def test_resume_refuses_candidate_state_already_mutated(self):
+        from pathlib import Path
+        p=Mock()
+        p.ETC=Path("/synthetic/etc")
+        p.STEADY_PATH=Path("/synthetic/steady")
+        p.RUNTIME=Path("/synthetic/releases/id/kmj-mail-engine")
+        state={"policy_remaining":1200,"policy":{"profile_sha256":m.sha(b"original")}}
+        with patch.object(m.os.path,"lexists",return_value=True):
+            with self.assertRaisesRegex(m.Refused,"RESUME_ALREADY_ATTEMPTED"):
+                m.resume_clean_candidate(p,Mock(),state,b"original")
+        p.start_recovery.assert_not_called()
+        p.provision.assert_not_called()
+
+    def test_resume_clean_checkpoint_provisions_only_after_exact_get_readback(self):
+        from pathlib import Path
+        p=Mock()
+        p.ETC=Path("/synthetic/etc")
+        p.RUNTIME=Path("/synthetic/releases/source/kmj-mail-engine")
+        p.STEADY_PATH=Path("/synthetic/steady")
+        p.RECOVERY_PORT=38444
+        p.PORTS={"smtp":3527,"imap":3993,"http":38443}
+        p.SOURCE="052c22c7e25eb66057a0c99593dc7804e4aadf2a"
+        p.DOMAIN="kmjtechno.com"
+        p.ACCOUNTS=("info","mail-pilot","qa-private")
+        import json
+        p.canonical.side_effect=lambda d:(json.dumps(d,sort_keys=True,separators=(",",":"))+"\n").encode()
+        cfg={"key":"synthetic"}
+        accounts={"info":"A"*64,"mail-pilot":"B"*64,"qa-private":"C"*64}
+        config_raw=p.canonical(cfg)
+        accounts_raw=p.canonical({"domain":p.DOMAIN,"accounts":accounts})
+        policy={"profile_sha256":m.sha(b"original"),"config_sha256":m.sha(config_raw),
+                "expires_at":20000000}
+        state={"policy_remaining":1200,"policy":policy,"config":cfg,
+               "review":{"pr":33,"reviewer":"nskmedia"}}
+        basic_responses=basic()
+        p.start_recovery.return_value=123
+        def api(_,pid,secret,kind,op,args):
+            self.assertEqual(pid,123)
+            self.assertEqual(op,"get")
+            return {"list":basic_responses[kind]}
+        p.registry.side_effect=api
+        p.rows.side_effect=lambda result,count:result["list"]
+        p.oid.side_effect=lambda value:value
+        p.provision.return_value={
+            "domain_id":"domain",
+            "account_ids":{"info":"i","mail-pilot":"m","qa-private":"q"},
+            "listener_ids":{"smtp":"s","imap":"i","http":"h"},
+            "certificate_id":"c"}
+        p.unit_identity.return_value={"ActiveState":"inactive"}
+        boot=Mock()
+        boot.show.return_value={"ActiveState":"active"}
+        stored={}
+        def trusted(path,*_args):
+            name=Path(path).name
+            if name=="config.json":return config_raw
+            if name=="accounts.json":return accounts_raw
+            if name=="ca.pem":return b"C"*800
+            if name=="server.pem":return b"D"*800
+            if name=="server.key":return b"E"*800
+            if name=="bootstrap-evidence.json":return stored["evidence"]
+            self.fail("unexpected file "+name)
+        def write(_,data):stored["evidence"]=data
+        p.write.side_effect=write
+        with patch.object(m,"read_accounts",return_value=accounts),\
+             patch.object(m,"trusted_root",side_effect=trusted),\
+             patch.object(m,"owner_token",return_value="synthetic"),\
+             patch.object(m.os.path,"lexists",return_value=False),\
+             patch.object(m.time,"time",return_value=19999600),\
+             patch.object(Path,"unlink",return_value=None):
+            m.resume_clean_candidate(p,boot,state,b"original")
+        p.provision.assert_called_once()
+        p.stop_recovery.assert_called_once()
+        p.activate_private_candidate.assert_called_once()
+        self.assertEqual(json.loads(stored["evidence"])["registry_readback_verified"],True)
+        self.assertEqual(json.loads(stored["evidence"])["recovery_stopped"],True)
+        boot.existing_mail.assert_called()
+
+    def test_resume_partial_registry_never_mutates_or_replays(self):
+        from pathlib import Path
+        p=Mock()
+        p.ETC=Path("/synthetic/etc")
+        p.RUNTIME=Path("/synthetic/releases/source/kmj-mail-engine")
+        p.STEADY_PATH=Path("/synthetic/steady")
+        p.RECOVERY_PORT=38444
+        p.PORTS={"smtp":3527,"imap":3993,"http":38443}
+        p.DOMAIN="kmjtechno.com"
+        p.ACCOUNTS=("info","mail-pilot","qa-private")
+        p.canonical.side_effect=lambda d:(__import__("json").dumps(d,sort_keys=True,separators=(",",":"))+"\n").encode()
+        cfg={"key":"synthetic"}
+        accounts={"info":"A"*64,"mail-pilot":"B"*64,"qa-private":"C"*64}
+        policy={"profile_sha256":m.sha(b"original"),
+                "config_sha256":m.sha(p.canonical(cfg)),
+                "expires_at":20000000}
+        state={"policy_remaining":1200,"policy":policy,"config":cfg}
+        data=basic()
+        data["Account"].append({"id":"account1","name":"info"})
+        p.registry.side_effect=lambda _boot,_pid,_secret,kind,op,args:{"list":data[kind]}
+        p.start_recovery.return_value=123
+        def trusted(path,*_args):
+            name=Path(path).name
+            return {
+              "config.json":p.canonical(cfg),
+              "accounts.json":p.canonical({"domain":p.DOMAIN,"accounts":accounts}),
+              "ca.pem":b"C"*800,"server.pem":b"D"*800,"server.key":b"E"*800,
+            }[name]
+        with patch.object(m,"read_accounts",return_value=accounts),\
+             patch.object(m,"trusted_root",side_effect=trusted),\
+             patch.object(m,"owner_token",return_value="synthetic"),\
+             patch.object(m.os.path,"lexists",return_value=False):
+            with self.assertRaisesRegex(m.Refused,"PARTIAL_REGISTRY_REQUIRES_IDEMPOTENT_REVIEW"):
+                m.resume_clean_candidate(p,Mock(),state,b"original")
+        p.stop_recovery.assert_called_once()
+        p.provision.assert_not_called()
+        p.write.assert_not_called()
+        p.activate_private_candidate.assert_not_called()
+
     def test_duplicate_json_field_refused(self):
         with self.assertRaises(m.Refused):m.strict(b'{"secret":1,"secret":2}')
     def test_no_registry_writes_in_probe_source(self):
