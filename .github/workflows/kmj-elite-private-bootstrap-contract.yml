@@ -8,6 +8,8 @@ on:
       - 'kmj/elite-private-bootstrap-resume.py'
       - 'kmj/elite-private-qualification.py'
       - 'kmj/test_elite_private_staging_runtime.py'
+      - 'kmj/elite-private-production-candidate.py'
+      - 'kmj/test_elite_private_production_candidate.py'
       - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
   push:
     branches: [main]
@@ -17,6 +19,8 @@ on:
       - 'kmj/elite-private-bootstrap-resume.py'
       - 'kmj/elite-private-qualification.py'
       - 'kmj/test_elite_private_staging_runtime.py'
+      - 'kmj/elite-private-production-candidate.py'
+      - 'kmj/test_elite_private_production_candidate.py'
       - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
   workflow_dispatch:
 
@@ -34,6 +38,8 @@ jobs:
           persist-credentials: false
       - name: Validate private registry payloads and negative controls
         run: python3 -B -m unittest discover -s kmj -p test_elite_private_bootstrap_contract.py -v
+      - name: Real-domain candidate offline contract
+        run: python3 -B -m unittest discover -s kmj -p test_elite_private_production_candidate.py -v
       - name: Source compilation only
         run: |
           python3 -B -m py_compile kmj/elite-private-bootstrap-contract.py
