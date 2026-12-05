@@ -1,0 +1,43 @@
+# REVIEW-ONLY TEMPLATE - DO NOT INSTALL OR ENABLE UNTIL POLICY APPROVAL.
+# Separate private staging. Unlike upstream service: NO Conflicts=postfix.
+# Requires independently installed root-owned exact-SHA supervisor guard,
+# verified private config credentials, and dedicated least-privileged DB.
+[Unit]
+Description=KMJ Mail Engine private staging (not production mail)
+After=network-online.target postgresql.service
+Wants=network-online.target
+ConditionPathExists=/etc/kmj-mail-engine/staging/config.json
+
+[Service]
+Type=notify
+User=kmjmailstg
+Group=kmjmailstg
+WorkingDirectory=/var/lib/kmj-mail-engine/staging/data
+ExecStartPre=/usr/local/libexec/kmj-mail-engine-staging-exact-sha-admission
+ExecStart=/var/lib/kmj-mail-engine/staging/candidates/052c22c7e25eb66057a0c99593dc7804e4aadf2a/kmj-mail-engine --config=/run/credentials/kmj-mail-engine-staging.service/config.json
+LoadCredential=config.json:/etc/kmj-mail-engine/staging/config.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=90s
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+ReadWritePaths=/var/lib/kmj-mail-engine/staging/data
+
+# No [Install] section: it cannot be enabled for auto-start by default.
+# Private listener pins, Postfix port non-overlap, PG creds and rollback are
+# validated separately by owner/root supervisor before starting this service.
