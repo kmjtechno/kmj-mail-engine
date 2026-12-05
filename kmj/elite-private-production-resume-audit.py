@@ -3,7 +3,9 @@
 
 This is NOT a provisioning, mail migration, public cutover, routing change or
 restarting workflow. It never edits any database/registry objects, bypasses an
-expired policy, upgrades a package or replaces a file. Probe can ONLY start the
+unreviewed policy, upgrades a package or replaces unrelated files. The opt-in
+renew operation atomically replaces only the existing one-hour root policy,
+with an immutable backup and exact independent review. Probe can ONLY start the
 previously installed exact reviewed static recovery unit, issue bounded GET
 requests, and stop it in a finally block. The running candidate PG cluster and
 all existing mail units are explicitly preserved. No secrets or raw messages
@@ -28,6 +30,7 @@ import time
 import types
 import fcntl
 from urllib.request import Request, urlopen
+import secrets
 
 BASE=Path("/usr/local/libexec/kmj-mail-engine")
 PROFILE=BASE/"elite-private-production-candidate.py"
@@ -183,8 +186,12 @@ def inventory(p,raw_profile,boot,install):
          p.pgsql("SHOW data_directory;")==str(p.PGDATA) and
          p.pgsql("SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;")=="0",
          "CANDIDATE_CLUSTER_PORT_HBA")
-    with open(p.PGCONF/"pg_hba.conf","rb") as f:
-        need(f.read(8192)==p.hba_text().encode(),"CANDIDATE_HBA_DRIFT")
+    hbafd=os.open(p.PGCONF/"pg_hba.conf",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(hbafd,"rb") as f:
+        hs=os.fstat(f.fileno())
+        need(stat.S_ISREG(hs.st_mode) and hs.st_nlink==1 and
+             not hs.st_mode&0o022 and hs.st_size<=8192 and
+             f.read(8193)==p.hba_text().encode(),"CANDIDATE_HBA_DRIFT")
     need(p.pgsql("SELECT count(*) FROM pg_tables WHERE schemaname='public';",p.DB)=="29",
          "CANDIDATE_SCHEMA_NOT_29")
     p.verify_pg_isolation(cfg["authSecret"]["secret"])
@@ -288,8 +295,57 @@ def admit_probe(review_number,head,raw):
     need(sha(exact)==sha(raw),"PROBE_SOURCE_NOT_EXACT_APPROVED_HEAD")
     need(review["head"]==head and review["reviewer"]=="nskmedia","PROBE_INDEPENDENT_REVIEW")
     return review
+def renew_policy(p,existing,original_raw):
+    """Reissue just the exact same 1-hour root policy under a new reviewed PR.
+
+    The original policy must validate, original source hashes stay immutable,
+    service must remain inactive and a single preserved root-only backup must
+    be written. This renews no permissions, binary, source, account or service.
+    """
+    now=int(time.time())
+    need(type(existing) is dict and existing["expires_at"]-now<1200,
+         "POLICY_RENEWAL_NOT_NEEDED")
+    policy_path=p.RUNTIME.parent/"recovery-policy.json"
+    raw=trusted_root(policy_path,16384,0o440)
+    need(strict(raw)==existing and existing["profile_sha256"]==sha(original_raw),
+         "POLICY_REREAD_DRIFT")
+    acct=pwd.getpwnam(p.USER)
+    current=policy_path.lstat()
+    need(current.st_uid==0 and current.st_gid==acct.pw_gid and current.st_nlink==1,
+         "POLICY_FILE_IDENTITY")
+    backup=p.ETC/"recovery-policy-original-backup.json"
+    # An existing backup means a renewal has already happened. Fail rather
+    # than overwriting it or interpreting an unknown concurrent rollout.
+    fd=os.open(backup,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"wb") as f:
+        f.write(raw);f.flush();os.fchmod(f.fileno(),0o600);os.fsync(f.fileno())
+    p.fsync_dir(p.ETC)
+    need(trusted_root(backup,16384,0o600)==raw,"POLICY_BACKUP_NOT_VERIFIED")
+    updated=dict(existing,issued_at=now,expires_at=now+3600)
+    tmp=policy_path.with_name(".recovery-policy-reviewed-"+secrets.token_hex(8)+".json")
+    new_raw=p.canonical(updated)
+    fd=os.open(tmp,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            f.write(new_raw);f.flush()
+            os.fchown(f.fileno(),0,acct.pw_gid)
+            os.fchmod(f.fileno(),0o440)
+            os.fsync(f.fileno())
+        need(trusted_root(tmp,16384,0o440)==new_raw,"POLICY_RENEWED_FILE_DRIFT")
+        latest=policy_path.lstat()
+        need((latest.st_dev,latest.st_ino,latest.st_size)==
+             (current.st_dev,current.st_ino,current.st_size) and
+             trusted_root(policy_path,16384,0o440)==raw,"POLICY_CONCURRENT_CHANGE")
+        os.replace(tmp,policy_path)
+        p.fsync_dir(policy_path.parent)
+        need(trusted_root(policy_path,16384,0o440)==new_raw,
+             "POLICY_RENEWED_READBACK")
+    finally:
+        if os.path.lexists(tmp):tmp.unlink()
+    print("KMJ_CANDIDATE_RECOVERY_POLICY=RENEWED_EXACT_ORIGINAL_SCOPE_ONE_HOUR",flush=True)
+
 def main():
-    need(len(sys.argv)>=2 and sys.argv[1] in ("--inspect","--probe"),
+    need(len(sys.argv)>=2 and sys.argv[1] in ("--inspect","--probe","--renew"),
          "FIXED_OPERATION_ONLY")
     if sys.argv[1]=="--inspect":need(len(sys.argv)==2,"INSPECT_NO_ARGUMENTS")
     else:need(len(sys.argv)==4,"PROBE_EXACT_REVIEW_ARGUMENTS")
@@ -303,13 +359,14 @@ def main():
     need(here.parent==Path("/run") and
          re.fullmatch("kmj-mail-resume-[A-Za-z0-9]+[.]py",here.name),"PINNED_RUN_FILE_ONLY")
     own=trusted_root(here,LIMIT,0o600)
-    if sys.argv[1]=="--probe":
+    if sys.argv[1] in ("--probe","--renew"):
         admit_probe(int(sys.argv[2]),sys.argv[3],own)
     state=inventory(p,old,boot,install)
     if sys.argv[1]=="--inspect":
         print("KMJ_CANDIDATE_RESUME_READ_ONLY=PASS",flush=True);return
-    need(state["policy_remaining"]>=180,"RECOVERY_POLICY_EXPIRED_NO_BYPASS")
-    # Distinct exclusive lock held for the full recovery GET admission.
+    if sys.argv[1]=="--probe":
+        need(state["policy_remaining"]>=180,"RECOVERY_POLICY_EXPIRED_NO_BYPASS")
+    # Distinct exclusive lock held for a bounded registry GET or exact-policy renewal.
     # No on-disk mutex creation, no persistent worker, no automatic retry.
     lockpath=Path("/run/lock/kmj-mail-production-candidate-resume.lock")
     fd=os.open(lockpath,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
@@ -319,6 +376,9 @@ def main():
              stat.S_IMODE(s.st_mode)==0o600 and s.st_nlink==1,"RESUME_LOCK_IDENTITY")
         try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise Refused("PARALLEL_RESUME_IN_PROGRESS") from None
+        if sys.argv[1]=="--renew":
+            renew_policy(p,state["policy"],own_profile_bytes())
+            return
         # This is deliberately GET-only. No auto-provision after reading an
         # unknown partial registry; a separate reviewed idempotent continuation
         # is required once the actual state is known.
@@ -328,6 +388,8 @@ def main():
             print("KMJ_CANDIDATE_REGISTRY_"+k.upper()+"="+str(info[k]),flush=True)
         print("KMJ_CANDIDATE_RESUME_PROBE=READ_ONLY_REGISTRY_INVENTORY_COMPLETE",flush=True)
     finally:os.close(fd)
+def own_profile_bytes():
+    return trusted_root(PROFILE,LIMIT,0o444)
 def owner_token(p):
     raw=trusted_root(p.ETC/"recovery-admin",256,0o600)
     need(re.fullmatch(rb"[A-Za-z0-9_-]{64}\n",raw) is not None,
