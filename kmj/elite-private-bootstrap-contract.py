@@ -79,6 +79,27 @@ def datastore(raw, expected_sha256):
     valid_secret(secret["secret"])
     return cfg
 
+def persisted_datastore(original_raw, original_digest, persisted_raw):
+    """Compare exact native Community serialization, including safe defaults."""
+    original=datastore(original_raw,original_digest)
+    persisted=strict_json(persisted_raw)
+    expected=dict(original,connectTimeout=15000,responseTimeout=120000,
+                  poolRecyclingMethod="fast",options=None)
+    need(type(persisted) is dict and set(persisted)==set(expected),
+         "PERSISTED_NATIVE_FIELDS_MISMATCH")
+    need(json.dumps(persisted,sort_keys=True,separators=(",",":"))==
+         json.dumps(expected,sort_keys=True,separators=(",",":")),
+         "PERSISTED_NATIVE_VALUE_MISMATCH")
+    return original
+
+def require_native_admin(result,domain_id):
+    row=rows(result,1)[0]
+    need(row.get("name")=="admin" and row.get("@type")=="User"
+         and row.get("domainId")==domain_id and row.get("roles")=={"@type":"Admin"}
+         and row.get("description")=="System administrator",
+         "UNEXPECTED_EXISTING_REGISTRY_ACCOUNT")
+    return identifier(row.get("id"))
+
 def bootstrap_properties(raw, expected_sha256):
     return {"defaultHostname":HOST,"defaultDomain":DOMAIN,
             "requestTlsCertificate":False,"generateDkimKeys":False,
