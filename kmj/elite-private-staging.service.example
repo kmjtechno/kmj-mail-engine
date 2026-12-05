@@ -1,0 +1,66 @@
+# REVIEW-ONLY TEMPLATE - DO NOT INSTALL OR ENABLE UNTIL POLICY APPROVAL.
+# Separate private staging. Unlike upstream service: NO Conflicts=postfix.
+# STEADY-STATE ONLY: requires separately reviewed, installed root supervisor
+# activation gate, immutable admitted runtime and bootstrapped private registry.
+# The existing Ed25519 policy remains authoritative until independent approval
+# of the alternative. This example is not itself an admission or installer.
+[Unit]
+Description=KMJ Mail Engine private staging (not production mail)
+After=network-online.target postgresql.service
+Wants=network-online.target
+ConditionPathExists=/etc/kmj-mail-engine/staging/config.json
+
+[Service]
+Type=notify
+User=kmjmailstg
+Group=kmjmailstg
+WorkingDirectory=/var/lib/kmj-mail-engine/staging/data
+# Runs as kmjmailstg, NOT root. Review-only implementation lives in
+# kmj/elite-private-runtime-preflight.py; the installed helper must be root-owned
+# and hash-pinned. It refuses a missing, expired, or wrong-SHA activation receipt,
+# verifies runtime/config pins, and accepts only the current Ed25519 admission.
+# It cannot grant admission or run privileged commands.
+ExecStartPre=/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine-staging-runtime-preflight.py
+# Original candidate is 0700/0500 root-only: never chmod it for service use.
+# Root supervisor installs a distinct verified root-owned runtime with narrowly
+# scoped traversal/execute permissions only after the applicable admission gate.
+# Root-installed, reviewed network guard from the signed runtime deployment PR.
+# Enforces inherited Landlock ABI4 TCP ports and non-TCP socket denial before exec.
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-private-network-confinement.py --steady
+LoadCredential=config.json:/etc/kmj-mail-engine/staging/config.json
+NotifyAccess=main
+# Re-enter the reviewed root activation profile for every restart during staging.
+Restart=no
+TimeoutStartSec=90s
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+# Defense in depth: systemd BPF bind hooks may be ineffective on Elite.
+# Mandatory launcher Landlock/seccomp and independent host IP filter test.
+# Application must also bind only loopback; no public listeners.
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:2527
+SocketBindAllow=ipv4:tcp:1993
+SocketBindAllow=ipv4:tcp:28443
+ReadWritePaths=/var/lib/kmj-mail-engine/staging/data /var/lib/kmj-mail-engine/staging/logs
+
+# No [Install] section: it cannot be enabled for auto-start by default.
+# This steady-state example cannot bootstrap an empty registry. A separately
+# reviewed private recovery/bootstrap profile must prove loopback-only access,
+# TLS, dedicated DB isolation, listener configuration and clean rollback first.
+# Do not install this example while the independent review, root activation
+# profile, protected runtime, bootstrap, or host enforcement tests are missing.
