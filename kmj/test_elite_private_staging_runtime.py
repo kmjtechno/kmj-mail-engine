@@ -178,4 +178,37 @@ class NetworkConfinementTests(unittest.TestCase):
         for bind,connect in (((),(5432,)),((0,),(5432,)),((28444,28444),(5432,)),((28444,),(65536,)),((True,),(5432,))):
             with self.assertRaises(module.Refused):module.ports_valid(bind,connect)
 
+class ConsolidatedDeploymentTests(unittest.TestCase):
+    def review(self,module):
+        head="a"*40
+        return {"schema":1,"scope":"INDEPENDENT_EXACT_HEAD_PRIVATE_DEPLOYMENT_REVIEW",
+                "repository":"kmjtechno/kmj-mail-engine","pull_request":29,"head":head,
+                "signed_source":module.SOURCE,"reviewer":"independent-reviewer","review_id":123,
+                "reviewed_commit":head,"ci_head":head,
+                "ci_checks":{name:"success" for name in ("private-runtime-contract",
+                    "private-bootstrap-contract","linux-community","source-contract","policy-regression")},
+                "artifacts":{name:"b"*64 for name in module.FILES},
+                "issued_at":1000,"expires_at":1500}
+    def test_review_exact_head_green_complete_only(self):
+        module=load("elite-private-reviewed-deploy")
+        module.check_review(self.review(module),1100)
+        for field,value in (("ci_head","c"*40),("reviewed_commit","c"*40),
+                            ("expires_at",1099),("review_id",0),("signed_source","0"*40)):
+            p=self.review(module);p[field]=value
+            with self.subTest(field=field),self.assertRaises(module.Refused):module.check_review(p,1100)
+        for field,key,value in (("ci_checks","linux-community","pending"),
+                                ("ci_checks","private-runtime-contract","failure"),
+                                ("artifacts","elite-private-network-confinement.py","missing")):
+            p=self.review(module);p[field][key]=value
+            with self.subTest(field=field,key=key),self.assertRaises(module.Refused):module.check_review(p,1100)
+        p=self.review(module);del p["artifacts"]["elite-private-qualification.py"]
+        with self.assertRaises(module.Refused):module.check_review(p,1100)
+    def test_qualification_refuses_without_actual_bootstrap_receipt(self):
+        q=load("elite-private-qualification")
+        with patch.object(q,"read",side_effect=FileNotFoundError):
+            with self.assertRaises(FileNotFoundError):q.check_policy(1100)
+    def test_qualification_never_accepts_untrusted_json_duplicates(self):
+        q=load("elite-private-qualification")
+        with self.assertRaises(q.Refused):q.strict(b'{"scope":"valid","scope":"invalid"}')
+
 if __name__=="__main__":unittest.main()
