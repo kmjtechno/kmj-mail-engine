@@ -1,0 +1,120 @@
+"""Offline tests only; no host service/DB/port writes and no real credentials."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+def load(name):
+    spec=importlib.util.spec_from_file_location(name.replace("-","_"),
+        Path(__file__).with_name(name+".py"))
+    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
+
+install=load("elite-private-runtime-install")
+boot=load("elite-private-bootstrap-supervisor")
+orchestrate=load("elite-private-recovery-orchestration")
+activate=load("elite-private-activate")
+transport=load("elite-private-recovery-transport")
+tls=load("elite-private-tls")
+
+class PrivateRuntimeTests(unittest.TestCase):
+    NOW=1796457600
+    def manifest(self,**change):
+        x={"schema":1,"scope":"ELITE_STAGING_ONLY","host":"KMJ-elite",
+            "source_sha":install.SOURCE,"cargo_lock_sha256":install.LOCK,
+            "binary_sha256":install.BINARY,"binary_bytes":install.BYTES,
+            "ci_run_id":install.CI,"issued_at":self.NOW-10,"expires_at":self.NOW+20}
+        x.update(change);return json.dumps(x).encode()
+    def verify(self,raw):
+        with patch.object(install,"MANIFEST",hashlib.sha256(raw).hexdigest()):
+            return install.verify_manifest_pins(raw,self.NOW)
+    def test_manifest_pins_and_expiry(self):
+        self.assertEqual(self.verify(self.manifest())["source_sha"],install.SOURCE)
+        for change in ({"scope":"PRODUCTION"},{"source_sha":"0"*40},
+                       {"ci_run_id":False},{"binary_bytes":1},
+                       {"expires_at":self.NOW},{"issued_at":self.NOW+1}):
+            with self.subTest(change=change),self.assertRaises(install.Refused):
+                self.verify(self.manifest(**change))
+    def test_manifest_hash_must_match(self):
+        with self.assertRaises(install.Refused):
+            install.verify_manifest_pins(self.manifest(),self.NOW)
+    def test_runtime_requires_fixed_root_operation(self):
+        with patch.object(install.os,"getuid",return_value=123):
+            with self.assertRaises(install.Refused):install.main()
+    def test_bootstrap_requires_fixed_root_operation(self):
+        with patch.object(boot.os,"getuid",return_value=123):
+            with self.assertRaises(boot.Refused):boot.main()
+    def test_activation_requires_fixed_root_operation(self):
+        with patch.object(activate.os,"getuid",return_value=123):
+            with self.assertRaises(activate.Refused):activate.main()
+    def test_missing_runtime_receipt_is_not_created(self):
+        with patch.object(activate,"trusted_read",side_effect=FileNotFoundError):
+            with self.assertRaises(FileNotFoundError):activate.verify_policy()
+    def test_parse_established_server_side_peer(self):
+        rows=boot.socket_rows([
+            '0 0 127.0.0.1:28444 127.0.0.1:51234 users:(("mail",pid=123,fd=9))',
+            '0 0 127.0.0.1:51234 127.0.0.1:28444 users:(("python",pid=1,fd=7))'])
+        self.assertEqual(rows[0],("127.0.0.1:28444","127.0.0.1:51234",{123}))
+        with patch.object(boot,"current_pid",return_value=123),patch.object(boot,"sockets",return_value=[
+            '0 0 127.0.0.1:28444 127.0.0.1:51234 users:(("mail",pid=123,fd=9))']):
+            self.assertTrue(boot.peer_guard(123,("127.0.0.1",51234),("127.0.0.1",28444)))
+    def test_peer_guard_rejects_changed_pid(self):
+        with patch.object(boot,"current_pid",return_value=456):
+            with self.assertRaises(boot.Refused):
+                boot.peer_guard(123,("127.0.0.1",51234),("127.0.0.1",28444))
+    def test_peer_guard_rejects_public_endpoint(self):
+        with self.assertRaises(boot.Refused):
+            boot.peer_guard(123,("127.0.0.1",51234),("192.0.2.1",28444))
+    def test_recovery_transport_requires_credentials_and_peer_guard(self):
+        with self.assertRaises(transport.Refused):
+            transport.RecoveryTransport("short",lambda a,b:True)
+        with self.assertRaises(transport.Refused):
+            transport.RecoveryTransport("x"*40,None)
+    def test_peer_rejection_closes_before_auth(self):
+        class FakeSocket:
+            def getsockname(self):return ("127.0.0.1",51234)
+            def getpeername(self):return ("127.0.0.1",28444)
+            def close(self):pass
+        c=transport.GuardedConnection(lambda local,remote:False)
+        def connected(_):c.sock=FakeSocket()
+        with patch.object(transport.http.client.HTTPConnection,"connect",connected):
+            with self.assertRaises(transport.Refused):c.connect()
+        self.assertIsNone(c.sock)
+    def test_socket_activation_rejects_wrong_pid_bind_or_extra_listener(self):
+        ok=[("127.0.0.1",p,{123}) for p in activate.PORTS]
+        activate.validate_socket_rows(ok,123)
+        for rows in (ok+[("127.0.0.1",9876,{123})],
+                     [("0.0.0.0",p,{123}) for p in activate.PORTS],
+                     [("127.0.0.1",p,{456}) for p in activate.PORTS]):
+            with self.assertRaises(activate.Refused):activate.validate_socket_rows(rows,123)
+        with self.assertRaises(activate.Refused):activate.validate_socket_rows(ok)
+    def test_activation_failure_stops_only_fixed_private_unit(self):
+        with patch.object(activate,"production_healthy"),patch.object(activate,"verify_policy"),patch.object(activate,"show",return_value={"ActiveState":"inactive"}),patch.object(activate,"require_service_identity"),patch.object(activate,"listener_rows",return_value=[]),patch.object(activate,"run") as run,patch.object(activate,"stop_private") as stop:
+            run.return_value.returncode=1
+            with self.assertRaises(activate.Refused):activate.activate()
+            stop.assert_called_once_with()
+            self.assertEqual(run.call_args.args[0],[activate.SYSTEMCTL,"start",activate.UNIT])
+    def test_bootstrap_ack_does_not_claim_running_service(self):
+        c=orchestrate.contract
+        cfg={"@type":"PostgreSql","host":"127.0.0.1","port":5432,"database":c.DB,
+            "authUsername":c.ROLE,"authSecret":{"@type":"Value","secret":"s"*40},
+            "poolMaxConnections":4,"useTls":False,"allowInvalidCerts":False}
+        raw=json.dumps(cfg).encode()
+        def fake(body):
+            method,args,tag=json.loads(body)["methodCalls"][0]
+            result={"list":[{"id":"boot"}]} if method.endswith("/get") else {"updated":{"boot":None}}
+            return json.dumps({"methodResponses":[[method,result,tag]]}).encode()
+        result=orchestrate.initial_bootstrap(fake,raw,hashlib.sha256(raw).hexdigest())
+        self.assertTrue(result["bootstrap_update_acknowledged"])
+        self.assertFalse(result["registry_verified"])
+    def test_invalid_certificate_fails_without_network(self):
+        with self.assertRaises(orchestrate.contract.ContractError):
+            orchestrate.certificate_payload("invalid","invalid")
+    def test_tls_refuses_nonroot_before_filesystem(self):
+        with patch.object(tls.os,"getuid",return_value=123):
+            with self.assertRaises(tls.Refused):tls.generate(Path("/not-used"))
+
+if __name__=="__main__":unittest.main()
