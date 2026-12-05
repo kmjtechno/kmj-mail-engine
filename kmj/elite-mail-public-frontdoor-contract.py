@@ -30,6 +30,7 @@ TCP={
     "imaps993":("imap",993,3994,True),
 }
 BACKENDS={spec[2] for spec in TCP.values()}
+MILTER_PORT=7357
 class Refused(ValueError):pass
 def need(ok,reason):
     if not ok:raise Refused(reason)
@@ -84,6 +85,29 @@ def haproxy_config():
             "",
         ])
     return "\n".join(lines).rstrip()+"\n"
+def clamav_milter_spec():
+    """Stalwart MtaMilter for unauthenticated Internet SMTP at DATA.
+
+    This is only a proposed exact JMAP registry object. No milter process or
+    socket is installed/started. In addition to installing ClamAV-milter on
+    loopback, the reviewed Stalwart non-root Landlock connect-policy MUST
+    permit 127.0.0.1:7357 alongside PG16 port 55433; permitting port access
+    without inspecting remote UID/firewall boundary is insufficient.
+    """
+    return {
+        "hostname":"127.0.0.1",
+        "port":MILTER_PORT,
+        "stages":["data"],
+        "enable":{"else":"listener == 'kmj-public-proxy-smtp25'"},
+        "tempFailOnError":True,
+        "protocolVersion":"v6",
+        "useTls":False,
+        "allowInvalidCerts":False,
+        "timeoutConnect":"5s",
+        "timeoutCommand":"15s",
+        "timeoutData":"60s",
+        "maxResponseSize":65536,
+    }
 def nginx_jmap_location():
     return "\n".join([
         "# REVIEW-ONLY location. To be integrated with an existing HTTPS vhost",
@@ -119,10 +143,16 @@ def proof_requirements():
         "existing_postfix_queue_and_root_config_backup",
         "public_port25_owner_handoff_reversible",
         "real_external_sender_spam_malware_and_no_relay",
+        "clamav_milter_installed_running_loopback_7357",
+        "nonroot_stalwart_landlock_connect_7357_verified",
+        "mta_milter_registry_exact_readback",
+        "smtp_milter_unavailable_tempfail_not_accept",
+        "smtp_milter_eicar_reject_and_clean_accept_actual_ingest",
+        "built_in_spam_filter_enabled_and_authenticated_source_ip",
         "independent_review_exact_source_and_owner_activation",
     ]
 def plan():
-    l=listeners();cfg=haproxy_config();ng=nginx_jmap_location()
+    l=listeners();cfg=haproxy_config();ng=nginx_jmap_location();av=clamav_milter_spec()
     need(len(l)==4 and len({a for s in l.values() for a in s["bind"]})==4
          and all(a.startswith("127.0.0.1:") for s in l.values() for a in s["bind"])
          and all(s["overrideProxyTrustedNetworks"]=={"127.0.0.1":True} for s in l.values()),
@@ -132,6 +162,10 @@ def plan():
              for spec in TCP.values()),"EXACT_HAPROXY_PEERS")
     need("proxy_ssl_verify on;" in ng and
          "proxy_ssl_name "+MAIL_HOST+";" in ng,"JMAP_TLS_VERIFY")
+    need(av["hostname"]=="127.0.0.1" and av["port"]==7357 and
+         av["stages"]==["data"] and av["tempFailOnError"] is True and
+         av["enable"]=={"else":"listener == 'kmj-public-proxy-smtp25'"},
+         "CLAMAV_FAIL_CLOSED_MILTER_ONLY")
     return {
         "scope":"SOURCE_ONLY_NOT_DEPLOYED",
         "domain":MAIL_HOST,
@@ -139,6 +173,7 @@ def plan():
         "existing_private_listeners_untouched":[3527,3993,38443],
         "proxy_only_bind_ports":sorted(BACKENDS),
         "stalwart_listener_props":l,
+        "proposed_clamav_mta_milter":av,
         "haproxy_example":cfg,
         "nginx_jmap_location_example":ng,
         "required_public_url":"https://"+MAIL_HOST,
