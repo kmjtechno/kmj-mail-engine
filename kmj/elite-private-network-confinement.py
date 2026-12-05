@@ -150,15 +150,18 @@ def restrict_network(bind_ports,connect_ports):
     return abi
 
 def steady():
-    need(sys.argv[1:]==["--steady"],"FIXED_STEADY_OPERATION")
+    need(sys.argv[1:] in (["--steady"],["--qualification"]),"FIXED_STEADY_OPERATION")
     acct=pwd.getpwnam(USER)
     need(os.getuid()==os.geteuid()==acct.pw_uid and os.getgid()==os.getegid()==acct.pw_gid,
          "SERVICE_UID_REQUIRED")
-    cred=Path("/run/credentials/kmj-mail-engine-staging.service")
+    unit="kmj-mail-engine-staging.service" if sys.argv[1]=="--steady" else "kmj-mail-engine-qualification.service"
+    cred=Path("/run/credentials")/unit
     need(os.environ.get("CREDENTIALS_DIRECTORY")==str(cred),"SYSTEMD_CREDENTIAL_DIRECTORY")
     port=read_pg_port(cred/"config.json",acct.pw_uid)
-    # Existing ExecStartPre independently verifies the signed receipt and
-    # artifact/config digest. This wrapper installs inherited confinement.
+    # The steady unit has its independent activation receipt preflight.
+    # The separately reviewed fixed qualification supervisor must validate
+    # signed admission and policy before starting the temporary test unit.
+    # Both use the same inherited confinement and fixed credential path.
     restrict_network(PORTS["steady"],(port,))
     print("KMJ_MAIL_NETWORK_CONFINEMENT=LANDLOCK_TCP_SECCOMP_ACTIVE",flush=True)
     env={"PATH":"/usr/bin:/bin","HOME":"/var/lib/kmj-mail-engine/staging/data","LANG":"C",
