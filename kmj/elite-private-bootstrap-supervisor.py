@@ -226,10 +226,9 @@ def persisted_config(original,contract):
         need(stat.S_ISREG(s.st_mode) and s.st_uid==acct.pw_uid and s.st_nlink==1
              and stat.S_IMODE(s.st_mode)==0o600 and 0<s.st_size<=8192,"PERSISTED_CONFIG_METADATA")
         raw=f.read(8193)
-    # Fail closed if upstream serialization differs; qualify the actual schema
-    # in a disposable runtime before relaxing any field-level comparison.
-    need(contract.datastore(raw,sha(raw))==contract.datastore(original,sha(original)),
-         "PERSISTED_CONFIG_NOT_APPROVED_DATASTORE")
+    # The signed native serializer materializes four default fields.
+    # Compare their exact values and every original field, including secret.
+    contract.persisted_datastore(original,sha(original),raw)
 def main():
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
          and Path(__file__).resolve()==SELF and sys.argv[1:]==["--bootstrap-signed-private-only"],
