@@ -5,12 +5,18 @@ on:
     paths:
       - 'kmj/elite-private-bootstrap-contract.py'
       - 'kmj/test_elite_private_bootstrap_contract.py'
+      - 'kmj/elite-private-bootstrap-resume.py'
+      - 'kmj/elite-private-qualification.py'
+      - 'kmj/test_elite_private_staging_runtime.py'
       - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
   push:
     branches: [main]
     paths:
       - 'kmj/elite-private-bootstrap-contract.py'
       - 'kmj/test_elite_private_bootstrap_contract.py'
+      - 'kmj/elite-private-bootstrap-resume.py'
+      - 'kmj/elite-private-qualification.py'
+      - 'kmj/test_elite_private_staging_runtime.py'
       - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
   workflow_dispatch:
 
