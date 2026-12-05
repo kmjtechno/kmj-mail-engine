@@ -228,7 +228,42 @@ def fresh_policy(p,now,manifest_expires):
          and manifest_expires-now>=900,"SIGNED_MANIFEST_TOO_NEAR_EXPIRY")
     return dict(p,issued_at=now,expires_at=min(now+3600,manifest_expires))
 
-def renew_exact_policies(boot,q,resume_review):
+QUALIFICATION_ORIGIN=ETC/"qualification-resume-origin.json"
+
+def historical_bootstrap_policy(p,q,boot,preflight,cfg):
+    """Keep genuine historical bootstrap evidence tied to its original policy.
+
+    The root-only origin record is only issued after validating the old exact
+    policy pins and actual signed bootstrap evidence. Do not rewrite evidence.
+    """
+    evidence_raw=trusted_read(q.EVIDENCE,16384,0o600)
+    evidence=strict(evidence_raw)
+    original=p
+    if os.path.lexists(QUALIFICATION_ORIGIN):
+        record=strict(trusted_read(QUALIFICATION_ORIGIN,32768,0o600))
+        need(type(record) is dict and set(record)=={"schema","scope","source_sha",
+             "bootstrap_evidence_sha256","original_qualification_policy","created_at"}
+             and type(record["schema"]) is int and record["schema"]==1
+             and record["scope"]=="ACTUAL_BOOTSTRAP_HISTORICAL_POLICY_LINK"
+             and record["source_sha"]==SOURCE and record["bootstrap_evidence_sha256"]==sha(evidence_raw)
+             and type(record["created_at"]) is int and record["created_at"]<=int(time.time()),
+             "BOOTSTRAP_ORIGIN_RECORD_MISMATCH")
+        original=record["original_qualification_policy"]
+    mutable={"issued_at","expires_at","recovery_policy_sha256"}
+    need(type(original) is dict and set(original)==set(p)
+         and canonical({k:v for k,v in original.items() if k not in mutable})==
+             canonical({k:v for k,v in p.items() if k not in mutable})
+         and type(original["issued_at"]) is int and type(original["expires_at"]) is int
+         and type(evidence.get("issued_at")) is int
+         and original["issued_at"]<=evidence["issued_at"]<original["expires_at"]<=original["issued_at"]+3600
+         and original["issued_at"]<=p["issued_at"]
+         and type(original["recovery_policy_sha256"]) is str
+         and re.fullmatch("[a-f0-9]{64}",original["recovery_policy_sha256"]),
+         "HISTORICAL_BOOTSTRAP_POLICY_MISMATCH")
+    q.verify_bootstrap(original,boot,preflight,cfg)
+    return original,evidence_raw
+
+def renew_exact_policies(boot,q,resume_review,*,qualification_only=False):
     rr=boot.POLICY;qr=q.POLICY
     old_r=trusted_read(rr,16384,0o600);old_q=trusted_read(qr,16384,0o600)
     r=strict(old_r);p=strict(old_q);now=int(time.time())
@@ -237,7 +272,7 @@ def renew_exact_policies(boot,q,resume_review):
              and type(v.get("expires_at")) is int and
              v["issued_at"]<=now and v["issued_at"]<v["expires_at"]<=v["issued_at"]+3600,
              "ORIGINAL_POLICY_TIME_SCHEMA")
-    if min(r["expires_at"],p["expires_at"])-now>=1200:return
+    if not qualification_only and min(r["expires_at"],p["expires_at"])-now>=1200:return
     # This is a fresh verification of the exact old merged approval, not
     # a fabricated extension of the expired historical review record.
     original_review=verify_merged_approval(29,ORIGINAL_HEAD)
@@ -291,9 +326,14 @@ def renew_exact_policies(boot,q,resume_review):
     for unit in (boot.UNIT,boot.STEADY,q.UNIT):
         need(boot.show(unit).get("ActiveState")=="inactive","PRIVATE_UNIT_NOT_INACTIVE")
     boot.ports_free(boot.PORTS)
-    need(not any(os.path.lexists(x) for x in (boot.CREDENTIAL,boot.EVIDENCE,q.RECEIPT,q.STEADY_POLICY)),
-         "RENEWAL_REQUIRES_PREACTIVATION_STATE")
+    forbidden=(boot.CREDENTIAL,q.RECEIPT,q.STEADY_POLICY) if qualification_only else (boot.CREDENTIAL,boot.EVIDENCE,q.RECEIPT,q.STEADY_POLICY)
+    need(not any(os.path.lexists(x) for x in forbidden),"RENEWAL_REQUIRES_PREACTIVATION_STATE")
+    historical=None;evidence_raw=None
+    if qualification_only:
+        historical,evidence_raw=historical_bootstrap_policy(p,q,boot,preflight,cfg)
     now=int(time.time())
+    if min(r["expires_at"],p["expires_at"])-now>=1200:
+        return historical
     nr=fresh_policy(r,now,manifest["expires_at"])
     nr_raw=(canonical(nr)+"\n").encode()
     np=fresh_policy(p,now,manifest["expires_at"])
@@ -319,6 +359,11 @@ def renew_exact_policies(boot,q,resume_review):
             os.replace(tmp,path);boot.syncdir(ETC)
         finally:
             if os.path.lexists(tmp):os.unlink(tmp)
+    if qualification_only and not os.path.lexists(QUALIFICATION_ORIGIN):
+        origin={"schema":1,"scope":"ACTUAL_BOOTSTRAP_HISTORICAL_POLICY_LINK","source_sha":SOURCE,
+                "bootstrap_evidence_sha256":sha(evidence_raw),"original_qualification_policy":historical,
+                "created_at":now}
+        boot.write_new(QUALIFICATION_ORIGIN,(canonical(origin)+"\n").encode())
     replace(rr,nr_raw,old_r)
     try:replace(qr,np_raw,old_q)
     except BaseException:
@@ -328,6 +373,7 @@ def renew_exact_policies(boot,q,resume_review):
         replace(rr,old_r,nr_raw)
         raise
     print("KMJ_MAIL_RESUME_POLICY=EXACT_ORIGINAL_REVIEW_REVALIDATED",flush=True)
+    return historical
 
 def main():
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
