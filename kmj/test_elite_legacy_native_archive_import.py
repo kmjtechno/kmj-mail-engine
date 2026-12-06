@@ -33,7 +33,7 @@ class Transport:
     def call(self,method,args):
         assert args["accountId"]=="owner"
         if method=="Mailbox/get":
-            doc={"state":"folder1","notFound":[],"list":[
+            doc={"state":"folder"+str(self.state),"notFound":[],"list":[
                 {"id":"inbox","name":"Inbox","role":"inbox","parentId":None,
                  "myRights":{"mayReadItems":True,"mayAddItems":True}},
                 {"id":self.folder_id,"name":n.MAILBOX_NAME,"role":self.role,"parentId":None,
@@ -117,6 +117,17 @@ class ArchiveImportTests(unittest.TestCase):
         self.run_import()
         self.t.rows["duplicate"]=dict(self.t.rows["email1"],id="duplicate")
         with self.assertRaisesRegex(n.Refused,"ARCHIVE_UNKNOWN_OR_DUPLICATE_MIME"):self.run_import()
+        self.assertEqual(len(self.t.writes),2)
+
+    def test_integer_keyword_or_mailbox_flags_are_not_boolean(self):
+        self.run_import()
+        self.t.rows["email2"]["keywords"]={"$seen":1}
+        with self.assertRaisesRegex(n.Refused,"ARCHIVE_EXACT_METADATA_READBACK"):
+            self.run_import()
+        self.t.rows["email2"]["keywords"]={"$seen":True}
+        self.t.rows["email2"]["mailboxIds"]={"archive":1}
+        with self.assertRaisesRegex(n.Refused,"ARCHIVE_TARGET_METADATA"):
+            self.run_import()
         self.assertEqual(len(self.t.writes),2)
 
 if __name__=="__main__":unittest.main()

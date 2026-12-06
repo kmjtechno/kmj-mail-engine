@@ -74,7 +74,7 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
              "ARCHIVE_FOLDER_STATE")
         return mail.ident(row["id"]),state
 
-    mailbox,folder_state=folder()
+    mailbox,_=folder()
     def query():
         result=call("Email/query",{"accountId":aid,"filter":{"inMailbox":mailbox},
              "limit":MAX_FOLDER+1,"calculateTotal":True})
@@ -87,7 +87,8 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
         return out
 
     def observe():
-        need(folder()==(mailbox,folder_state),"ARCHIVE_FOLDER_CHANGED")
+        observed_folder,folder_state=folder()
+        need(observed_folder==mailbox,"ARCHIVE_FOLDER_CHANGED")
         ids=query()
         result=call("Email/get",{"accountId":aid,"ids":list(ids),
              "properties":["id","blobId","size","receivedAt","mailboxIds","keywords"]})
@@ -103,7 +104,9 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
         for row in rows:
             size=row.get("size")
             need(type(size) is int and 0<size<=MAX_BYTES and
-                 row.get("mailboxIds")=={mailbox:True},"ARCHIVE_TARGET_METADATA")
+                 type(row.get("mailboxIds")) is dict and
+                 set(row["mailboxIds"])=={mailbox} and row["mailboxIds"][mailbox] is True,
+                 "ARCHIVE_TARGET_METADATA")
             blob=mail.ident(row.get("blobId"))
             used_bytes+=size;need(used_bytes<=MAX_TOTAL,"ARCHIVE_TARGET_BYTES")
             guard();raw=transport.download(blob,size)
@@ -111,8 +114,10 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
             digest=archive.digest(raw)
             need(digest in expected and digest not in found,"ARCHIVE_UNKNOWN_OR_DUPLICATE_MIME")
             item=expected[digest]
+            keywords=row.get("keywords")
             need(raw==item.mime and row.get("receivedAt")==item.created_at and
-                 row.get("keywords")==({"$seen":True} if item.seen else {}),
+                 type(keywords) is dict and (set(keywords)=={"$seen"} and
+                 keywords["$seen"] is True if item.seen else keywords=={}),
                  "ARCHIVE_EXACT_METADATA_READBACK")
             archive.verify_archive_record(item,raw,archive.MAILBOX_NAME,item.original_sha256)
             found[digest]=row["id"]
@@ -121,9 +126,9 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
         need(latest.get("accountId")==aid and latest.get("state")==state and
              latest.get("list")==[] and latest.get("notFound")==[],
              "ARCHIVE_EMAIL_STATE_CHANGED")
-        return state,found
+        return state,folder_state,found
 
-    state,found=observe()
+    state,folder_state,found=observe()
     before=len(found)
     pending=[item for h,item in expected.items() if h not in found]
     # All pending items must pass the exact-byte scanner before any upload.
@@ -133,7 +138,7 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
              receipt["status"]=="CLEAN" and receipt["sha256"]==item.archived_mime_sha256,
              "ARCHIVE_SCAN_REQUIRED")
     for item in pending:
-        need(observe()==(state,found),"ARCHIVE_CHANGED_BEFORE_UPLOAD")
+        need(observe()==(state,folder_state,found),"ARCHIVE_CHANGED_BEFORE_UPLOAD")
         guard();uploaded=transport.upload(item.mime)
         need(type(uploaded) is dict and uploaded.get("accountId")==aid and
              uploaded.get("type")=="message/rfc822" and
@@ -142,7 +147,7 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
         blob=mail.ident(uploaded.get("blobId"))
         guard();need(transport.download(blob,len(item.mime))==item.mime,
                      "ARCHIVE_UPLOAD_BYTES_CHANGED")
-        need(observe()==(state,found),"ARCHIVE_CHANGED_BEFORE_IMPORT")
+        need(observe()==(state,folder_state,found),"ARCHIVE_CHANGED_BEFORE_IMPORT")
         # An inert archive copy preserves original metadata in MIME headers.
         # Never set $draft, $sent, $forwarded or a role mailbox.
         args={"accountId":aid,"ifInState":state,"emails":{"legacy":{
@@ -152,11 +157,13 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
         result=call("Email/import",args)
         eid,new_state=mail.import_response(result,aid,state)
         # No blind retry or rollback deletion on an ambiguous mutation.
-        observed_state,observed=observe()
+        observed_state,observed_folder_state,observed=observe()
         need(observed_state==new_state and observed==dict(found,**{item.archived_mime_sha256:eid}),
              "ARCHIVE_POST_IMPORT_DRIFT")
-        state,found=observed_state,observed
-    need(observe()==(state,found) and set(found)==set(expected),"ARCHIVE_FINAL_READBACK")
+        # Mailbox state may legitimately change as counts change on import.
+        # Identity and rights must remain fixed, and subsequent reads stable.
+        state,folder_state,found=observed_state,observed_folder_state,observed
+    need(observe()==(state,folder_state,found) and set(found)==set(expected),"ARCHIVE_FINAL_READBACK")
     return {"source_plan_sha256":plan.digest_sha256,"archive_folder":archive.MAILBOX_NAME,
             "already_imported":before,"newly_imported":len(found)-before,
             "exact_archive_copies_verified":len(found),
