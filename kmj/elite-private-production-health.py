@@ -137,7 +137,9 @@ def process_fingerprint(pid):
              "HEALTH_EXECUTABLE_METADATA")
         digest=hashlib.file_digest(stream,"sha256").hexdigest()
         need(digest==BINARY,"HEALTH_EXECUTABLE_DIGEST")
-    need(process_start(pid)==start and os.readlink(proc/"exe")==str(RUNTIME),
+    current=(proc/"exe").stat()
+    need(process_start(pid)==start and os.readlink(proc/"exe")==str(RUNTIME) and
+         (current.st_dev,current.st_ino)==(s.st_dev,s.st_ino),
          "HEALTH_PROCESS_CHANGED")
     return start
 
