@@ -6,6 +6,8 @@ The --inspect and --probe modes never modify the registry or mail delivery;
 backup. A separately reviewed, explicitly invoked --resume mode can finish
 ONLY a proven pristine native-registry checkpoint using the exact pinned
 PR33 provisioning and readback, then start private loopback mail services.
+--renew-admission creates one independently reviewed, owner-signed, staging-only
+renewal receipt without changing the immutable original manifest or signature.
 No data deletion, cluster recreation, public port 25, DNS or auto-start.
 Probe can ONLY start the
 previously installed exact reviewed static recovery unit, issue bounded GET
@@ -33,6 +35,8 @@ import types
 import fcntl
 from urllib.request import Request, urlopen
 import secrets
+import tempfile
+import hmac
 
 BASE=Path("/usr/local/libexec/kmj-mail-engine")
 PROFILE=BASE/"elite-private-production-candidate.py"
@@ -128,6 +132,120 @@ def verify_file(path,uid,gid,mode,kind="file"):
     need(s.st_uid==uid and s.st_gid==gid and stat.S_IMODE(s.st_mode)==mode and
          (stat.S_ISREG(s.st_mode) and s.st_nlink==1 if kind=="file" else stat.S_ISDIR(s.st_mode)),
          "CANDIDATE_PATH_IDENTITY")
+def original_staging_evidence(p,install):
+    """Historical identity evidence ONLY, never a current admission."""
+    adm=install.load_admission()
+    c=install.CANDIDATE
+    with adm.trusted_file(adm.KEY,4096) as key, \
+         adm.trusted_file(c/"manifest.json",8192) as raw, \
+         adm.trusted_file(c/"manifest.sig",64) as sig, \
+         adm.trusted_file(c/"kmj-mail-engine",adm.MAX_BINARY) as binary:
+        data=raw.read(8193)
+        need(sha(data)==install.MANIFEST,"ORIGINAL_STAGING_MANIFEST_PIN")
+        raw.seek(0)
+        adm.verify_signature(key,raw,sig)
+        observed,size=adm.hash_stream(binary,adm.MAX_BINARY)
+        need(observed==p.BINARY_SHA and size==p.BINARY_BYTES,
+             "ORIGINAL_STAGING_ARTIFACT_DRIFT")
+    obj=strict(data)
+    need(type(obj) is dict and set(obj)==adm.FIELDS and
+         type(obj["schema"]) is int and obj["schema"]==1 and
+         obj["scope"]=="ELITE_STAGING_ONLY" and obj["host"]=="KMJ-elite" and
+         obj["source_sha"]==p.SOURCE==install.SOURCE and
+         obj["cargo_lock_sha256"]==install.LOCK and
+         obj["binary_sha256"]==p.BINARY_SHA and
+         type(obj["binary_bytes"]) is int and obj["binary_bytes"]==p.BINARY_BYTES and
+         type(obj["ci_run_id"]) is int and obj["ci_run_id"]==install.CI and
+         type(obj["issued_at"]) is int and type(obj["expires_at"]) is int and
+         0<obj["issued_at"]<obj["expires_at"]<=obj["issued_at"]+86400,
+         "ORIGINAL_STAGING_RELEASE_IDENTITY")
+    return adm,obj
+
+def renewal_path(p):
+    return p.ETC/"staging-admission-renewal.json"
+
+def renewal_bytes(obj):
+    return (json.dumps(obj,sort_keys=True,separators=(",",":"),allow_nan=False)+"\n").encode("utf-8")
+
+def validate_renewal(adm,source,original,renewed,now):
+    # Only the NEW signature's manifest is admitted against actual wall time.
+    # The historical original's fixed SHA and signature are not a current grant.
+    raw=renewal_bytes(renewed)
+    doc=adm.manifest(raw,source,now)
+    need({k:v for k,v in doc.items() if k not in ("issued_at","expires_at")}==
+         {k:v for k,v in original.items() if k not in ("issued_at","expires_at")} and
+         original["expires_at"]<=doc["issued_at"] and
+         original["issued_at"]<doc["issued_at"]<doc["expires_at"],
+         "RENEWAL_SCOPE_OR_TIME_DRIFT")
+    return raw
+
+def verify_renewal_signature(adm,raw,sig):
+    need(type(sig) is bytes and len(sig)==64,"RENEWAL_SIGNATURE_SIZE")
+    with adm.trusted_file(adm.KEY,4096) as key, tempfile.TemporaryFile() as mf, \
+         tempfile.TemporaryFile() as sf:
+        mf.write(raw);mf.flush();mf.seek(0)
+        sf.write(sig);sf.flush();sf.seek(0)
+        adm.verify_signature(key,mf,sf)
+
+def read_staging_admission(p,install):
+    adm=install.load_admission()
+    path=renewal_path(p)
+    if not os.path.lexists(path):
+        return adm.admit(p.SOURCE)
+    adm,original=original_staging_evidence(p,install)
+    record=strict(trusted_root(path,16384,0o400))
+    need(type(record) is dict and set(record)=={"original_manifest_sha256","manifest","signature_hex"} and
+         record["original_manifest_sha256"]==install.MANIFEST and
+         type(record["manifest"]) is dict and type(record["signature_hex"]) is str and
+         re.fullmatch("[0-9a-f]{128}",record["signature_hex"]) is not None,
+         "RENEWAL_RECEIPT_SCHEMA")
+    raw=validate_renewal(adm,p.SOURCE,original,record["manifest"],int(time.time()))
+    verify_renewal_signature(adm,raw,bytes.fromhex(record["signature_hex"]))
+    return {"scope":"ELITE_STAGING_ARTIFACT_ADMISSION_ONLY","source_sha":p.SOURCE,
+            "binary_sha256":p.BINARY_SHA,"ci_run_id_attested_by_owner":install.CI,
+            "owner_signature_verified":True,"binary_verified":True,
+            "ci_independently_verified":False,"installed":False,
+            "production_ready":False,"renewed_staging_admission":True}
+
+def renew_staging_admission(p,install,original_profile):
+    """One explicit, review-gated owner renewal, no private key export."""
+    need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
+         "OWNER_ELITE_ROOT_ONLY")
+    prove_original_review(p,original_profile)
+    verify_file(p.ETC,0,0,0o700,"dir")
+    path=renewal_path(p)
+    need(not os.path.lexists(path),"RENEWAL_ALREADY_EXISTS_NO_OVERWRITE")
+    adm,original=original_staging_evidence(p,install)
+    now=int(time.time())
+    need(original["expires_at"]<=now,"STAGING_ADMISSION_NOT_EXPIRED")
+    renewed=dict(original,issued_at=now,expires_at=now+86400)
+    raw=validate_renewal(adm,p.SOURCE,original,renewed,now)
+    key_path=adm.KEY.with_name("owner-ed25519.key")
+    with adm.trusted_file(adm.KEY,4096) as pub, \
+         adm.trusted_file(key_path,8192) as key, tempfile.TemporaryFile() as mf:
+        ks=os.fstat(key.fileno())
+        need(stat.S_IMODE(ks.st_mode) in (0o400,0o600),"RENEWAL_OWNER_KEY_MODE")
+        pd=adm.openssl(["pkey","-pubin","-in",adm.procfd(pub),"-outform","DER"],[pub.fileno()])
+        kd=adm.openssl(["pkey","-in",adm.procfd(key),"-pubout","-outform","DER"],[key.fileno()])
+        need(pd.returncode==kd.returncode==0 and len(pd.stdout)==44 and
+             pd.stdout.startswith(bytes.fromhex("302a300506032b6570032100")) and
+             hmac.compare_digest(pd.stdout,kd.stdout),"RENEWAL_EXISTING_OWNER_KEY_MISMATCH")
+        key.seek(0)
+        mf.write(raw);mf.flush();mf.seek(0)
+        signed=adm.openssl(["pkeyutl","-sign","-rawin","-inkey",adm.procfd(key),
+                            "-in",adm.procfd(mf)],[key.fileno(),mf.fileno()])
+        need(signed.returncode==0 and len(signed.stdout)==64,"RENEWAL_OWNER_SIGN_FAILED")
+        signature=signed.stdout
+    verify_renewal_signature(adm,raw,signature)
+    record={"original_manifest_sha256":install.MANIFEST,"manifest":renewed,
+            "signature_hex":signature.hex()}
+    # Existing immutable manifest, signature, binary and trust key stay untouched.
+    p.write(path,renewal_bytes(record),mode=0o400)
+    readback=read_staging_admission(p,install)
+    need(readback.get("renewed_staging_admission") is True and
+         readback.get("owner_signature_verified") is True,"RENEWAL_READBACK_FAILED")
+    print("KMJ_CANDIDATE_STAGING_ADMISSION=OWNER_SIGNED_RENEWAL_VERIFIED",flush=True)
+
 def inventory(p,raw_profile,boot,install):
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
          "OWNER_ELITE_ROOT_ONLY")
@@ -178,7 +296,7 @@ def inventory(p,raw_profile,boot,install):
              and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o550 and
              st.st_size==p.BINARY_BYTES and hashlib.file_digest(f,"sha256").hexdigest()==p.BINARY_SHA,
              "CANDIDATE_BINARY_DRIFT")
-    signed=install.load_admission().admit(p.SOURCE)
+    signed=read_staging_admission(p,install)
     need(signed.get("owner_signature_verified") is True and
          signed.get("binary_verified") is True and signed.get("source_sha")==p.SOURCE,
          "SIGNED_ADMISSION_NOT_VERIFIED")
@@ -455,7 +573,7 @@ def renew_policy(p,existing,original_raw):
     print("KMJ_CANDIDATE_RECOVERY_POLICY=RENEWED_EXACT_ORIGINAL_SCOPE_ONE_HOUR",flush=True)
 
 def main():
-    need(len(sys.argv)>=2 and sys.argv[1] in ("--inspect","--probe","--renew","--resume"),
+    need(len(sys.argv)>=2 and sys.argv[1] in ("--inspect","--probe","--renew","--resume","--renew-admission"),
          "FIXED_OPERATION_ONLY")
     if sys.argv[1]=="--inspect":need(len(sys.argv)==2,"INSPECT_NO_ARGUMENTS")
     else:need(len(sys.argv)==4,"PROBE_EXACT_REVIEW_ARGUMENTS")
@@ -469,9 +587,9 @@ def main():
     need(here.parent==Path("/run") and
          re.fullmatch("kmj-mail-resume-[A-Za-z0-9]+[.]py",here.name),"PINNED_RUN_FILE_ONLY")
     own=trusted_root(here,LIMIT,0o600)
-    if sys.argv[1] in ("--probe","--renew","--resume"):
+    if sys.argv[1] in ("--probe","--renew","--resume","--renew-admission"):
         admit_probe(int(sys.argv[2]),sys.argv[3],own)
-    state=inventory(p,old,boot,install)
+    state=None if sys.argv[1]=="--renew-admission" else inventory(p,old,boot,install)
     if sys.argv[1]=="--inspect":
         print("KMJ_CANDIDATE_RESUME_READ_ONLY=PASS",flush=True);return
     if sys.argv[1] in ("--probe","--resume"):
@@ -486,6 +604,9 @@ def main():
              stat.S_IMODE(s.st_mode)==0o600 and s.st_nlink==1,"RESUME_LOCK_IDENTITY")
         try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise Refused("PARALLEL_RESUME_IN_PROGRESS") from None
+        if sys.argv[1]=="--renew-admission":
+            renew_staging_admission(p,install,old)
+            return
         if sys.argv[1]=="--renew":
             renew_policy(p,state["policy"],own_profile_bytes())
             return
@@ -515,7 +636,7 @@ def owner_token(p):
 if __name__=="__main__":
     try:main()
     except BaseException as exc:
-        reason=str(exc) if isinstance(exc,Refused) else type(exc).__name__
+        reason=str(exc) if type(exc).__name__=="Refused" else type(exc).__name__
         if not re.fullmatch("[A-Z0-9_]{1,128}",reason):reason=type(exc).__name__
         print("KMJ_CANDIDATE_RESUME=BLOCKED_"+reason,flush=True)
         sys.exit(2)
