@@ -1,0 +1,87 @@
+"""Offline tests: exact private restart authorization, not host activation."""
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+def load(name):
+    spec=importlib.util.spec_from_file_location(name.replace("-","_"),Path(__file__).with_name(name+".py"))
+    m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
+
+admission=load("elite-staging-admission")
+
+def canonical(d):
+    return (json.dumps(d,sort_keys=True,separators=(",",":"))+"\n").encode()
+
+class DurableStartGrantTests(unittest.TestCase):
+    def setUp(self):
+        self.now=2000000
+        self.expected={"schema":1,"scope":"ELITE_PRIVATE_REAL_DOMAIN_DURABLE_START_ONLY",
+            "host":"KMJ-elite","source_sha":"052c22c7e25eb66057a0c99593dc7804e4aadf2a",
+            "binary_sha256":"dba2b19755befab74ac06ff40c9930f1bde2b30bc3a2e4f0958c45cab8c82b33",
+            "profile_sha256":"1"*64,"config_sha256":"2"*64,"accounts_sha256":"3"*64,
+            "bootstrap_evidence_sha256":"4"*64,"qualification_evidence_sha256":"5"*64,
+            "original_policy_sha256":"6"*64,"base_unit_sha256":"7"*64,
+            "startup_dropin_sha256":"8"*64,"guard_sha256":"9"*64,
+            "restore_witness_sha256":"a"*64,"owner_public_key_sha256":"b"*64,
+            "database":"kmj_mail_engine_production","pgport":55433,
+            "loopback_ports":[3527,3993,38443]}
+        self.grant=dict(self.expected,issued_at=self.now-86400,not_after=self.now+2592000)
+        self.module=Path(__file__).with_name("elite-private-production-durable.py")
+
+    def impl(self):
+        self.assertTrue(self.module.is_file(),"durable startup grant implementation missing")
+        return load("elite-private-production-durable")
+
+    def test_valid_grant_issues_only_original_one_hour_private_policy(self):
+        m=self.impl()
+        result=m.start_policy(canonical(self.grant),self.expected,self.now)
+        self.assertEqual(result,{"scope":"REVIEWED_PRIVATE_REAL_DOMAIN_CANDIDATE_ONLY",
+            "source_sha":"052c22c7e25eb66057a0c99593dc7804e4aadf2a",
+            "binary_sha256":"dba2b19755befab74ac06ff40c9930f1bde2b30bc3a2e4f0958c45cab8c82b33",
+            "profile_sha256":"1"*64,"config_sha256":"2"*64,
+            "bootstrap_evidence_sha256":"4"*64,
+            "issued_at":2000000,"expires_at":2003600})
+
+    def test_changed_identity_scope_and_expiry_refused(self):
+        m=self.impl()
+        for fields in (
+            {"scope":"PUBLIC_PRODUCTION"},{"host":"wrong"},
+            {"schema":True},{"pgport":55434},{"loopback_ports":[25,993,443]},
+            {"source_sha":"0"*40},{"config_sha256":"0"*64},
+            {"accounts_sha256":"0"*64},{"bootstrap_evidence_sha256":"0"*64},
+            {"qualification_evidence_sha256":"0"*64},{"original_policy_sha256":"0"*64},
+            {"owner_public_key_sha256":"0"*64},{"guard_sha256":"0"*64},
+            {"startup_dropin_sha256":"0"*64},{"restore_witness_sha256":"0"*64},
+            {"issued_at":self.now+1},{"not_after":self.now},
+            {"not_after":self.now+3599},{"not_after":self.grant["issued_at"]+90*86400+1},
+            {"issued_at":True},{"extra":True}):
+            with self.subTest(fields=fields):
+                with self.assertRaises(m.Refused):
+                    m.start_policy(canonical(dict(self.grant,**fields)),self.expected,self.now)
+        with self.assertRaises(m.Refused):
+            m.start_policy(b'{"schema":1,"schema":1}',self.expected,self.now)
+
+    def test_signature_checks_real_owner_ed25519_and_tamper(self):
+        m=self.impl()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);key=root/"key";pub=root/"pub";raw=root/"grant";sig=root/"sig"
+            def openssl(*args):
+                subprocess.run(["openssl",*args],check=True,capture_output=True)
+            openssl("genpkey","-algorithm","ED25519","-out",str(key))
+            openssl("pkey","-in",str(key),"-pubout","-out",str(pub))
+            import hashlib
+            expected=dict(self.expected,owner_public_key_sha256=hashlib.sha256(pub.read_bytes()).hexdigest())
+            grant=dict(self.grant,owner_public_key_sha256=expected["owner_public_key_sha256"])
+            raw.write_bytes(canonical(grant))
+            openssl("pkeyutl","-sign","-rawin","-inkey",str(key),"-in",str(raw),"-out",str(sig))
+            def validate():
+                with pub.open("rb") as k,raw.open("rb") as d,sig.open("rb") as s:
+                    return m.verify_signed_start_policy(admission,k,d,s,expected,self.now)
+            self.assertEqual(validate()["expires_at"],2003600)
+            raw.write_bytes(canonical(dict(grant,not_after=self.now+2600000)))
+            with self.assertRaises(admission.Refused):validate()
+
+if __name__=="__main__":unittest.main()
