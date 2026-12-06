@@ -160,4 +160,53 @@ class PublicCutoverTests(unittest.TestCase):
         got=c.review_report(pack(r))
         self.assertNotEqual(got["public_mail_handoff"],"BLOCKED")
         self.assertEqual(got["old_mail_retirement"],"BLOCKED")
+    def test_single_authority_application_switch_is_required_before_handoff(self):
+        r=report()
+        r["new_candidate_state"]="private_qualified"
+        r["reported_checks"]={k:True for k in c.REQUIRED}
+        for name in ("platform_native_transport_and_mailbox_mapping_privately_qualified",
+                     "legacy_dispatch_workers_and_retry_records_inventoried",
+                     "reviewed_atomic_platform_authority_switch_and_rollback_plan",
+                     "legacy_history_and_quarantine_preservation_plan_verified"):
+            current=dict(r["reported_checks"],**{name:False})
+            got=c.review_report(pack(dict(r,reported_checks=current)))
+            self.assertEqual(got["private_candidate_handoff"],"BLOCKED")
+            self.assertIn(name,got["missing_cutover_checks"])
+
+    def test_public_smtp_success_alone_cannot_retire_old_application_transport(self):
+        r=report()
+        r.update(phase="post_cutover",current_smtp_port25="kmj-frontend",
+                 new_candidate_state="public_qualified")
+        r["reported_checks"]={k:True for k in c.REQUIRED}
+        r["retirement_checks"]={k:True for k in c.RETIRE}
+        for name in ("platform_native_engine_only_submission_and_delivery_verified",
+                     "platform_owner_staff_native_mailbox_mapping_verified",
+                     "legacy_platform_dispatch_and_smtp_brevo_fallback_fenced",
+                     "old_transport_no_longer_accepts_or_sends_mail"):
+            got=c.review_report(pack(dict(r,reported_checks=dict(r["reported_checks"],**{name:False}))))
+            self.assertEqual(got["public_mail_handoff"],"BLOCKED")
+            self.assertEqual(got["old_mail_retirement"],"BLOCKED")
+            self.assertIn(name,got["missing_post_cutover_checks"])
+
+    def test_retirement_requires_disabled_autostart_and_preserved_history(self):
+        r=report()
+        r.update(phase="post_cutover",current_smtp_port25="kmj-frontend",
+                 new_candidate_state="public_qualified")
+        r["reported_checks"]={k:True for k in c.REQUIRED}
+        r["retirement_checks"]={k:True for k in c.RETIRE}
+        for name in ("legacy_transport_autostart_and_old_dispatch_workers_disabled",
+                     "legacy_history_readonly_and_original_backups_preserved",
+                     "no_old_transport_listener_or_scheduled_retry_remaining",
+                     "sole_native_authority_reverified_after_legacy_disable"):
+            got=c.review_report(pack(dict(r,retirement_checks=dict(r["retirement_checks"],**{name:False}))))
+            self.assertEqual(got["old_mail_retirement"],"BLOCKED")
+        got=c.review_report(pack(r))
+        for key in ("authority_to_disable_legacy_workers","authority_to_uninstall_legacy_packages",
+                    "authority_to_change_platform_transport","authority_to_delete_legacy_mail_or_backups"):
+            self.assertIs(got[key],False)
+
+    def test_old_v2_reports_do_not_implicitly_admit_new_authority_boundary(self):
+        with self.assertRaisesRegex(c.Refused,"REPORT_IDENTITY"):
+            c.review_report(pack(dict(report(),schema="KMJ_MAIL_PUBLIC_REPLACEMENT_V2")))
+
 if __name__=="__main__":unittest.main()

@@ -18,7 +18,7 @@ import sys
 
 DOMAIN="kmjtechno.com"
 HOST="mail.kmjtechno.com"
-SCHEMA="KMJ_MAIL_PUBLIC_REPLACEMENT_V2"
+SCHEMA="KMJ_MAIL_PUBLIC_REPLACEMENT_V3"
 # Preconditions can be proven before the public listener is switched.
 # Final public delivery cannot be proven until AFTER switch; requiring it
 # beforehand deadlocks activation. An authorized inbound outage is supported,
@@ -51,6 +51,11 @@ PRE_REQUIRED={
     "exact_previous_mail_config_rollback_verified",
     "owner_release_approval_exact_artifact",
     "approved_handoff_makes_production_cert_available",
+    # One application authority as well as one public SMTP listener.
+    "platform_native_transport_and_mailbox_mapping_privately_qualified",
+    "legacy_dispatch_workers_and_retry_records_inventoried",
+    "reviewed_atomic_platform_authority_switch_and_rollback_plan",
+    "legacy_history_and_quarantine_preservation_plan_verified",
 }
 # Only provable after the FINAL target owns public port25 and mail is
 # received from outside the ELITE host, not a synthetic loopback session.
@@ -69,6 +74,10 @@ POST_REQUIRED={
     "oversize_and_malicious_mime_rejected_or_quarantined",
     "post_cutover_queue_reconciled",
     "post_cutover_rollback_path_still_available",
+    "platform_native_engine_only_submission_and_delivery_verified",
+    "platform_owner_staff_native_mailbox_mapping_verified",
+    "legacy_platform_dispatch_and_smtp_brevo_fallback_fenced",
+    "old_transport_no_longer_accepts_or_sends_mail",
 }
 REQUIRED=PRE_REQUIRED|POST_REQUIRED
 RETIRE={
@@ -78,6 +87,10 @@ RETIRE={
     "old_queue_final_drain_confirmed",
     "rollback_artifacts_retained_offsite",
     "owner_retirement_approval_exact_release",
+    "legacy_transport_autostart_and_old_dispatch_workers_disabled",
+    "legacy_history_readonly_and_original_backups_preserved",
+    "no_old_transport_listener_or_scheduled_retry_remaining",
+    "sole_native_authority_reverified_after_legacy_disable",
 }
 class Refused(ValueError):
     pass
@@ -177,6 +190,9 @@ def review_report(raw):
         "authority_to_stop_opendkim":False,
         "authority_to_modify_mx_or_spf":False,
         "authority_to_delete_legacy_mail_or_backups":False,
+        "authority_to_disable_legacy_workers":False,
+        "authority_to_uninstall_legacy_packages":False,
+        "authority_to_change_platform_transport":False,
         "requires_separate_owner_review_and_root_attestation":True,
     }
 
