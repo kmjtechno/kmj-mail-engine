@@ -51,7 +51,7 @@ restart any existing service or cut over. Actual owner run and readback required
 ## Exact-reviewed grant and guard installer
 
 The new elite-private-durable-install.py must be independently reviewed and
-merged as PR #41, all checks green. Download the exact pinned installer into a
+merged as unified PR #44, all checks green. Download the exact pinned installer into a
 new root:root 0600 /run/kmj-mail-durable-install-<random>.py. Run
 --prepare-grant FULL_REVIEWED_HEAD only after actual restore preparation passes.
 It verifies the independently reviewed source and root-owned evidence, stages

@@ -3,7 +3,7 @@
 Source-only installation contract for the independent health timer (not a new
 mail transport, restart authorization, or a production release).
 
-- After PR #42 is merged to main, independently approved on the exact head by
+- After unified PR #44 is merged to main, independently approved on the exact head by
   nskmedia, and every exact-head check succeeds, obtain the reviewed
   elite-private-health-install.py from that exact head. Verify its SHA-256
   independently before executing; install the downloaded bytes at a new

@@ -79,4 +79,18 @@ class DurableInstallTests(unittest.TestCase):
             inspect.assert_called_once_with("core",b"guard",b"drop")
             old.assert_not_called()
 
+    def test_unified_release_requires_all_component_checks(self):
+        self.assertEqual(m.PR,44)
+        providers={name:"github-actions" for name in m.UNIFIED_CHECKS}
+        providers["Trivy"]="github-advanced-security"
+        m.verify_unified_checks(providers)
+        for name in providers:
+            changed=dict(providers)
+            del changed[name]
+            with self.assertRaisesRegex(m.Refused,"UNIFIED_RELEASE_CHECKS_REQUIRED"):
+                m.verify_unified_checks(changed)
+            changed=dict(providers,**{name:"untrusted"})
+            with self.assertRaisesRegex(m.Refused,"UNIFIED_RELEASE_CHECKS_REQUIRED"):
+                m.verify_unified_checks(changed)
+
 if __name__=="__main__":unittest.main()

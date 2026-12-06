@@ -20,7 +20,7 @@ import types
 from urllib.request import Request,urlopen
 
 REPO="kmjtechno/kmj-mail-engine"
-PR=41
+PR=44
 NAME="elite-private-durable-install.py"
 CORE="elite-private-production-durable.py"
 DROP="elite-private-durable-start.conf.example"
@@ -66,6 +66,14 @@ def module(name,raw,path):
     exec(compile(raw,str(path),"exec"),m.__dict__)
     return m
 
+UNIFIED_CHECKS=frozenset(("private-health","legacy-migration-contract",
+                          "public-mail-cutover-policy"))
+def verify_unified_checks(providers):
+    need(type(providers) is dict and
+         all(providers.get(name)=="github-actions" for name in UNIFIED_CHECKS) and
+         providers.get("Trivy")=="github-advanced-security",
+         "UNIFIED_RELEASE_CHECKS_REQUIRED")
+
 def reviewed_sources(head,own):
     review=fetch(REVIEW_HEAD,REVIEW_NAME)
     need(sha(review)==REVIEW_SHA,"DURABLE_INSTALL_REVIEW_PIN")
@@ -73,6 +81,7 @@ def reviewed_sources(head,own):
     receipt=helper.verify_merged_approval(PR,head)
     need(receipt["pr"]==PR and receipt["head"]==head and
          receipt["reviewer"]=="nskmedia","DURABLE_INSTALL_REVIEW_REQUIRED")
+    verify_unified_checks(receipt["check_providers"])
     need(fetch(head,NAME)==own,"DURABLE_INSTALL_SELF_NOT_REVIEWED")
     guard=fetch(head,CORE);dropin=fetch(head,DROP)
     c=module("kmj_durable",guard,CORE)

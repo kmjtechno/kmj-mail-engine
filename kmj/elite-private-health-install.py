@@ -17,7 +17,7 @@ import types
 from urllib.request import Request, urlopen
 
 REPO="kmjtechno/kmj-mail-engine"
-PR=42
+PR=44
 HELPER_HEAD="c54b48709b7e43636a9365a312a8d9c489d6a266"
 HELPER_SHA="956448ceb58320794384772d1e0fb284691ca3246d2d88e7444a4551bc5ca895"
 NAME="elite-private-health-install.py"
@@ -69,6 +69,14 @@ def fetch(head,name):
     need(0<len(raw)<=LIMIT,"HEALTH_INSTALL_SOURCE_SIZE")
     return raw
 
+UNIFIED_CHECKS=frozenset(("private-health","legacy-migration-contract",
+                          "public-mail-cutover-policy"))
+def verify_unified_checks(providers):
+    need(type(providers) is dict and
+         all(providers.get(name)=="github-actions" for name in UNIFIED_CHECKS) and
+         providers.get("Trivy")=="github-advanced-security",
+         "UNIFIED_RELEASE_CHECKS_REQUIRED")
+
 def review(head,own):
     trusted=fetch(HELPER_HEAD,"elite-private-bootstrap-resume.py")
     need(sha(trusted)==HELPER_SHA,"HEALTH_INSTALL_REVIEW_HELPER_PIN")
@@ -79,6 +87,7 @@ def review(head,own):
     need(result["pr"]==PR and result["head"]==head and result["reviewer"]=="nskmedia"
          and result["check_providers"].get("private-health")=="github-actions",
          "HEALTH_INSTALL_EXACT_REVIEW_REQUIRED")
+    verify_unified_checks(result["check_providers"])
     need(fetch(head,NAME)==own,"HEALTH_INSTALL_SELF_NOT_REVIEWED")
     return result
 
