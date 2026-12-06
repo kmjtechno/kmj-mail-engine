@@ -1,5 +1,9 @@
 """Synthetic health readback regression tests. No real host is inspected."""
 import importlib.util
+import json
+import os
+import stat
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -91,5 +95,62 @@ class HealthTests(unittest.TestCase):
         with patch.object(m,"run_readonly") as cmd:
             with self.assertRaisesRegex(m.Refused,"HEALTH_UNIT_SCOPE"):m.unit("unrelated.service")
             cmd.assert_not_called()
+
+    def test_receipt_is_redacted_and_never_claims_production(self):
+        report={"status":"PRIVATE_PROCESS_LISTENERS_VERIFIED","source_sha":m.SOURCE,
+                "binary_sha256":m.BINARY,"candidate_pid":123,
+                "private_tcp_ports":sorted(m.PRIVATE_PORTS),"database_tcp_port":m.PGPORT,
+                "credential":"must-never-appear","production_ready":True}
+        good=m.receipt(report,1000)
+        self.assertEqual(good["status"],"verified")
+        self.assertEqual(good["candidate_pid"],123)
+        self.assertEqual(good["observed_at_epoch"],1000)
+        self.assertNotIn("credential",good)
+        self.assertIs(good["production_ready"],False)
+        blocked=m.receipt(None,1001)
+        self.assertEqual(blocked["status"],"blocked")
+        self.assertIsNone(blocked["candidate_pid"])
+        self.assertEqual(blocked["private_tcp_ports"],[])
+        self.assertIsNone(blocked["database_tcp_port"])
+        with self.assertRaises(m.Refused):
+            m.receipt(dict(report,binary_sha256="0"*64),1000)
+
+    def test_receipt_atomic_new_file_and_symlink_denial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                document=m.receipt(None,1000)
+                m.write_receipt_at(fd,document)
+                path=Path(directory)/m.RECEIPT_NAME
+                self.assertEqual(json.loads(path.read_bytes()),document)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o644)
+                self.assertEqual([p.name for p in Path(directory).iterdir()],[m.RECEIPT_NAME])
+                path.unlink()
+                target=Path(directory)/"untouched"
+                target.write_text("original")
+                path.symlink_to(target)
+                with self.assertRaisesRegex(m.Refused,"HEALTH_RECEIPT_DESTINATION"):
+                    m.write_receipt_at(fd,document)
+                self.assertTrue(path.is_symlink())
+                self.assertEqual(target.read_text(),"original")
+            finally:os.close(fd)
+
+    def test_failed_probe_publishes_blocked_only_when_authorized(self):
+        with patch.object(m.sys,"argv",["health.py","--publish-receipt"]), \
+             patch.object(m.os,"getuid",return_value=0), \
+             patch.object(m.os,"geteuid",return_value=0), \
+             patch.object(m.socket,"gethostname",return_value="KMJ-elite"), \
+             patch.object(m,"collect",side_effect=m.Refused("HEALTH_RUNNING_UNIT_REQUIRED")), \
+             patch.object(m.time,"time",return_value=1234), \
+             patch.object(m,"publish_receipt") as publish, \
+             patch("builtins.print"):
+            self.assertEqual(m.main(),2)
+            publish.assert_called_once_with(m.receipt(None,1234))
+        with patch.object(m.sys,"argv",["health.py","--publish-receipt"]), \
+             patch.object(m.os,"getuid",return_value=1001), \
+             patch.object(m,"publish_receipt") as publish, \
+             patch("builtins.print"):
+            self.assertEqual(m.main(),2)
+            publish.assert_not_called()
 
 if __name__=="__main__":unittest.main()
