@@ -288,6 +288,73 @@ class StagingRenewalTests(unittest.TestCase):
                                    dict(self.original,issued_at=issued,expires_at=expiry),now)
         self.assertEqual(m.strict(m.validate_renewal(adm,"a"*40,self.original,
              dict(self.original,issued_at=201,expires_at=86601),202))["issued_at"],201)
+    def test_real_ed25519_renewal_and_tamper_refusal(self):
+        import subprocess
+        import tempfile
+        import hashlib
+        ap=Path(__file__).with_name("elite-staging-admission.py")
+        asp=importlib.util.spec_from_file_location("real_renewal_admission",ap)
+        adm=importlib.util.module_from_spec(asp)
+        asp.loader.exec_module(adm)
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            key=base/"owner-ed25519.key"
+            pub=base/"owner-ed25519.pub"
+            subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(key)],
+                           check=True,capture_output=True)
+            key.chmod(0o600)
+            subprocess.run(["openssl","pkey","-in",str(key),"-pubout","-out",str(pub)],
+                           check=True,capture_output=True)
+            original=dict(self.original,binary_sha256=hashlib.sha256(b"fixture").hexdigest(),
+                          binary_bytes=7)
+            raw=m.renewal_bytes(original)
+            c=base/"candidate"
+            c.mkdir()
+            (c/"manifest.json").write_bytes(raw)
+            (c/"kmj-mail-engine").write_bytes(b"fixture")
+            subprocess.run(["openssl","pkeyutl","-sign","-rawin","-inkey",str(key),
+                            "-in",str(c/"manifest.json"),"-out",str(c/"manifest.sig")],
+                           check=True,capture_output=True)
+            old_sig=(c/"manifest.sig").read_bytes()
+            p=SimpleNamespace(ETC=base,SOURCE=original["source_sha"],
+                 BINARY_SHA=original["binary_sha256"],BINARY_BYTES=7)
+            installer=SimpleNamespace(CANDIDATE=c,MANIFEST=m.sha(raw),SOURCE=p.SOURCE,
+                 LOCK=original["cargo_lock_sha256"],CI=original["ci_run_id"],
+                 load_admission=lambda:adm)
+            def fixture_write(path,data,mode):
+                self.assertFalse(path.exists())
+                path.write_bytes(data)
+                path.chmod(mode)
+            p.write=fixture_write
+            # Synthetic test fixture only. Real OpenSSL and exact signature bytes;
+            # mock host identity and trusted file ownership (CI is not root).
+            with patch.object(adm,"KEY",pub),patch.object(adm,"trusted_file",
+                    side_effect=lambda path,maximum:open(path,"rb")),\
+                 patch.object(m,"trusted_root",side_effect=lambda path,*args:path.read_bytes()),\
+                 patch.object(m,"prove_original_review"),patch.object(m,"verify_file"),\
+                 patch.object(m.os,"getuid",return_value=0),\
+                 patch.object(m.os,"geteuid",return_value=0),\
+                 patch.object(m.socket,"gethostname",return_value="KMJ-elite"),\
+                 patch.object(m.time,"time",return_value=201):
+                m.renew_staging_admission(p,installer,b"reviewed")
+                self.assertTrue(m.read_staging_admission(p,installer)["owner_signature_verified"])
+                receipt=m.renewal_path(p)
+                saved=m.strict(receipt.read_bytes())
+                self.assertEqual((c/"manifest.json").read_bytes(),raw)
+                self.assertEqual((c/"manifest.sig").read_bytes(),old_sig)
+                self.assertEqual((c/"kmj-mail-engine").read_bytes(),b"fixture")
+                with patch.object(m.time,"time",return_value=86601):
+                    with self.assertRaisesRegex(adm.Refused,"APPROVAL_WINDOW"):
+                        m.read_staging_admission(p,installer)
+                tampered=dict(saved,signature_hex="00"*64)
+                receipt.write_bytes(m.renewal_bytes(tampered))
+                with self.assertRaisesRegex(adm.Refused,"SIGNATURE"):
+                    m.read_staging_admission(p,installer)
+                receipt.write_bytes(m.renewal_bytes(saved))
+                (c/"kmj-mail-engine").write_bytes(b"changed")
+                with self.assertRaisesRegex(m.Refused,"ORIGINAL_STAGING_ARTIFACT_DRIFT"):
+                    m.read_staging_admission(p,installer)
+
     def test_signature_length_refused_before_file_access(self):
         with self.assertRaisesRegex(m.Refused,"RENEWAL_SIGNATURE_SIZE"):
             m.verify_renewal_signature(self.adm,b"synthetic",b"short")
