@@ -64,3 +64,14 @@ the exact guard/drop-in, verifies the unit, reloads systemd and confirms the
 same running PID. No restart or enable is performed. The new Install section
 allows a later separately qualified boot enable. Restart and reboot proof,
 actual systemd sandbox behavior, and public cutover remain explicit gates.
+
+### Read-only installed-state recovery
+
+If the first installer output is lost after daemon-reload, use the same
+reviewed installer with --inspect-installed FULL_REVIEWED_HEAD. It independently
+checks the fixed root-owned guard/drop-in, current signed grant, archive hash,
+loaded effective pre-start and non-root main commands, PostgreSQL dependency,
+actual candidate PID and loopback listeners. It does not require the old
+static/no-drop-in unit state and performs no writes. A passing readback is
+not a restart or reboot proof. Never rerun --install-signed to guess the
+state of a partially completed install.

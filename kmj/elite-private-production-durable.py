@@ -371,16 +371,14 @@ def root_directory(path,mode,gid=0):
     need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and s.st_gid==gid and
          stat.S_IMODE(s.st_mode)==mode,"DURABLE_DIRECTORY_IDENTITY")
 
-def validate_systemd_start(state,pid):
-    """Check the loaded unit identity, not just the on-disk drop-in."""
+def validate_loaded_configuration(state):
+    """Exact shared effective unit boundary for installation and startup."""
     need(type(state) is dict and state.get("LoadState")=="loaded" and
          state.get("FragmentPath")=="/etc/systemd/system/"+CANDIDATE_UNIT and
          state.get("DropInPaths")==str(DROPIN) and state.get("NeedDaemonReload")=="no" and
          state.get("User")==state.get("Group")=="kmjmailprd" and
-         state.get("UnitFileState") in ("static","disabled","enabled") and
-         state.get("ActiveState")=="activating" and state.get("SubState")=="start-pre" and
-         state.get("MainPID")=="0" and type(pid) is int and pid>1 and
-         state.get("ControlPID")==str(pid),"DURABLE_SYSTEMD_START_IDENTITY")
+         state.get("UnitFileState") in ("static","disabled","enabled"),
+         "DURABLE_SYSTEMD_CONFIGURATION")
     need(PG_UNIT in state.get("Requires","").split() and
          PG_UNIT in state.get("After","").split() and
          state.get("Restart")=="on-failure","DURABLE_SYSTEMD_DEPENDENCY")
@@ -389,14 +387,20 @@ def validate_systemd_start(state,pid):
         ("ExecStart",f"/usr/bin/python3 -I -B {PROFILE} --steady-child"),
     ):
         observed=state.get(field,"")
-        need(observed.count("{ path=")==1 and
-             observed.startswith("{ path=/usr/bin/python3 ; argv[]= "+argv+" ;") or
-             observed.count("{ path=")==1 and
-             observed.startswith("{ path=/usr/bin/python3 ; argv[]="+argv+" ;"),
+        prefixes=("{ path=/usr/bin/python3 ; argv[]= "+argv+" ;",
+                  "{ path=/usr/bin/python3 ; argv[]="+argv+" ;")
+        need(observed.count("{ path=")==1 and observed.startswith(prefixes),
              "DURABLE_SYSTEMD_EXEC_IDENTITY")
         need("ignore_errors=no" in observed,"DURABLE_SYSTEMD_IGNORE_ERRORS")
 
-def read_systemd_start(p):
+def validate_systemd_start(state,pid):
+    """Check the loaded unit identity, not just the on-disk drop-in."""
+    validate_loaded_configuration(state)
+    need(state.get("ActiveState")=="activating" and state.get("SubState")=="start-pre" and
+         state.get("MainPID")=="0" and type(pid) is int and pid>1 and
+         state.get("ControlPID")==str(pid),"DURABLE_SYSTEMD_START_IDENTITY")
+
+def read_loaded_configuration(p):
     fields=("LoadState","FragmentPath","DropInPaths","NeedDaemonReload",
             "User","Group","UnitFileState","ActiveState","SubState","MainPID",
             "ControlPID","Requires","After","Restart","ExecStartPre","ExecStart")
@@ -409,8 +413,32 @@ def read_systemd_start(p):
         need(sep and key in fields and key not in out,"DURABLE_SYSTEMD_FIELDS")
         out[key]=value
     need(set(out)==set(fields),"DURABLE_SYSTEMD_FIELDS")
+    validate_loaded_configuration(out)
+    return out
+
+def read_systemd_start(p):
+    out=read_loaded_configuration(p)
     validate_systemd_start(out,os.getpid())
     return out
+
+def verify_active_durable_candidate(p,boot,expected_pid=None):
+    """Observe loaded guard and private process, not protocol or restart proof."""
+    s=read_loaded_configuration(p)
+    need(s["ActiveState"]=="active" and s["SubState"]=="running" and
+         s["ControlPID"]=="0" and s["MainPID"].isdigit() and
+         int(s["MainPID"])>1,"DURABLE_ACTIVE_CANDIDATE")
+    pid=int(s["MainPID"])
+    need(expected_pid is None or pid==expected_pid,"DURABLE_ACTIVE_PID_CHANGED")
+    acct=pwd.getpwnam(p.USER)
+    proc=Path("/proc")/str(pid)
+    need(proc.stat().st_uid==acct.pw_uid and os.readlink(proc/"exe")==str(p.RUNTIME),
+         "DURABLE_ACTIVE_PROCESS_IDENTITY")
+    observed=[(a,owners) for a,_,owners in boot.socket_rows(boot.sockets()) if pid in owners]
+    need(len(observed)==3 and
+         {a for a,_ in observed}=={f"127.0.0.1:{port}" for port in p.PORTS.values()} and
+         all(owners=={pid} for _,owners in observed),"DURABLE_ACTIVE_LISTENERS")
+    need(read_loaded_configuration(p)==s,"DURABLE_ACTIVE_UNIT_CHANGED")
+    return pid
 
 def check_restore_archive(installer,restore_raw):
     root_directory(ARCHIVE.parent,0o700)

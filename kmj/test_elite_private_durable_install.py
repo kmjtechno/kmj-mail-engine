@@ -54,4 +54,29 @@ class DurableInstallTests(unittest.TestCase):
         p.write.assert_not_called()
         c.start_policy.assert_called_once()
 
+    def test_loaded_guard_requires_actual_runtime_readback(self):
+        c=Mock();p=Mock();boot=p.old.return_value
+        boot.show.return_value={"ActiveState":"active"}
+        c.verify_active_durable_candidate.return_value=42
+        m.validate_loaded_guard(c,p,42)
+        c.verify_active_durable_candidate.assert_called_once_with(p,boot,42)
+        boot.existing_mail.assert_called_once()
+        c.verify_active_durable_candidate.return_value=43
+        with self.assertRaisesRegex(m.Refused,"DURABLE_INSTALL_LOADED_IDENTITY"):
+            m.validate_loaded_guard(c,p,42)
+
+    def test_inspect_installed_does_not_reuse_original_static_preflight(self):
+        with patch.object(m.os,"getuid",return_value=0), \
+             patch.object(m.os,"geteuid",return_value=0), \
+             patch.object(m.socket,"gethostname",return_value="KMJ-elite"), \
+             patch.object(m.sys,"argv",["script","--inspect-installed","a"*40]), \
+             patch.object(m,"__file__","/run/kmj-mail-durable-install-test.py"), \
+             patch.object(m,"read",return_value=b"installer"), \
+             patch.object(m,"reviewed_sources",return_value=("core",b"guard",b"drop")), \
+             patch.object(m,"inspect_installed") as inspect, \
+             patch.object(m,"fixed_inputs") as old:
+            self.assertEqual(m.main(),0)
+            inspect.assert_called_once_with("core",b"guard",b"drop")
+            old.assert_not_called()
+
 if __name__=="__main__":unittest.main()

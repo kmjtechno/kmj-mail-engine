@@ -136,19 +136,58 @@ def prepare_grant(c,p,pins):
           "public_cutover":False},sort_keys=True),flush=True)
 
 def validate_loaded_guard(c,p,previous_pid):
-    # The live original process remains running. Check loaded static/disabled
-    # unit identity and exact single drop-in, without calling start/restart.
+    # A loaded single drop-in is not enough: require the actual effective
+    # pre-start, original non-root command, PG dependency and process/listeners.
     boot=p.old("elite-private-bootstrap-supervisor.py")
-    s=boot.show(c.CANDIDATE_UNIT)
-    need(s.get("LoadState")=="loaded" and s.get("FragmentPath")==str(p.STEADY_PATH)
-         and s.get("DropInPaths")==str(c.DROPIN) and s.get("NeedDaemonReload")=="no"
-         and s.get("User")==s.get("Group")==p.USER and
-         s.get("UnitFileState") in ("static","disabled") and
-         s.get("ActiveState")=="active" and s.get("SubState")=="running" and
-         s.get("MainPID")==str(previous_pid),"DURABLE_INSTALL_LOADED_IDENTITY")
+    need(c.verify_active_durable_candidate(p,boot,previous_pid)==previous_pid,
+         "DURABLE_INSTALL_LOADED_IDENTITY")
     boot.existing_mail()
     need(boot.show(boot.STEADY).get("ActiveState")=="active",
          "DURABLE_INSTALL_STAGING_DRIFT")
+
+def inspect_installed(c,guard,dropin):
+    """Read-only recovery/readback after reload, even if installer output was lost."""
+    p,profile=c.inspect_profile()
+    boot=p.old("elite-private-bootstrap-supervisor.py")
+    installer=p.old("elite-private-runtime-install.py")
+    admission=installer.load_admission()
+    c.root_directory(c.DURABLE_DIR,0o700)
+    c.root_directory(c.DROPIN.parent,0o755)
+    need({x.name for x in c.DROPIN.parent.iterdir()}=={c.DROPIN.name} and
+         read(c.GUARD,0o444)==guard and read(c.DROPIN,0o644)==dropin,
+         "DURABLE_INSTALLED_ARTIFACT_DRIFT")
+    base=read(p.STEADY_PATH,0o644,65536)
+    need(base==p.steady_unit().encode(),"DURABLE_INSTALLED_BASE_DRIFT")
+    evidence=(profile,read(p.ETC/"config.json",0o600,8192),
+         read(p.ETC/"accounts.json",0o600,16384),
+         read(p.ETC/"bootstrap-evidence.json",0o600,32768),
+         read(p.ETC/"qualification-evidence.json",0o600,32768),
+         read(c.DURABLE_DIR/"original-steady-policy.json",0o400,16384))
+    restore=read(c.DURABLE_DIR/"restore-witness.json",0o400,8192)
+    grant=read(c.DURABLE_DIR/"grant.json",0o400,8192)
+    signature=read(c.DURABLE_DIR/"grant.sig",0o400,64)
+    now=int(time.time())
+    with admission.trusted_file(admission.KEY,4096) as f:key=f.read(4097)
+    need(sha(key)==c.historical_owner_key(p,installer,now),
+         "DURABLE_INSTALLED_OWNER_KEY_DRIFT")
+    c.authorize_start_transaction(admission,evidence,key,base,dropin,guard,
+                                  restore,grant,signature,now)
+    c.check_restore_archive(installer,restore)
+    pid=c.verify_active_durable_candidate(p,boot)
+    validate_loaded_guard(c,p,pid)
+    current=p.read(p.RUNTIME.parent/"steady-policy.json",16384,0o440)
+    pins=c.original_evidence_pins(*evidence,now)
+    c.check_current_policy(p,current,pins)
+    need(read(c.DURABLE_DIR/"grant.json",0o400,8192)==grant and
+         read(c.DURABLE_DIR/"grant.sig",0o400,64)==signature,
+         "DURABLE_INSTALLED_GRANT_CHANGED")
+    print(json.dumps({"schema":"KMJ_PRIVATE_DURABLE_GUARD_READBACK_V1",
+         "candidate_pid":pid,"guard_sha256":sha(guard),"dropin_sha256":sha(dropin),
+         "signed_grant_verified":True,"effective_unit_verified":True,
+         "private_process_listeners_verified":True,
+         "current_policy_is_original":sha(current)==pins["original_policy_sha256"],
+         "restart_verified":False,"boot_verified":False,"public_cutover":False,
+         "host_mutation":False},sort_keys=True),flush=True)
 
 def install_signed(c,guard,dropin,inputs):
     p,admission,proof,pins,evidence,key,base,restore=inputs
@@ -188,13 +227,16 @@ def install_signed(c,guard,dropin,inputs):
 
 def main():
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
-         and len(sys.argv)==3 and sys.argv[1] in ("--prepare-grant","--install-signed")
+         and len(sys.argv)==3 and sys.argv[1] in ("--prepare-grant","--install-signed","--inspect-installed")
          and re.fullmatch("[a-f0-9]{40}",sys.argv[2]),"DURABLE_INSTALL_OWNER_SCOPE")
     own=Path(__file__)
     need(own.parent==Path("/run") and
          re.fullmatch("kmj-mail-durable-install-[A-Za-z0-9]+[.]py",own.name),
          "DURABLE_INSTALL_PINNED_RUN_FILE")
     c,guard,dropin=reviewed_sources(sys.argv[2],read(own,0o600))
+    if sys.argv[1]=="--inspect-installed":
+        inspect_installed(c,guard,dropin)
+        return 0
     inputs=fixed_inputs(c,guard,dropin)
     if sys.argv[1]=="--prepare-grant":prepare_grant(c,inputs[0],inputs[3])
     else:install_signed(c,guard,dropin,inputs)
