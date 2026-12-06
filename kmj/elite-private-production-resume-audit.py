@@ -307,6 +307,43 @@ def inventory(p,raw_profile,boot,install):
           flush=True)
     return {"profile":p,"boot":boot,"config":cfg,"accounts":accounts,
             "review":proof,"policy":rec,"policy_remaining":remaining}
+# Native Stalwart Id::singleton() wire ID. Pinned runtime 052c22c7:
+# crates/types/src/id.rs uses STALWART base32 for 20080258862541;
+# crates/jmap/src/registry/get.rs returns defaults only for an explicit
+# singleton ID when no persisted row exists. set.rs implements native
+# update of the same singleton (including insert on revision zero).
+SINGLETON_ID="singleton"
+SINGLETON_OBJECTS=frozenset(("MtaStageRcpt","SystemSettings"))
+
+def singleton_registry_call(call,kind,op,args):
+    """Resolve effective native singleton, never manufacture missing rows.
+
+    Enumerate persisted IDs first, refuse foreign/duplicate objects, and
+    ask the same authenticated peer for the canonical ID only if absent.
+    Preserve the original reviewed provision function and every SET
+    payload. Its explicit-ID readbacks and fail-closed policy checks stay
+    mandatory. This adapter grants no additional registry method.
+    """
+    result=call(kind,op,args)
+    if kind not in SINGLETON_OBJECTS or op!="get" or "ids" in args:
+        return result
+    need(type(result) is dict and not result.get("notFound") and
+         type(result.get("list")) is list,"REGISTRY_SINGLETON_LIST")
+    rows=result["list"]
+    need(len(rows)<=1 and all(type(r) is dict and r.get("id")==SINGLETON_ID
+                             for r in rows),"REGISTRY_SINGLETON_DRIFT")
+    if rows:
+        return result
+    # Missing persisted row is not proof. The real native API must
+    # return exactly one effective object with the canonical wire ID.
+    result=call(kind,"get",dict(args,ids=[SINGLETON_ID]))
+    need(type(result) is dict and not result.get("notFound") and
+         type(result.get("list")) is list and len(result["list"])==1 and
+         type(result["list"][0]) is dict and
+         result["list"][0].get("id")==SINGLETON_ID,
+         "REGISTRY_EFFECTIVE_SINGLETON_UNVERIFIED")
+    return result
+
 def classify_registry(p,observed):
     """Pure strict categorical decision; only complete clean baseline is eligible."""
     expected={"Domain","Account","Certificate","NetworkListener","MtaStageRcpt","SystemSettings"}
@@ -323,8 +360,8 @@ def classify_registry(p,observed):
     names={x.get("name") for x in accounts}
     need(len(names)==len(accounts) and names<={"admin",*p.ACCOUNTS} and "admin" in names,
          "UNEXPECTED_ACCOUNT_OWNER")
-    need(len(observed["MtaStageRcpt"])==1 and len(observed["SystemSettings"])==1,
-         "REGISTRY_SINGLETON_DRIFT")
+    need(all(len(observed[k])==1 and observed[k][0]["id"]==SINGLETON_ID
+             for k in SINGLETON_OBJECTS),"REGISTRY_SINGLETON_DRIFT")
     # Readback classification is intentionally conservative. Existing
     # production-owned mail and nonempty registry contents are never changed.
     clean=(len(accounts)==1 and not observed["Certificate"] and
@@ -341,7 +378,8 @@ def classify_registry(p,observed):
 def get_registry(p,boot,admin):
     pid=p.start_recovery(boot)
     try:
-        call=lambda kind,props:p.registry(boot,pid,admin,kind,"get",{"properties":props})
+        native=lambda kind,op,args:p.registry(boot,pid,admin,kind,op,args)
+        call=lambda kind,props:singleton_registry_call(native,kind,"get",{"properties":props})
         objects={
             "Domain":["id","name"],
             "Account":["id","name"],
@@ -417,7 +455,8 @@ def resume_clean_candidate(p,boot,state,original_profile_bytes):
     ids=None
     try:
         token=owner_token(p)
-        call=lambda kind,op,args:p.registry(boot,pid,token,kind,op,args)
+        native=lambda kind,op,args:p.registry(boot,pid,token,kind,op,args)
+        call=lambda kind,op,args:singleton_registry_call(native,kind,op,args)
         objects={
             "Domain":["id","name"],
             "Account":["id","name"],
