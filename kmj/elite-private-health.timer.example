@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh KMJ Mail Engine private runtime evidence
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+Unit=kmj-mail-engine-private-health.service
+
+[Install]
+WantedBy=timers.target

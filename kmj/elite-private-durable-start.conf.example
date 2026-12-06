@@ -1,0 +1,16 @@
+[Unit]
+Requires=postgresql@16-kmjmailprd.service
+After=postgresql@16-kmjmailprd.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+# Fixed, independently reviewed root pre-start guard only. The original
+# non-root ExecStart, capability and network restrictions remain unchanged.
+ExecStartPre=+/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-private-production-durable.py --authorize-systemd-start
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=180s
+
+[Install]
+WantedBy=multi-user.target
