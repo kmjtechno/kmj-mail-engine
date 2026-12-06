@@ -7,6 +7,7 @@ from fixed trusted paths and use verify_signed_start_policy, never accept
 expected pins from an unsigned caller-supplied document.
 """
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -167,6 +168,80 @@ def verify_signed_start_policy(admission,key,raw,signature,expected,now):
             stream.write(data);stream.flush();stream.seek(0)
         admission.verify_signature(pk,doc,sig)
     return policy
+
+
+RESTORE_SCOPE="ACTUAL_ISOLATED_PRIVATE_CANDIDATE_PG_RESTORE"
+RESTORE_FIELDS=frozenset(("schema","scope","host","source_sha","database",
+    "postgres_major","archive_sha256","qualification_evidence_sha256",
+    "source_public_tables","restored_public_tables","archive_checksum_verified",
+    "isolated_restore_verified","verified_at_epoch"))
+
+def restore_witness_pin(raw,qualification_pin,now):
+    """Validate a future owner-verified durable restore record's exact shape.
+
+    This validates a signed-grant-bound record, NOT a database restore itself.
+    The host installer must collect the record from an actual independently
+    verified restore and verify the archive identity; it must not fabricate
+    one from a successful test run or from the older PR description.
+    """
+    obj=strict(raw)
+    need(type(obj) is dict and set(obj)==RESTORE_FIELDS,
+         "DURABLE_RESTORE_WITNESS_FIELDS")
+    need(type(obj["schema"]) is int and obj["schema"]==1 and
+         obj["scope"]==RESTORE_SCOPE and obj["host"]==FIXED["host"] and
+         obj["source_sha"]==SOURCE and obj["database"]==FIXED["database"] and
+         type(obj["postgres_major"]) is int and obj["postgres_major"]==16 and
+         type(obj["source_public_tables"]) is int and obj["source_public_tables"]==29 and
+         type(obj["restored_public_tables"]) is int and obj["restored_public_tables"]==29 and
+         obj["archive_checksum_verified"] is True and obj["isolated_restore_verified"] is True,
+         "DURABLE_RESTORE_WITNESS_SCOPE")
+    need(type(obj["archive_sha256"]) is str and
+         re.fullmatch("[a-f0-9]{64}",obj["archive_sha256"]) and
+         type(qualification_pin) is str and re.fullmatch("[a-f0-9]{64}",qualification_pin) and
+         obj["qualification_evidence_sha256"]==qualification_pin and
+         type(now) is int and type(obj["verified_at_epoch"]) is int and
+         0<obj["verified_at_epoch"]<=now,
+         "DURABLE_RESTORE_WITNESS_IDENTITY")
+    return hashlib.sha256(raw).hexdigest()
+
+def observed_start_pins(evidence,key_bytes,base_unit,dropin,guard,restore,now):
+    """Derive the complete grant pins from observed bytes, not a caller JSON map.
+
+    The future root guard must independently verify trust/ownership of each
+    fixed path, effective systemd identity, archive evidence and PG availability.
+    This pure helper is not a host installer and cannot start any service.
+    """
+    pins=original_evidence_pins(*evidence,now)
+    for name,raw,limit in (
+        ("owner_public_key_sha256",key_bytes,4096),
+        ("base_unit_sha256",base_unit,65536),
+        ("startup_dropin_sha256",dropin,65536),
+        ("guard_sha256",guard,262144),
+    ):
+        need(type(raw) is bytes and 0<len(raw)<=limit,"DURABLE_START_PIN_BYTES")
+        pins[name]=hashlib.sha256(raw).hexdigest()
+    pins["restore_witness_sha256"]=restore_witness_pin(
+        restore,pins["qualification_evidence_sha256"],now)
+    # A restore proof must have been recorded after the bound qualification.
+    need(strict(restore)["verified_at_epoch"]>=strict(evidence[4],32768)["issued_at"],
+         "DURABLE_RESTORE_BEFORE_QUALIFICATION")
+    return dict(FIXED,**pins)
+
+def authorize_start_transaction(admission,evidence,key_bytes,base_unit,dropin,guard,
+                                restore,grant_bytes,signature_bytes,now):
+    """Always require a fresh verification of the current signed durable grant.
+
+    A previous one-hour policy is deliberately NOT an input. Removing the
+    grant/signature, expiration, unit drift, restore drift, or a changed key
+    must block any attempted new startup. The returned policy may only be
+    published by a reviewed root guard after all host-side checks.
+    """
+    need(type(grant_bytes) is bytes and 0<len(grant_bytes)<=8192 and
+         type(signature_bytes) is bytes and len(signature_bytes)==64,
+         "DURABLE_CURRENT_GRANT_REQUIRED")
+    expected=observed_start_pins(evidence,key_bytes,base_unit,dropin,guard,restore,now)
+    return verify_signed_start_policy(admission,io.BytesIO(key_bytes),
+        io.BytesIO(grant_bytes),io.BytesIO(signature_bytes),expected,now)
 
 PROFILE=Path("/usr/local/libexec/kmj-mail-engine/elite-private-production-candidate.py")
 PROFILE_PIN="28980016c708769c0874cc05ebbd0cc6360c8a493567632ba834af2d4a07ee39"

@@ -160,4 +160,71 @@ class DurableStartGrantTests(unittest.TestCase):
             self.assertEqual(m.main(),2)
             inspect.assert_not_called()
 
+    def test_current_grant_required_for_each_start_and_restore_bound(self):
+        import hashlib
+        m=self.impl()
+        evidence=self.evidence(m)
+        witness={"schema":1,"scope":m.RESTORE_SCOPE,"host":"KMJ-elite",
+                 "source_sha":m.SOURCE,"database":m.FIXED["database"],
+                 "postgres_major":16,"archive_sha256":"e"*64,
+                 "qualification_evidence_sha256":hashlib.sha256(evidence[4]).hexdigest(),
+                 "source_public_tables":29,"restored_public_tables":29,
+                 "archive_checksum_verified":True,"isolated_restore_verified":True,
+                 "verified_at_epoch":self.now-100}
+        restore=canonical(witness)
+        base=b"original unit";dropin=b"reviewed exact dropin";guard=b"reviewed exact guard"
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);key=root/"key";pub=root/"pub";doc=root/"grant";sig=root/"sig"
+            def openssl(*args):
+                subprocess.run(["openssl",*args],check=True,capture_output=True)
+            openssl("genpkey","-algorithm","ED25519","-out",str(key))
+            openssl("pkey","-in",str(key),"-pubout","-out",str(pub))
+            key_bytes=pub.read_bytes()
+            observed=m.observed_start_pins(evidence,key_bytes,base,dropin,guard,restore,self.now)
+            grant=canonical(dict(observed,issued_at=self.now-200,not_after=self.now+9000))
+            doc.write_bytes(grant)
+            openssl("pkeyutl","-sign","-rawin","-inkey",str(key),"-in",str(doc),"-out",str(sig))
+            signature=sig.read_bytes()
+            def start(g=grant,s=signature,r=restore,b=base,d=dropin,h=guard,k=key_bytes,
+                      now=self.now):
+                return m.authorize_start_transaction(admission,evidence,k,b,d,h,r,g,s,now)
+            first=start()
+            self.assertEqual(first["expires_at"],self.now+3600)
+            self.assertEqual(start(now=self.now+1)["issued_at"],self.now+1)
+            # The previous policy is still valid here, but revocation blocks.
+            for kwargs in ({"g":b""},{"s":b""},{"g":None},{"s":None},
+                           {"b":b"changed unit"},{"d":b"changed dropin"},
+                           {"h":b"changed guard"},{"k":b"changed key"},
+                           {"r":b""},{"now":self.now+5401},
+                           {"r":canonical(dict(witness,archive_sha256="f"*64))}):
+                with self.subTest(kwargs=list(kwargs)):
+                    with self.assertRaises(m.Refused):start(**kwargs)
+            changed=canonical(dict(witness,restored_public_tables=28))
+            with self.assertRaises(m.Refused):start(r=changed)
+            with self.assertRaises(admission.Refused):
+                start(s=bytes([signature[0]^1])+signature[1:])
+
+    def test_restore_receipt_rejects_synthetic_or_drifted_record(self):
+        import hashlib
+        m=self.impl()
+        evidence=self.evidence(m)
+        q=hashlib.sha256(evidence[4]).hexdigest()
+        witness={"schema":1,"scope":m.RESTORE_SCOPE,"host":"KMJ-elite",
+                 "source_sha":m.SOURCE,"database":m.FIXED["database"],
+                 "postgres_major":16,"archive_sha256":"e"*64,
+                 "qualification_evidence_sha256":q,"source_public_tables":29,
+                 "restored_public_tables":29,"archive_checksum_verified":True,
+                 "isolated_restore_verified":True,"verified_at_epoch":self.now-100}
+        for fields in ({"scope":"OFFLINE_SOURCE_TESTS_ONLY"},{"postgres_major":18},
+                       {"archive_checksum_verified":1},{"isolated_restore_verified":False},
+                       {"restored_public_tables":28},{"source_public_tables":True},
+                       {"database":"postgres"},{"qualification_evidence_sha256":"0"*64},
+                       {"verified_at_epoch":self.now+1},{"extra":"not admitted"}):
+            with self.subTest(fields=fields):
+                with self.assertRaises(m.Refused):
+                    m.restore_witness_pin(canonical(dict(witness,**fields)),q,self.now)
+        with self.assertRaises(m.Refused):
+            m.observed_start_pins(evidence,b"key",b"unit",b"dropin",b"guard",
+                                  canonical(dict(witness,verified_at_epoch=self.now-20000)),self.now)
+
 if __name__=="__main__":unittest.main()
