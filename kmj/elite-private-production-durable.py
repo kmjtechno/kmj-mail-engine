@@ -1,4 +1,4 @@
-"""Pure admission core for durable private candidate startup.
+"""Admission core and owner-operated read-only original-evidence preflight.
 
 No host installer, systemd command, filesystem mutation of installed policy,
 network, owner-private-key access, or public cutover is implemented here.
@@ -8,8 +8,17 @@ expected pins from an unsigned caller-supplied document.
 """
 import hashlib
 import json
+import os
+from pathlib import Path
+import pwd
 import re
+import socket
+import stat
+import subprocess
+import sys
 import tempfile
+import time
+import types
 
 SCOPE="ELITE_PRIVATE_REAL_DOMAIN_DURABLE_START_ONLY"
 PRIVATE_POLICY_SCOPE="REVIEWED_PRIVATE_REAL_DOMAIN_CANDIDATE_ONLY"
@@ -158,3 +167,128 @@ def verify_signed_start_policy(admission,key,raw,signature,expected,now):
             stream.write(data);stream.flush();stream.seek(0)
         admission.verify_signature(pk,doc,sig)
     return policy
+
+PROFILE=Path("/usr/local/libexec/kmj-mail-engine/elite-private-production-candidate.py")
+PROFILE_PIN="28980016c708769c0874cc05ebbd0cc6360c8a493567632ba834af2d4a07ee39"
+BINARY_BYTES=92545472
+
+def inspect_profile():
+    for parent in reversed(PROFILE.parents):
+        s=parent.lstat()
+        need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,
+             "DURABLE_PREFLIGHT_PROFILE_PARENT")
+    fd=os.open(PROFILE,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as f:
+        s=os.fstat(f.fileno())
+        need(stat.S_ISREG(s.st_mode) and s.st_uid==s.st_gid==0 and
+             stat.S_IMODE(s.st_mode)==0o444 and s.st_nlink==1 and
+             0<s.st_size<=262144,"DURABLE_PREFLIGHT_PROFILE_FILE")
+        raw=f.read(262145)
+        need(len(raw)==s.st_size and hashlib.sha256(raw).hexdigest()==PROFILE_PIN,
+             "DURABLE_PREFLIGHT_PROFILE_PIN")
+    profile=types.ModuleType("kmj_original_private_profile")
+    profile.__file__=str(PROFILE)
+    exec(compile(raw,str(PROFILE),"exec"),profile.__dict__)
+    return profile,raw
+
+def historical_owner_key(p,installer,now):
+    """The original manifest is verified as historical evidence only."""
+    admission=installer.load_admission()
+    with admission.trusted_file(admission.KEY,4096) as key, \
+         installer.trusted_open(installer.CANDIDATE/"manifest.json",8192,0o400) as raw, \
+         admission.trusted_file(installer.CANDIDATE/"manifest.sig",64) as signature, \
+         admission.trusted_file(installer.CANDIDATE/"kmj-mail-engine",admission.MAX_BINARY) as binary:
+        doc=strict(raw.read(8193))
+        need(type(doc) is dict and type(doc.get("issued_at")) is int and
+             doc["issued_at"]<=now,"DURABLE_PREFLIGHT_MANIFEST_TIME")
+        raw.seek(0)
+        original=installer.verify_manifest_pins(raw.read(8193),doc["issued_at"])
+        raw.seek(0)
+        key_bytes=key.read(4097)
+        need(0<len(key_bytes)<=4096,"DURABLE_PREFLIGHT_OWNER_KEY_SIZE")
+        key.seek(0)
+        admission.verify_signature(key,raw,signature)
+        digest,size=admission.hash_stream(binary,admission.MAX_BINARY)
+        need(original["source_sha"]==p.SOURCE==SOURCE and
+             original["binary_sha256"]==digest==BINARY and size==BINARY_BYTES,
+             "DURABLE_PREFLIGHT_ORIGINAL_ARTIFACT")
+        return hashlib.sha256(key_bytes).hexdigest()
+
+def inspect_original_host():
+    """No writes, restart, signing, restore, approval renewal or credential output.
+
+    This preflight is only for the original active static unit, BEFORE any
+    durable grant/drop-in installation. The owner must preserve the exact
+    original policy separately before a future reviewed installer replaces it.
+    """
+    need(os.getuid()==os.geteuid()==0 and
+         socket.gethostname().split(".")[0]=="KMJ-elite","DURABLE_PREFLIGHT_ELITE_ROOT")
+    now=int(time.time())
+    p,raw_profile=inspect_profile()
+    boot=p.old("elite-private-bootstrap-supervisor.py")
+    installer=p.old("elite-private-runtime-install.py")
+    config=p.read(p.ETC/"config.json",8192,0o600)
+    accounts=p.read(p.ETC/"accounts.json",16384,0o600)
+    bootstrap=p.read(p.ETC/"bootstrap-evidence.json",32768,0o600)
+    qualification=p.read(p.ETC/"qualification-evidence.json",32768,0o600)
+    policy=p.read(p.RUNTIME.parent/"steady-policy.json",16384,0o440)
+    pins=original_evidence_pins(raw_profile,config,accounts,bootstrap,qualification,policy,now)
+    review=strict(p.read(p.ETC/"review.json",16384,0o600),16384)
+    need(review==strict(bootstrap,32768)["review"],"DURABLE_PREFLIGHT_ORIGINAL_REVIEW_RECORD")
+    cfg=strict(config)
+    need(type(cfg) is dict and type(cfg.get("authSecret")) is dict and
+         type(cfg["authSecret"].get("secret")) is str and cfg==p.config(cfg["authSecret"]["secret"]),
+         "DURABLE_PREFLIGHT_CONFIG")
+    account_doc=strict(accounts,16384)
+    need(type(account_doc) is dict and set(account_doc)=={"domain","accounts"} and
+         account_doc["domain"]==p.DOMAIN and type(account_doc["accounts"]) is dict,
+         "DURABLE_PREFLIGHT_ACCOUNTS")
+    p.account_props("placeholder",account_doc["accounts"])
+    need(strict(bootstrap,32768).get("ca_sha256")==
+         hashlib.sha256(p.read(p.CA,16384,0o600)).hexdigest(),"DURABLE_PREFLIGHT_CA")
+    key_hash=historical_owner_key(p,installer,now)
+    acct=pwd.getpwnam(p.USER)
+    with installer.trusted_open(p.RUNTIME,BINARY_BYTES,0o550) as f:
+        st=os.fstat(f.fileno())
+        need(st.st_gid==acct.pw_gid and st.st_size==BINARY_BYTES and
+             hashlib.file_digest(f,"sha256").hexdigest()==BINARY,
+             "DURABLE_PREFLIGHT_RUNTIME")
+    base=p.read(p.STEADY_PATH,65536,0o644)
+    pid=p.steady_identity(boot,True)
+    recovery=p.unit_identity(boot)
+    need(recovery.get("ActiveState")=="inactive" and recovery.get("MainPID") in ("0",0),
+         "DURABLE_PREFLIGHT_RECOVERY_RUNNING")
+    boot.existing_mail()
+    need(boot.show(boot.STEADY).get("ActiveState")=="active",
+         "DURABLE_PREFLIGHT_STAGING")
+    need(p.pgsql("SHOW port;")==str(p.PGPORT) and
+         p.pgsql("SHOW data_directory;")==str(p.PGDATA) and
+         p.pgsql("SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;")=="0" and
+         p.pgsql("SELECT count(*) FROM pg_tables WHERE schemaname='public';",p.DB)=="29",
+         "DURABLE_PREFLIGHT_PG_INVENTORY")
+    need(p.steady_identity(boot,True)==pid,"DURABLE_PREFLIGHT_PID_CHANGED")
+    # Hashes only; account/config contents and owner key bytes are never printed.
+    return {"schema":"KMJ_PRIVATE_DURABLE_ORIGINAL_PREFLIGHT_V1",
+            "observed_at_epoch":now,"source_sha":SOURCE,"candidate_pid":pid,
+            "original_evidence_pins":pins,"owner_public_key_sha256":key_hash,
+            "base_unit_sha256":hashlib.sha256(base).hexdigest(),
+            "historical_signature_verified":True,"isolated_pg_inventory_verified":True,
+            "restore_witness_verified":False,"restart_authorized":False,
+            "production_cutover":False,"host_mutation":False}
+
+def main():
+    try:
+        need(sys.argv[1:]==["--inspect-original-evidence"],"DURABLE_PREFLIGHT_FIXED_OPERATION")
+        print(json.dumps(inspect_original_host(),sort_keys=True),flush=True)
+        return 0
+    except Refused as exc:
+        print("KMJ_DURABLE_ORIGINAL_PREFLIGHT=BLOCKED_"+str(exc),flush=True)
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+        print("KMJ_DURABLE_ORIGINAL_PREFLIGHT=BLOCKED_LOCAL_EVIDENCE",flush=True)
+    except Exception:
+        # Pinned legacy helpers have their own Refused exception types.
+        # Do not disclose paths, command stderr or credential-bearing details.
+        print("KMJ_DURABLE_ORIGINAL_PREFLIGHT=BLOCKED_LEGACY_VERIFICATION",flush=True)
+    return 2
+
+if __name__=="__main__":sys.exit(main())

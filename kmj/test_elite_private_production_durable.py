@@ -146,4 +146,18 @@ class DurableStartGrantTests(unittest.TestCase):
         with self.assertRaises(m.Refused):
             m.original_evidence_pins(*evidence,self.now-20000)
 
+    def test_preflight_is_fixed_readonly_and_rejects_non_elite_root(self):
+        from unittest.mock import patch
+        m=self.impl()
+        with patch.object(m.os,"getuid",return_value=1001), \
+             patch.object(m,"inspect_profile") as profile:
+            with self.assertRaisesRegex(m.Refused,"DURABLE_PREFLIGHT_ELITE_ROOT"):
+                m.inspect_original_host()
+            profile.assert_not_called()
+        with patch.object(m.sys,"argv",["durable.py","--start"]), \
+             patch.object(m,"inspect_original_host") as inspect, \
+             patch("builtins.print"):
+            self.assertEqual(m.main(),2)
+            inspect.assert_not_called()
+
 if __name__=="__main__":unittest.main()
