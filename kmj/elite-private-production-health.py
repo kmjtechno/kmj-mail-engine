@@ -11,10 +11,12 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import socket
 import stat
 import subprocess
 import sys
+import time
 
 SOURCE="052c22c7e25eb66057a0c99593dc7804e4aadf2a"
 BINARY="dba2b19755befab74ac06ff40c9930f1bde2b30bc3a2e4f0958c45cab8c82b33"
@@ -33,6 +35,8 @@ PUBLIC_PORTS=frozenset((25,465,587,993))
 PGPORT=55433
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C","LC_ALL":"C"}
 MAX_OUTPUT=1024*1024
+RECEIPT_DIR="kmj-mail-engine-health"
+RECEIPT_NAME="private-health.json"
 
 class Refused(ValueError):pass
 
@@ -163,16 +167,87 @@ def collect():
             "public_delivery_verified":False,"durable_restart_verified":False,
             "production_ready":False}
 
-def main():
+def receipt(report,now):
+    # Fixed public-to-local-platform envelope. Never include underlying errors,
+    # paths, command output, configuration, credentials or mailbox contents.
+    verified=report is not None
+    if verified:
+        need(report.get("status")=="PRIVATE_PROCESS_LISTENERS_VERIFIED" and
+             report.get("source_sha")==SOURCE and report.get("binary_sha256")==BINARY and
+             report.get("private_tcp_ports")==sorted(PRIVATE_PORTS) and
+             report.get("database_tcp_port")==PGPORT and
+             type(report.get("candidate_pid")) is int and report["candidate_pid"]>1,
+             "HEALTH_RECEIPT_SCOPE")
+    return {"schema":"KMJ_PRIVATE_MAIL_HEALTH_RECEIPT_V1",
+            "observed_at_epoch":now,
+            "status":"verified" if verified else "blocked",
+            "source_sha":SOURCE,"binary_sha256":BINARY,
+            "candidate_pid":report["candidate_pid"] if verified else None,
+            "private_tcp_ports":sorted(PRIVATE_PORTS) if verified else [],
+            "database_tcp_port":PGPORT if verified else None,
+            "production_ready":False}
+
+def check_receipt_directory(fd):
+    s=os.fstat(fd)
+    need(stat.S_ISDIR(s.st_mode) and s.st_uid==s.st_gid==0 and
+         stat.S_IMODE(s.st_mode)==0o755,"HEALTH_RECEIPT_DIRECTORY")
+
+def write_receipt_at(fd,document):
+    data=(json.dumps(document,sort_keys=True,separators=(",",":"))+"\n").encode()
+    need(len(data)<=4096,"HEALTH_RECEIPT_BOUND")
     try:
-        need(len(sys.argv)==1 and os.getuid()==os.geteuid()==0 and
+        prior=os.stat(RECEIPT_NAME,dir_fd=fd,follow_symlinks=False)
+    except FileNotFoundError:
+        prior=None
+    if prior is not None:
+        need(stat.S_ISREG(prior.st_mode) and prior.st_uid==0 and prior.st_gid==0 and
+             prior.st_nlink==1 and stat.S_IMODE(prior.st_mode)==0o644,
+             "HEALTH_RECEIPT_DESTINATION")
+    temporary=".receipt-"+secrets.token_hex(16)
+    out=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+    try:
+        with os.fdopen(out,"wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(),0o644)
+            os.fsync(stream.fileno())
+        os.replace(temporary,RECEIPT_NAME,src_dir_fd=fd,dst_dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        try:os.unlink(temporary,dir_fd=fd)
+        except FileNotFoundError:pass
+
+def publish_receipt(document):
+    # The reviewed host installer must provision this fixed root-owned directory.
+    # No arbitrary path, directory creation, sudo, or service changes here.
+    run=os.open("/run",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        check_receipt_directory(run)
+        fd=os.open(RECEIPT_DIR,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=run)
+        try:
+            check_receipt_directory(fd)
+            write_receipt_at(fd,document)
+        finally:os.close(fd)
+    finally:os.close(run)
+
+def main():
+    publish=sys.argv[1:]==["--publish-receipt"]
+    authorized=False
+    try:
+        need((len(sys.argv)==1 or publish) and os.getuid()==os.geteuid()==0 and
              socket.gethostname().split(".")[0]=="KMJ-elite","HEALTH_ELITE_ROOT_ONLY")
-        print(json.dumps(collect(),sort_keys=True),flush=True)
+        authorized=True
+        report=collect()
+        if publish:publish_receipt(receipt(report,int(time.time())))
+        print(json.dumps(report,sort_keys=True),flush=True)
         return 0
     except Refused as exc:
         print("KMJ_PRIVATE_MAIL_HEALTH=BLOCKED_"+str(exc),flush=True)
     except (OSError,KeyError,ValueError,subprocess.SubprocessError):
         print("KMJ_PRIVATE_MAIL_HEALTH=BLOCKED_LOCAL_READ_FAILURE",flush=True)
+    if authorized and publish:
+        try:publish_receipt(receipt(None,int(time.time())))
+        except (OSError,ValueError):print("KMJ_HEALTH_RECEIPT_PUBLICATION_BLOCKED",flush=True)
     return 2
 
 if __name__=="__main__":sys.exit(main())
