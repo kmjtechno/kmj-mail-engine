@@ -34,8 +34,8 @@ class Refused(ValueError):pass
 def need(ok,code):
     if not ok:raise Refused(code)
 
-def strict(raw):
-    need(type(raw) is bytes and 0<len(raw)<=8192,"DURABLE_GRANT_SIZE")
+def strict(raw,maximum=8192):
+    need(type(raw) is bytes and 0<len(raw)<=maximum,"DURABLE_GRANT_SIZE")
     def unique(pairs):
         result={}
         for key,value in pairs:
@@ -53,6 +53,64 @@ def same(value,other):
     if type(value) is list:
         return len(value)==len(other) and all(same(a,b) for a,b in zip(value,other))
     return value==other
+
+def original_evidence_pins(profile,config,accounts,bootstrap,qualification,
+                           original_policy,now):
+    """Validate the actual PR33/40 private qualification evidence chain.
+
+    original_policy must be the preserved original bytes, not the mutable
+    steady-policy.json regenerated on each authorized start. Historical
+    timestamps demonstrate what was qualified; they grant no current start.
+    The caller must read fixed trusted files and independently verify the
+    installed profile, original owner trust and restore witness.
+    """
+    need(type(now) is int and now>0,"DURABLE_EVIDENCE_CLOCK")
+    inputs=(("profile_sha256",profile,262144),("config_sha256",config,8192),
+            ("accounts_sha256",accounts,16384),("bootstrap_evidence_sha256",bootstrap,32768),
+            ("qualification_evidence_sha256",qualification,32768),
+            ("original_policy_sha256",original_policy,16384))
+    for name,raw,limit in inputs:
+        need(type(raw) is bytes and 0<len(raw)<=limit,"DURABLE_EVIDENCE_BOUND")
+    pins={name:hashlib.sha256(raw).hexdigest() for name,raw,_ in inputs}
+    b=strict(bootstrap,32768)
+    q=strict(qualification,32768)
+    p=strict(original_policy,16384)
+    need(type(b) is dict and type(q) is dict and type(p) is dict,
+         "DURABLE_ORIGINAL_EVIDENCE_SCHEMA")
+    need(b.get("scope")=="ACTUAL_PRIVATE_REAL_DOMAIN_REGISTRY" and
+         b.get("source_sha")==SOURCE and
+         b.get("config_sha256")==pins["config_sha256"] and
+         b.get("accounts_sha256")==pins["accounts_sha256"] and
+         b.get("registry_readback_verified") is True and
+         b.get("recovery_stopped") is True,
+         "DURABLE_ORIGINAL_BOOTSTRAP")
+    review=b.get("review")
+    need(type(review) is dict and review.get("pr")==33 and
+         review.get("head")=="b57bcba74a111209a31f680d27bc88d859d5370a" and
+         review.get("reviewer")=="nskmedia" and
+         type(review.get("review_id")) is int and review["review_id"]>0 and
+         q.get("review")==review,"DURABLE_ORIGINAL_REVIEW_BINDING")
+    expected={"scope":PRIVATE_POLICY_SCOPE,"source_sha":SOURCE,"binary_sha256":BINARY,
+              "profile_sha256":pins["profile_sha256"],"config_sha256":pins["config_sha256"],
+              "bootstrap_evidence_sha256":pins["bootstrap_evidence_sha256"]}
+    need(set(p)==set(expected)|{"issued_at","expires_at"} and
+         all(same(p[k],v) for k,v in expected.items()),
+         "DURABLE_ORIGINAL_POLICY")
+    need(q.get("scope")=="ACTUAL_PRIVATE_REAL_DOMAIN_CANDIDATE_PROTOCOLS" and
+         q.get("source_sha")==SOURCE and
+         q.get("bootstrap_evidence_sha256")==pins["bootstrap_evidence_sha256"] and
+         q.get("policy_sha256")==pins["original_policy_sha256"] and
+         all(q.get(k) is True for k in (
+             "actual_smtp_imap_jmap","cross_account_isolation",
+             "unauthenticated_and_authenticated_external_relay_denied",
+             "real_info_mailbox_empty","private_service_active")) and
+         q.get("automatic_start_enabled") is False and q.get("production_cutover") is False,
+         "DURABLE_ORIGINAL_QUALIFICATION")
+    bi,pi,pe,qi=b.get("issued_at"),p.get("issued_at"),p.get("expires_at"),q.get("issued_at")
+    need(all(type(v) is int for v in (bi,pi,pe,qi)) and
+         0<bi<=pi<=qi<pe<=pi+START_WINDOW and qi<=now,
+         "DURABLE_ORIGINAL_EVIDENCE_TIME")
+    return pins
 
 def start_policy(raw,expected,now):
     """Pure shape/identity/time validation; not signature verification.

@@ -84,4 +84,66 @@ class DurableStartGrantTests(unittest.TestCase):
             raw.write_bytes(canonical(dict(grant,not_after=self.now+2600000)))
             with self.assertRaises(admission.Refused):validate()
 
+    def evidence(self,m):
+        import hashlib
+        digest=lambda raw:hashlib.sha256(raw).hexdigest()
+        profile=b"reviewed profile"
+        config=b"reviewed candidate config"
+        accounts=b"reviewed account file"
+        review={"pr":33,"head":"b57bcba74a111209a31f680d27bc88d859d5370a",
+                "reviewer":"nskmedia","review_id":123}
+        b={"scope":"ACTUAL_PRIVATE_REAL_DOMAIN_REGISTRY","source_sha":m.SOURCE,
+           "config_sha256":digest(config),"accounts_sha256":digest(accounts),
+           "review":review,"registry_readback_verified":True,"recovery_stopped":True,
+           "issued_at":self.now-10000}
+        bootstrap=canonical(b)
+        p={"scope":m.PRIVATE_POLICY_SCOPE,"source_sha":m.SOURCE,"binary_sha256":m.BINARY,
+           "profile_sha256":digest(profile),"config_sha256":digest(config),
+           "bootstrap_evidence_sha256":digest(bootstrap),
+           "issued_at":self.now-9990,"expires_at":self.now-6390}
+        original=canonical(p)
+        q={"scope":"ACTUAL_PRIVATE_REAL_DOMAIN_CANDIDATE_PROTOCOLS","source_sha":m.SOURCE,
+           "bootstrap_evidence_sha256":digest(bootstrap),"policy_sha256":digest(original),
+           "review":review,"actual_smtp_imap_jmap":True,"cross_account_isolation":True,
+           "unauthenticated_and_authenticated_external_relay_denied":True,
+           "real_info_mailbox_empty":True,"private_service_active":True,
+           "automatic_start_enabled":False,"production_cutover":False,
+           "issued_at":self.now-9980}
+        return [profile,config,accounts,bootstrap,canonical(q),original]
+
+    def test_historical_evidence_binds_immutable_original_not_mutable_renewal(self):
+        m=self.impl()
+        evidence=self.evidence(m)
+        pins=m.original_evidence_pins(*evidence,self.now)
+        expected=dict(self.expected,**pins)
+        grant=dict(self.grant,**pins)
+        first=m.start_policy(canonical(grant),expected,self.now)
+        second=m.start_policy(canonical(grant),expected,self.now+7200)
+        self.assertEqual(second["issued_at"],self.now+7200)
+        self.assertNotEqual(first,second)
+        self.assertEqual(m.original_evidence_pins(*evidence,self.now+7200),pins)
+        with self.assertRaises(m.Refused):
+            m.original_evidence_pins(*evidence[:-1],canonical(first),self.now+7200)
+
+    def test_original_evidence_rejects_identity_and_qualification_drift(self):
+        m=self.impl()
+        evidence=self.evidence(m)
+        for index in (0,1,2,3,5):
+            tampered=list(evidence)
+            tampered[index]+=b" "
+            with self.subTest(index=index):
+                with self.assertRaises(m.Refused):
+                    m.original_evidence_pins(*tampered,self.now)
+        qualification=json.loads(evidence[4])
+        for change in ({"actual_smtp_imap_jmap":False},{"cross_account_isolation":1},
+                       {"production_cutover":True},{"automatic_start_enabled":True},
+                       {"policy_sha256":"0"*64},{"issued_at":self.now+1},
+                       {"review":{"pr":40}},{"source_sha":"0"*40}):
+            with self.subTest(change=change):
+                with self.assertRaises(m.Refused):
+                    m.original_evidence_pins(*evidence[:4],canonical(dict(qualification,**change)),
+                                             evidence[5],self.now)
+        with self.assertRaises(m.Refused):
+            m.original_evidence_pins(*evidence,self.now-20000)
+
 if __name__=="__main__":unittest.main()
