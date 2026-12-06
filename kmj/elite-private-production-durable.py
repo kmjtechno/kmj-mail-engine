@@ -9,6 +9,7 @@ network routing or public cutover is performed by this source.
 import hashlib
 import io
 import secrets
+import shutil
 import json
 import os
 from pathlib import Path
@@ -546,10 +547,213 @@ def authorize_systemd_start():
     publish_private_policy(p,installer,old,policy,acct.pw_gid)
     print("KMJ_PRIVATE_DURABLE_START_POLICY=VERIFIED_ONE_HOUR",flush=True)
 
+BACKUP=Path("/root/kmj-mail-precutover.8jTk9JPQ")
+BACKUP_FILES=("mail-engine.dump","config.tar.gz")
+SCRATCH_PORT=55434
+PG16=Path("/usr/lib/postgresql/16/bin")
+
+def checksum_manifest(raw):
+    need(type(raw) is bytes and 0<len(raw)<=4096,"DURABLE_BACKUP_CHECKSUM_SIZE")
+    result={}
+    for line in raw.decode("ascii","strict").splitlines():
+        m=re.fullmatch(r"([0-9a-f]{64}) [ *](.+)",line)
+        need(m is not None,"DURABLE_BACKUP_CHECKSUM_FORMAT")
+        name=m.group(2)
+        if name.startswith(str(BACKUP)+"/"):name=name[len(str(BACKUP))+1:]
+        need(name in BACKUP_FILES and name not in result,"DURABLE_BACKUP_CHECKSUM_SCOPE")
+        result[name]=m.group(1)
+    need(set(result)==set(BACKUP_FILES),"DURABLE_BACKUP_CHECKSUM_FIELDS")
+    return result
+
+def pg_scratch_command(user,program,args,timeout=60,required=True):
+    need(program in ("initdb","pg_ctl","createdb","pg_restore","psql"),
+         "DURABLE_SCRATCH_COMMAND_SCOPE")
+    # No caller command, shell, inherited PG env, or output of dump contents.
+    r=subprocess.run(["/usr/sbin/runuser","-u",user,"--",str(PG16/program),*args],
+        stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+        timeout=timeout,env={"PATH":"/usr/bin:/bin","LANG":"C","LC_ALL":"C",
+        "PGCONNECT_TIMEOUT":"5"},check=False)
+    need(len(r.stdout)<=65536,"DURABLE_SCRATCH_OUTPUT")
+    if required:need(r.returncode==0,"DURABLE_SCRATCH_"+program.upper())
+    return r
+
+def scratch_restore(archive,archive_hash):
+    """Fresh socket-only PG16 scratch restore; never connect to live PG."""
+    postgres=pwd.getpwnam("postgres")
+    need(postgres.pw_uid>0 and postgres.pw_gid>0,"DURABLE_SCRATCH_USER")
+    root=Path(tempfile.mkdtemp(prefix="kmj-mail-durable-restore-",dir="/var/tmp"))
+    data=root/"data";sock=root/"socket";copy=root/"mail-engine.dump"
+    attempted=False
+    safe_cleanup=True
+    try:
+        os.chown(root,0,postgres.pw_gid);os.chmod(root,0o750)
+        for child in (data,sock):
+            child.mkdir(mode=0o700)
+            os.chown(child,postgres.pw_uid,postgres.pw_gid)
+        fd=os.open(copy,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"wb") as out:
+            archive.seek(0)
+            digest=hashlib.sha256();total=0
+            for block in iter(lambda:archive.read(1048576),b""):
+                total+=len(block)
+                need(total<=ARCHIVE_MAX,"DURABLE_SCRATCH_ARCHIVE_BOUND")
+                digest.update(block);out.write(block)
+            need(total>5 and digest.hexdigest()==archive_hash,"DURABLE_SCRATCH_ARCHIVE_HASH")
+            out.flush();os.fchown(out.fileno(),0,postgres.pw_gid)
+            os.fchmod(out.fileno(),0o440);os.fsync(out.fileno())
+        def pg(program,args,timeout=60,required=True):
+            return pg_scratch_command("postgres",program,args,timeout,required)
+        pg("initdb",["-D",str(data),"--no-locale","--encoding=UTF8",
+                     "--auth-local=peer","--auth-host=reject"],120)
+        # Fixed generated path, numeric port and no TCP listeners.
+        options=f"-c listen_addresses='' -c unix_socket_directories='{sock}' -c unix_socket_permissions=0700 -p {SCRATCH_PORT} -c shared_buffers=32MB -c max_connections=8"
+        attempted=True;safe_cleanup=False
+        pg("pg_ctl",["-D",str(data),"-l",str(data/"scratch.log"),"-o",options,
+                     "-w","-t","60","start"],90)
+        connection=["-h",str(sock),"-p",str(SCRATCH_PORT),"-U","postgres"]
+        def query(db,statement):
+            return pg("psql",["-X","-w","-q","-At",*connection,"-d",db,
+                              "-v","ON_ERROR_STOP=1","-c",statement],30).stdout.decode().strip()
+        def identity():
+            need(query("postgres","SELECT current_setting('data_directory'),current_setting('port'),current_setting('listen_addresses'),inet_server_addr() IS NULL;")==
+                 f"{data}|{SCRATCH_PORT}||t","DURABLE_SCRATCH_CLUSTER_IDENTITY")
+        identity()
+        pg("createdb",[*connection,"--template=template0",FIXED["database"]],30)
+        pg("pg_restore",[*connection,"--exit-on-error","--no-owner","--no-privileges",
+                         "--no-tablespaces","-d",FIXED["database"],str(copy)],300)
+        identity()
+        need(query(FIXED["database"],"SELECT count(*) FROM pg_tables WHERE schemaname='public';")=="29",
+             "DURABLE_SCRATCH_RESTORED_TABLES")
+        # Check the exact local archive remained unchanged during the restore.
+        with copy.open("rb") as f:
+            need(hashlib.file_digest(f,"sha256").hexdigest()==archive_hash,
+                 "DURABLE_SCRATCH_COPY_CHANGED")
+    finally:
+        if attempted:
+            # Only the uniquely generated data directory is ever stopped.
+            try:
+                status=pg("pg_ctl",["-D",str(data),"status"],15,False)
+                if status.returncode==0:
+                    pg("pg_ctl",["-D",str(data),"-m","fast","-w","-t","60","stop"],90)
+                status=pg("pg_ctl",["-D",str(data),"status"],15,False)
+                safe_cleanup=status.returncode==3
+            except Exception:safe_cleanup=False
+        if safe_cleanup:
+            shutil.rmtree(root)
+        else:
+            # No cleanup of a possibly still running scratch database.
+            raise Refused("DURABLE_SCRATCH_STOP_NOT_PROVEN")
+    return 29
+
+def stage_root_file(p,installer,path,raw,mode=0o400):
+    """Create only; exact existing bytes may be reused, never overwritten."""
+    if os.path.lexists(path):
+        need(p.read(path,len(raw),mode)==raw,"DURABLE_STAGED_EVIDENCE_DIFFERS")
+    else:
+        p.write(path,raw,mode)
+    need(p.read(path,len(raw),mode)==raw,"DURABLE_STAGED_EVIDENCE_READBACK")
+
+def stage_archive(p,installer,stream,digest):
+    path=ARCHIVE
+    if not os.path.lexists(path):
+        # Stream rather than read an entire sensitive archive into memory.
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        try:
+            with os.fdopen(fd,"wb") as out:
+                stream.seek(0)
+                h=hashlib.sha256();total=0
+                for block in iter(lambda:stream.read(1048576),b""):
+                    total+=len(block);need(total<=ARCHIVE_MAX,"DURABLE_ARCHIVE_STAGE_BOUND")
+                    h.update(block);out.write(block)
+                need(total>5 and h.hexdigest()==digest,"DURABLE_ARCHIVE_STAGE_HASH")
+                out.flush();os.fchown(out.fileno(),0,0);os.fchmod(out.fileno(),0o400)
+                os.fsync(out.fileno())
+            p.fsync_dir(path.parent)
+        except BaseException:
+            path.unlink()
+            raise
+    with installer.trusted_open(path,ARCHIVE_MAX,0o400) as f:
+        need(os.fstat(f.fileno()).st_gid==0 and hashlib.file_digest(f,"sha256").hexdigest()==digest,
+             "DURABLE_ARCHIVE_STAGED_DIFFERS")
+
+def prepare_restore_witness():
+    """Owner-operated preparation only. No service start except scratch PG."""
+    need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
+         "DURABLE_PREPARE_ELITE_ROOT")
+    # This script must be run from a separately reviewed, pinned root-owned
+    # /run file, not a mutable checkout or arbitrary browser input.
+    own=Path(__file__)
+    need(own.parent==Path("/run") and
+         re.fullmatch("kmj-mail-durable-prepare-[A-Za-z0-9]+[.]py",own.name),
+         "DURABLE_PREPARE_PINNED_RUN_FILE")
+    p,raw_profile=inspect_profile()
+    p.read(own,262144,0o600)
+    installer=p.old("elite-private-runtime-install.py")
+    boot=p.old("elite-private-bootstrap-supervisor.py")
+    proof=inspect_original_host()
+    # Read-only host preflight has already correlated the original profile,
+    # qualification, exact signed binary, active static candidate and PG.
+    pid=proof["candidate_pid"]
+    boot.ports_free({SCRATCH_PORT})
+    root_directory(BACKUP,0o700)
+    with installer.trusted_open(BACKUP/"SHA256SUMS",4096) as sums:
+        hashes=checksum_manifest(sums.read(4097))
+    with installer.trusted_open(BACKUP/"config.tar.gz",ARCHIVE_MAX) as cfg:
+        need(hashlib.file_digest(cfg,"sha256").hexdigest()==hashes["config.tar.gz"],
+             "DURABLE_BACKUP_CONFIG_CHECKSUM")
+    with installer.trusted_open(BACKUP/"mail-engine.dump",ARCHIVE_MAX) as dump:
+        need(dump.read(5)==b"PGDMP","DURABLE_BACKUP_FORMAT")
+        dump.seek(0)
+        need(hashlib.file_digest(dump,"sha256").hexdigest()==hashes["mail-engine.dump"],
+             "DURABLE_BACKUP_ARCHIVE_CHECKSUM")
+        restored=scratch_restore(dump,hashes["mail-engine.dump"])
+        # Revalidate the original live state after the scratch cluster stopped.
+        after=inspect_original_host()
+        need(after["candidate_pid"]==pid and
+             after["original_evidence_pins"]==proof["original_evidence_pins"] and
+             after["owner_public_key_sha256"]==proof["owner_public_key_sha256"],
+             "DURABLE_PREPARE_ORIGINAL_CHANGED")
+        original=p.read(p.RUNTIME.parent/"steady-policy.json",16384,0o440)
+        need(hashlib.sha256(original).hexdigest()==proof["original_evidence_pins"]["original_policy_sha256"],
+             "DURABLE_PREPARE_POLICY_CHANGED")
+        for directory in (DURABLE_DIR,ARCHIVE.parent):
+            if not os.path.lexists(directory):p.mkdir(directory,0o700)
+            root_directory(directory,0o700)
+        stage_root_file(p,installer,DURABLE_DIR/"original-steady-policy.json",original)
+        stage_archive(p,installer,dump,hashes["mail-engine.dump"])
+        witness={"schema":1,"scope":RESTORE_SCOPE,"host":FIXED["host"],
+                 "source_sha":SOURCE,"database":FIXED["database"],"postgres_major":16,
+                 "archive_sha256":hashes["mail-engine.dump"],
+                 "qualification_evidence_sha256":proof["original_evidence_pins"]["qualification_evidence_sha256"],
+                 "source_public_tables":29,"restored_public_tables":restored,
+                 "archive_checksum_verified":True,"isolated_restore_verified":True,
+                 "verified_at_epoch":int(time.time())}
+        target=DURABLE_DIR/"restore-witness.json"
+        if os.path.lexists(target):
+            old=p.read(target,8192,0o400)
+            old_doc=strict(old)
+            # On a retry retain the earlier actual proof only if every
+            # non-time identity and qualification pin is identical.
+            need(type(old_doc) is dict and dict(witness,verified_at_epoch=old_doc.get("verified_at_epoch"))==old_doc,
+                 "DURABLE_EXISTING_RESTORE_WITNESS_DIFFERS")
+            receipt=old
+        else:receipt=p.canonical(witness)
+        restore_witness_pin(receipt,witness["qualification_evidence_sha256"],int(time.time()))
+        stage_root_file(p,installer,target,receipt)
+        check_restore_archive(installer,receipt)
+    return {"schema":"KMJ_PRIVATE_DURABLE_RESTORE_PREPARED_V1",
+            "source_sha":SOURCE,"candidate_pid":pid,"archive_sha256":witness["archive_sha256"],
+            "restore_witness_sha256":hashlib.sha256(receipt).hexdigest(),
+            "source_public_tables":29,"restored_public_tables":29,
+            "scratch_stopped_and_removed":True,"original_policy_preserved":True,
+            "grant_signed":False,"startup_enabled":False,"production_cutover":False}
+
 def main():
     try:
         if sys.argv[1:]==["--authorize-systemd-start"]:
             authorize_systemd_start()
+        elif sys.argv[1:]==["--prepare-original-restore-witness"]:
+            print(json.dumps(prepare_restore_witness(),sort_keys=True),flush=True)
         else:
             need(sys.argv[1:]==["--inspect-original-evidence"],"DURABLE_PREFLIGHT_FIXED_OPERATION")
             print(json.dumps(inspect_original_host(),sort_keys=True),flush=True)

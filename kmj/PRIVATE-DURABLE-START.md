@@ -33,3 +33,17 @@ systemd property formatting, privileged pre-start sandbox behavior, startup
 timing, and restart/reboot must be verified on ELITE before acceptance. Public
 routing, incumbent transport retirement, and production mailboxes remain
 separate gated milestones.
+
+## Preparing actual restore evidence
+
+Owner host receipt identified the original root-only backup at
+/root/kmj-mail-precutover.8jTk9JPQ. After independently reviewing and pinning
+this exact script, the root operator may run --prepare-original-restore-witness
+from a new /run/kmj-mail-durable-prepare-<random>.py (0600). It checks the exact
+SHA256SUMS file, copies only the admitted archive to a unique scratch directory,
+restores via PostgreSQL 16 with listen_addresses empty and a private Unix
+socket, verifies the scratch cluster identity and 29 tables, and stops/removes
+only that scratch cluster. It verifies the original live PID and evidence before
+and after. Only then does it preserve the fixed root-only original policy,
+archive and restore witness. It does not sign, install the startup guard,
+restart any existing service or cut over. Actual owner run and readback required.

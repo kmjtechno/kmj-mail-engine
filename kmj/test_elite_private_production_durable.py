@@ -269,4 +269,28 @@ class DurableStartGrantTests(unittest.TestCase):
                 m.authorize_systemd_start()
             inspect.assert_not_called()
 
+    def test_exact_backup_checksum_scope(self):
+        m=self.impl()
+        raw=("a"*64+"  mail-engine.dump\n"+"b"*64+"  config.tar.gz\n").encode()
+        self.assertEqual(m.checksum_manifest(raw),{"mail-engine.dump":"a"*64,"config.tar.gz":"b"*64})
+        absolute=raw.replace(b"  mail-engine.dump",("  "+str(m.BACKUP)+"/mail-engine.dump").encode())
+        self.assertEqual(m.checksum_manifest(absolute),m.checksum_manifest(raw))
+        for bad in (raw+b"a"*64+b"  ../unexpected\n",
+                    raw.replace(b"mail-engine.dump",b"/etc/shadow"),
+                    raw.replace(b"config.tar.gz",b"mail-engine.dump"),
+                    raw.split(b"\n")[0],raw.replace(b"a"*64,b"Z"*64)):
+            with self.subTest(bad=bad):
+                with self.assertRaises(m.Refused):m.checksum_manifest(bad)
+
+    def test_restore_preparation_refuses_mutable_checkout(self):
+        from unittest.mock import patch
+        m=self.impl()
+        with patch.object(m.os,"getuid",return_value=0), \
+             patch.object(m.os,"geteuid",return_value=0), \
+             patch.object(m.socket,"gethostname",return_value="KMJ-elite"), \
+             patch.object(m,"inspect_profile") as inspect:
+            with self.assertRaisesRegex(m.Refused,"DURABLE_PREPARE_PINNED_RUN_FILE"):
+                m.prepare_restore_witness()
+            inspect.assert_not_called()
+
 if __name__=="__main__":unittest.main()
