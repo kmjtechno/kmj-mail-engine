@@ -1,13 +1,14 @@
 """Admission core and owner-operated read-only original-evidence preflight.
 
-No host installer, systemd command, filesystem mutation of installed policy,
-network, owner-private-key access, or public cutover is implemented here.
-A future independently reviewed root guard must compute the observed pins
-from fixed trusted paths and use verify_signed_start_policy, never accept
-expected pins from an unsigned caller-supplied document.
+Read-only owner preflight and a fixed systemd-only privileged pre-start guard.
+The guard authorizes one private start by replacing only the one-hour policy
+after verifying all original evidence, exact reviewed files and signed grant.
+No host installation, enabling, service restart, owner-private-key access,
+network routing or public cutover is performed by this source.
 """
 import hashlib
 import io
+import secrets
 import json
 import os
 from pathlib import Path
@@ -351,10 +352,207 @@ def inspect_original_host():
             "restore_witness_verified":False,"restart_authorized":False,
             "production_cutover":False,"host_mutation":False}
 
+GUARD=PROFILE.with_name("elite-private-production-durable.py")
+PG_UNIT="postgresql@16-kmjmailprd.service"
+CANDIDATE_UNIT="kmj-mail-engine-production-candidate.service"
+DROPIN=Path("/etc/systemd/system")/(CANDIDATE_UNIT+".d")/"90-kmj-durable-start.conf"
+DURABLE_DIR=Path("/etc/kmj-mail-engine/production-candidate/durable-start")
+ARCHIVE=Path("/var/lib/kmj-mail-engine/production-candidate/durable-evidence/restore-archive.pgdump")
+ARCHIVE_MAX=1024*1024*1024
+DURABLE_DROPIN="[Unit]\nRequires=postgresql@16-kmjmailprd.service\nAfter=postgresql@16-kmjmailprd.service\nStartLimitIntervalSec=300\nStartLimitBurst=3\n\n[Service]\n# Fixed, independently reviewed root pre-start guard only. The original\n# non-root ExecStart, capability and network restrictions remain unchanged.\nExecStartPre=+/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-private-production-durable.py --authorize-systemd-start\nRestart=on-failure\nRestartSec=10s\nTimeoutStartSec=180s\n"
+
+def root_directory(path,mode,gid=0):
+    for parent in reversed(path.parents):
+        s=parent.lstat()
+        need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,
+             "DURABLE_TRUSTED_PARENT")
+    s=path.lstat()
+    need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and s.st_gid==gid and
+         stat.S_IMODE(s.st_mode)==mode,"DURABLE_DIRECTORY_IDENTITY")
+
+def validate_systemd_start(state,pid):
+    """Check the loaded unit identity, not just the on-disk drop-in."""
+    need(type(state) is dict and state.get("LoadState")=="loaded" and
+         state.get("FragmentPath")=="/etc/systemd/system/"+CANDIDATE_UNIT and
+         state.get("DropInPaths")==str(DROPIN) and state.get("NeedDaemonReload")=="no" and
+         state.get("User")==state.get("Group")=="kmjmailprd" and
+         state.get("UnitFileState") in ("static","enabled") and
+         state.get("ActiveState")=="activating" and state.get("SubState")=="start-pre" and
+         state.get("MainPID")=="0" and type(pid) is int and pid>1 and
+         state.get("ControlPID")==str(pid),"DURABLE_SYSTEMD_START_IDENTITY")
+    need(PG_UNIT in state.get("Requires","").split() and
+         PG_UNIT in state.get("After","").split() and
+         state.get("Restart")=="on-failure","DURABLE_SYSTEMD_DEPENDENCY")
+    for field,argv in (
+        ("ExecStartPre",f"/usr/bin/python3 -I -B {GUARD} --authorize-systemd-start"),
+        ("ExecStart",f"/usr/bin/python3 -I -B {PROFILE} --steady-child"),
+    ):
+        observed=state.get(field,"")
+        need(observed.count("{ path=")==1 and
+             observed.startswith("{ path=/usr/bin/python3 ; argv[]= "+argv+" ;") or
+             observed.count("{ path=")==1 and
+             observed.startswith("{ path=/usr/bin/python3 ; argv[]="+argv+" ;"),
+             "DURABLE_SYSTEMD_EXEC_IDENTITY")
+        need("ignore_errors=no" in observed,"DURABLE_SYSTEMD_IGNORE_ERRORS")
+
+def read_systemd_start(p):
+    fields=("LoadState","FragmentPath","DropInPaths","NeedDaemonReload",
+            "User","Group","UnitFileState","ActiveState","SubState","MainPID",
+            "ControlPID","Requires","After","Restart","ExecStartPre","ExecStart")
+    raw=p.checked([p.SC,"show","--no-pager","--property="+",".join(fields),
+                   "--",CANDIDATE_UNIT],"DURABLE_SYSTEMD_QUERY",timeout=8)
+    need(0<len(raw)<=32768,"DURABLE_SYSTEMD_FIELDS")
+    out={}
+    for line in raw.decode("utf-8","strict").splitlines():
+        key,sep,value=line.partition("=")
+        need(sep and key in fields and key not in out,"DURABLE_SYSTEMD_FIELDS")
+        out[key]=value
+    need(set(out)==set(fields),"DURABLE_SYSTEMD_FIELDS")
+    validate_systemd_start(out,os.getpid())
+    return out
+
+def check_restore_archive(installer,restore_raw):
+    root_directory(ARCHIVE.parent,0o700)
+    witness=strict(restore_raw)
+    with installer.trusted_open(ARCHIVE,ARCHIVE_MAX,0o400) as f:
+        s=os.fstat(f.fileno())
+        need(s.st_gid==0 and f.read(5)==b"PGDMP","DURABLE_RESTORE_ARCHIVE_FORMAT")
+        f.seek(0)
+        need(hashlib.file_digest(f,"sha256").hexdigest()==witness["archive_sha256"],
+             "DURABLE_RESTORE_ARCHIVE_HASH")
+
+def check_current_policy(p,raw,pins):
+    doc=strict(raw,16384)
+    need(type(doc) is dict and type(doc.get("issued_at")) is int,
+         "DURABLE_CURRENT_POLICY_SCHEMA")
+    # Historical structural validation only. It is never current authority.
+    p.inspect_steady_policy(doc,pins["profile_sha256"],pins["config_sha256"],
+                            doc["issued_at"])
+    need(doc["bootstrap_evidence_sha256"]==pins["bootstrap_evidence_sha256"],
+         "DURABLE_CURRENT_POLICY_BOOTSTRAP")
+
+def publish_private_policy(p,installer,old,policy,gid):
+    """Atomic replacement of ONLY the existing fixed steady-policy.json."""
+    path=p.RUNTIME.parent/"steady-policy.json"
+    root_directory(path.parent,0o750,gid)
+    with installer.trusted_open(path,16384,0o440) as f:
+        st=os.fstat(f.fileno())
+        need(st.st_gid==gid and f.read(16385)==old,"DURABLE_POLICY_CHANGED")
+    fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    name=".steady-policy-"+secrets.token_hex(16)
+    try:
+        target=os.stat(path.name,dir_fd=fd,follow_symlinks=False)
+        need((st.st_dev,st.st_ino,st.st_size)==(target.st_dev,target.st_ino,target.st_size),
+             "DURABLE_POLICY_CHANGED")
+        out=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+        try:
+            with os.fdopen(out,"wb") as stream:
+                stream.write(p.canonical(policy));stream.flush()
+                os.fchown(stream.fileno(),0,gid);os.fchmod(stream.fileno(),0o440)
+                os.fsync(stream.fileno())
+            os.replace(name,path.name,src_dir_fd=fd,dst_dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            try:os.unlink(name,dir_fd=fd)
+            except FileNotFoundError:pass
+    finally:os.close(fd)
+    with installer.trusted_open(path,16384,0o440) as f:
+        need(os.fstat(f.fileno()).st_gid==gid and f.read(16385)==p.canonical(policy),
+             "DURABLE_POLICY_READBACK")
+
+def authorize_systemd_start():
+    """Only actual systemd ExecStartPre; no independent start or enable call."""
+    need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
+         and Path(__file__)==GUARD,"DURABLE_GUARD_ELITE_SYSTEMD_ONLY")
+    p,raw_profile=inspect_profile()
+    boot=p.old("elite-private-bootstrap-supervisor.py")
+    installer=p.old("elite-private-runtime-install.py")
+    admission=installer.load_admission()
+    root_directory(DURABLE_DIR,0o700)
+    guard=p.read(GUARD,262144,0o444)
+    base=p.read(p.STEADY_PATH,65536,0o644)
+    need(base==p.steady_unit().encode(),"DURABLE_BASE_UNIT_DRIFT")
+    dropin=p.read(DROPIN,65536,0o644)
+    need(dropin==DURABLE_DROPIN.encode(),"DURABLE_DROPIN_DRIFT")
+    read_systemd_start(p)
+    config=p.read(p.ETC/"config.json",8192,0o600)
+    accounts=p.read(p.ETC/"accounts.json",16384,0o600)
+    bootstrap=p.read(p.ETC/"bootstrap-evidence.json",32768,0o600)
+    qualification=p.read(p.ETC/"qualification-evidence.json",32768,0o600)
+    original=p.read(DURABLE_DIR/"original-steady-policy.json",16384,0o400)
+    restore=p.read(DURABLE_DIR/"restore-witness.json",8192,0o400)
+    grant=p.read(DURABLE_DIR/"grant.json",8192,0o400)
+    signature=p.read(DURABLE_DIR/"grant.sig",64,0o400)
+    evidence=(raw_profile,config,accounts,bootstrap,qualification,original)
+    now=int(time.time())
+    pins=original_evidence_pins(*evidence,now)
+    need(strict(p.read(p.ETC/"review.json",16384,0o600),16384)==
+         strict(bootstrap,32768)["review"],"DURABLE_ORIGINAL_REVIEW_RECORD")
+    need(strict(bootstrap,32768).get("ca_sha256")==
+         hashlib.sha256(p.read(p.CA,16384,0o600)).hexdigest(),"DURABLE_CA_DRIFT")
+    cfg=strict(config)
+    need(type(cfg) is dict and type(cfg.get("authSecret")) is dict and
+         type(cfg["authSecret"].get("secret")) is str and cfg==p.config(cfg["authSecret"]["secret"]),
+         "DURABLE_CONFIG_DRIFT")
+    doc=strict(accounts,16384)
+    need(type(doc) is dict and set(doc)=={"domain","accounts"} and doc["domain"]==p.DOMAIN,
+         "DURABLE_ACCOUNT_DRIFT")
+    p.account_props("placeholder",doc["accounts"])
+    key_pin=historical_owner_key(p,installer,now)
+    with admission.trusted_file(admission.KEY,4096) as f:key=f.read(4097)
+    need(hashlib.sha256(key).hexdigest()==key_pin,"DURABLE_HISTORICAL_OWNER_KEY_DRIFT")
+    # Verify current signed grant BEFORE database/large archive checks; never
+    # authorize based on the old one-hour policy or an unsigned hash map.
+    authorize_start_transaction(admission,evidence,key,base,dropin,guard,
+                                restore,grant,signature,now)
+    check_restore_archive(installer,restore)
+    acct=pwd.getpwnam(p.USER)
+    need(acct.pw_uid>0 and acct.pw_gid>0,"DURABLE_NONROOT_ACCOUNT")
+    with installer.trusted_open(p.RUNTIME,BINARY_BYTES,0o550) as f:
+        s=os.fstat(f.fileno())
+        need(s.st_gid==acct.pw_gid and s.st_size==BINARY_BYTES and
+             hashlib.file_digest(f,"sha256").hexdigest()==BINARY,"DURABLE_BINARY_DRIFT")
+    recovery=p.unit_identity(boot)
+    need(recovery.get("ActiveState")=="inactive" and recovery.get("MainPID") in ("0",0),
+         "DURABLE_RECOVERY_RUNNING")
+    boot.ports_free({p.RECOVERY_PORT,*p.PORTS.values()})
+    pg=boot.show(PG_UNIT)
+    need(pg.get("ActiveState")=="active" and pg.get("SubState")=="running" and
+         int(pg.get("MainPID","0"))>1,"DURABLE_PG_NOT_RUNNING")
+    need(p.pgsql("SELECT current_setting('port'),current_setting('data_directory'),"
+                 "(SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL);")==
+         f"{p.PGPORT}|{p.PGDATA}|0" and
+         p.pgsql("SELECT count(*) FROM pg_tables WHERE schemaname='public';",p.DB)=="29",
+         "DURABLE_PG_INVENTORY")
+    with os.fdopen(os.open(p.PGCONF/"pg_hba.conf",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as f:
+        h=os.fstat(f.fileno())
+        need(stat.S_ISREG(h.st_mode) and h.st_uid in (0,pwd.getpwnam("postgres").pw_uid)
+             and h.st_nlink==1 and not h.st_mode&0o022 and h.st_size<=8192 and
+             f.read(8193)==p.hba_text().encode(),"DURABLE_PG_HBA_DRIFT")
+    p.verify_pg_isolation(cfg["authSecret"]["secret"])
+    old=p.read(p.RUNTIME.parent/"steady-policy.json",16384,0o440)
+    check_current_policy(p,old,pins)
+    # Re-read exact loaded unit and current signed authority immediately before
+    # atomic policy publication. Revocation, drift or expiry fails the hook.
+    read_systemd_start(p)
+    need(p.read(DURABLE_DIR/"grant.json",8192,0o400)==grant and
+         p.read(DURABLE_DIR/"grant.sig",64,0o400)==signature and
+         p.read(DROPIN,65536,0o644)==dropin and p.read(GUARD,262144,0o444)==guard and
+         p.read(DURABLE_DIR/"original-steady-policy.json",16384,0o400)==original and
+         p.read(DURABLE_DIR/"restore-witness.json",8192,0o400)==restore,
+         "DURABLE_START_EVIDENCE_CHANGED")
+    policy=authorize_start_transaction(admission,evidence,key,base,dropin,guard,
+                                      restore,grant,signature,int(time.time()))
+    publish_private_policy(p,installer,old,policy,acct.pw_gid)
+    print("KMJ_PRIVATE_DURABLE_START_POLICY=VERIFIED_ONE_HOUR",flush=True)
+
 def main():
     try:
-        need(sys.argv[1:]==["--inspect-original-evidence"],"DURABLE_PREFLIGHT_FIXED_OPERATION")
-        print(json.dumps(inspect_original_host(),sort_keys=True),flush=True)
+        if sys.argv[1:]==["--authorize-systemd-start"]:
+            authorize_systemd_start()
+        else:
+            need(sys.argv[1:]==["--inspect-original-evidence"],"DURABLE_PREFLIGHT_FIXED_OPERATION")
+            print(json.dumps(inspect_original_host(),sort_keys=True),flush=True)
         return 0
     except Refused as exc:
         print("KMJ_DURABLE_ORIGINAL_PREFLIGHT=BLOCKED_"+str(exc),flush=True)

@@ -227,4 +227,46 @@ class DurableStartGrantTests(unittest.TestCase):
             m.observed_start_pins(evidence,b"key",b"unit",b"dropin",b"guard",
                                   canonical(dict(witness,verified_at_epoch=self.now-20000)),self.now)
 
+    def test_exact_loaded_start_pre_identity_and_pg_dependency(self):
+        m=self.impl()
+        state={"LoadState":"loaded","FragmentPath":"/etc/systemd/system/"+m.CANDIDATE_UNIT,
+            "DropInPaths":str(m.DROPIN),"NeedDaemonReload":"no","User":"kmjmailprd",
+            "Group":"kmjmailprd","UnitFileState":"static","ActiveState":"activating",
+            "SubState":"start-pre","MainPID":"0","ControlPID":"123",
+            "Requires":m.PG_UNIT+" sysinit.target","After":m.PG_UNIT+" basic.target",
+            "Restart":"on-failure",
+            "ExecStartPre":f"{{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B {m.GUARD} --authorize-systemd-start ; ignore_errors=no ; pid=123 }}",
+            "ExecStart":f"{{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B {m.PROFILE} --steady-child ; ignore_errors=no ; pid=0 }}"}
+        m.validate_systemd_start(state,123)
+        for change in ({"ControlPID":"124"},{"ActiveState":"active"},{"MainPID":"100"},
+                       {"NeedDaemonReload":"yes"},{"DropInPaths":str(m.DROPIN)+" /tmp/other.conf"},
+                       {"Requires":"sysinit.target"},{"After":"basic.target"},
+                       {"User":"root"},{"ExecStartPre":state["ExecStartPre"].replace("ignore_errors=no","ignore_errors=yes")},
+                       {"ExecStartPre":state["ExecStartPre"]+" "+state["ExecStartPre"]},
+                       {"ExecStart":state["ExecStart"].replace("--steady-child","--recovery-child")}):
+            with self.subTest(change=change):
+                with self.assertRaises(m.Refused):m.validate_systemd_start(dict(state,**change),123)
+
+    def test_guard_dropin_keeps_original_main_exec_and_fixed_pre_start(self):
+        m=self.impl()
+        actual=(Path(__file__).parent/"elite-private-durable-start.conf.example").read_text()
+        self.assertEqual(actual,m.DURABLE_DROPIN)
+        self.assertEqual(sum(l.startswith("ExecStartPre=") for l in actual.splitlines()),1)
+        self.assertNotIn("ExecStart=",actual)
+        self.assertNotIn("User=",actual)
+        self.assertNotIn("CapabilityBoundingSet=",actual)
+        self.assertIn("Requires="+m.PG_UNIT+"\n",actual)
+        self.assertIn("StartLimitBurst=3\n",actual)
+
+    def test_guard_not_runnable_from_mutable_checkout_or_nonroot(self):
+        from unittest.mock import patch
+        m=self.impl()
+        with patch.object(m.os,"getuid",return_value=0), \
+             patch.object(m.os,"geteuid",return_value=0), \
+             patch.object(m.socket,"gethostname",return_value="KMJ-elite"), \
+             patch.object(m,"inspect_profile") as inspect:
+            with self.assertRaisesRegex(m.Refused,"DURABLE_GUARD_ELITE_SYSTEMD_ONLY"):
+                m.authorize_systemd_start()
+            inspect.assert_not_called()
+
 if __name__=="__main__":unittest.main()

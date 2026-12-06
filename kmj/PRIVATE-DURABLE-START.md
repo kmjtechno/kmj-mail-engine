@@ -1,0 +1,35 @@
+# Private durable-start guard (source contract only)
+
+The original candidate stays installed, running and non-root. This source
+does not install a drop-in, sign a grant, enable a boot target or restart mail.
+
+The independently reviewed owner installation must preserve the ORIGINAL
+qualified steady-policy bytes before any replacement, at
+/etc/kmj-mail-engine/production-candidate/durable-start/original-steady-policy.json
+(root:root 0400, directory 0700). The signed grant.json, grant.sig and real
+restore-witness.json belong in the same fixed directory, mode 0400. The
+separately verified PGDMP archive must be retained as root:root 0400 under
+/var/lib/kmj-mail-engine/production-candidate/durable-evidence/restore-archive.pgdump
+(directory 0700). The witness must come from actual isolated restore evidence,
+not from this source or synthetic tests. The archive is limited to 1 GiB for
+this particular private candidate guard; larger archives require a reviewed
+new policy, not an override.
+
+The future installer must bind the exact guard and drop-in to a current
+independently approved merged head and the existing historical owner Ed25519
+key. The owner signs a grant over the observed pins. Do not enable/install
+until actual restore proof and the signed grant have been read back.
+
+The fixed systemd pre-start command runs as root only for the guard. The
+original non-root child and its existing filesystem/network/capability
+restrictions remain intact. Each start verifies current signed authorization,
+loaded unit/drop-in/control PID, original policy, actual archive, exact binary,
+private ports and isolated PG role/HBA, then atomically emits only the original
+one-hour private steady policy. Revoked, absent, stale or mismatched grant
+fails the pre-start command, even while the previous policy is unexpired.
+
+There is no installer or auto-enable authorization in this change. Actual
+systemd property formatting, privileged pre-start sandbox behavior, startup
+timing, and restart/reboot must be verified on ELITE before acceptance. Public
+routing, incumbent transport retirement, and production mailboxes remain
+separate gated milestones.
