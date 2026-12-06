@@ -1,0 +1,42 @@
+name: KMJ Elite public mail replacement policy contract
+
+on:
+  pull_request:
+    paths:
+      - 'kmj/elite-mail-public-cutover-gate.py'
+      - 'kmj/test_elite_mail_public_cutover_gate.py'
+      - 'kmj/elite-mail-public-frontdoor-contract.py'
+      - 'kmj/test_elite_mail_public_frontdoor_contract.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-contract.py'
+      - 'kmj/test_elite_mail_clamav_loopback_bridge_contract.py'
+      - '.github/workflows/kmj-elite-mail-public-cutover-gate.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/elite-mail-public-cutover-gate.py'
+      - 'kmj/test_elite_mail_public_cutover_gate.py'
+      - 'kmj/elite-mail-public-frontdoor-contract.py'
+      - 'kmj/test_elite_mail_public_frontdoor_contract.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-contract.py'
+      - 'kmj/test_elite_mail_clamav_loopback_bridge_contract.py'
+      - '.github/workflows/kmj-elite-mail-public-cutover-gate.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  public-mail-cutover-policy:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify no legacy loss, old service stop or premature cutover permitted
+        run: |
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_public_*.py' -v
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_clamav_*.py' -v
+          echo 'KMJ_MAIL_CUTOVER=OFFLINE_POLICY_ONLY_NO_HOST_MUTATION'
+      - name: Compile pure gate
+        run: python3 -B -m py_compile kmj/elite-mail-public-cutover-gate.py kmj/elite-mail-public-frontdoor-contract.py kmj/elite-mail-clamav-loopback-bridge-contract.py
