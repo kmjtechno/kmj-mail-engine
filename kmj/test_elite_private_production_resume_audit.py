@@ -253,4 +253,82 @@ class CheckpointAuditTests(unittest.TestCase):
         self.assertNotIn("p.provision(",s)
         self.assertNotIn("p.create_cluster(",s)
         self.assertNotIn("pg_dropcluster",s)
+class RenewalAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.now=2_000_000
+        self.original_expiry=self.now-60
+        self.expected={
+            "schema":1,"scope":"ELITE_PRIVATE_REAL_DOMAIN_CANDIDATE_RECOVERY_ONLY",
+            "host":"KMJ-elite","source_sha":"a"*40,
+            "original_manifest_sha256":"b"*64,"cargo_lock_sha256":"c"*64,
+            "binary_sha256":"d"*64,"binary_bytes":92545472,"ci_run_id":12345,
+            "profile_sha256":"e"*64,"config_sha256":"f"*64,"accounts_sha256":"0"*64,
+        }
+        self.doc=dict(self.expected,issued_at=self.now-1,expires_at=self.now+7200)
+
+    def raw(self,doc):
+        import json
+        return (json.dumps(doc,sort_keys=True,separators=(",",":"))+"\n").encode()
+
+    def test_fresh_exact_owner_envelope_is_accepted_as_private_admission_only(self):
+        validate=getattr(m,"validate_renewal",None)
+        self.assertTrue(callable(validate),"private owner-signed renewal validator is missing")
+        self.assertEqual(validate(self.raw(self.doc),self.now,self.expected,self.original_expiry),self.doc)
+
+    def test_renewal_denies_wrong_scope_identity_types_and_unsafe_time(self):
+        validate=getattr(m,"validate_renewal",None)
+        self.assertTrue(callable(validate),"private owner-signed renewal validator is missing")
+        mutations=[
+            {"scope":"PUBLIC_PRODUCTION"}, {"source_sha":"b"*40},
+            {"original_manifest_sha256":"0"*64},{"binary_sha256":"0"*64},
+            {"config_sha256":"0"*64},{"accounts_sha256":"1"*64},
+            {"binary_bytes":True},{"ci_run_id":"12345"},{"schema":True},
+            {"issued_at":self.now+1},{"issued_at":self.original_expiry-1},
+            {"expires_at":self.now-1},{"expires_at":self.now+4499},
+            {"expires_at":self.doc["issued_at"]+86401},{"extra":True},
+        ]
+        for update in mutations:
+            with self.subTest(update=update):
+                with self.assertRaises(m.Refused):
+                    validate(self.raw(dict(self.doc,**update)),self.now,self.expected,self.original_expiry)
+        with self.assertRaises(m.Refused):
+            validate(b'{"schema":1,"schema":1}',self.now,self.expected,self.original_expiry)
+
+    def test_actual_ed25519_signature_is_required_for_fresh_envelope(self):
+        import tempfile
+        import subprocess
+        admission_spec=importlib.util.spec_from_file_location(
+            "synthetic_admission",Path(__file__).with_name("elite-staging-admission.py"))
+        admission=importlib.util.module_from_spec(admission_spec)
+        admission_spec.loader.exec_module(admission)
+        verify=getattr(m,"verify_owner_signed_renewal",None)
+        self.assertTrue(callable(verify),"signed renewal verification is missing")
+        # Disposable CI fixture only, never a production signing key.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);priv=root/"fixture.pem";pub=root/"fixture.pub"
+            doc=root/"manifest.json";sig=root/"manifest.sig"
+            subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(priv)],
+                           check=True,capture_output=True)
+            subprocess.run(["openssl","pkey","-in",str(priv),"-pubout","-out",str(pub)],
+                           check=True,capture_output=True)
+            doc.write_bytes(self.raw(self.doc))
+            subprocess.run(["openssl","pkeyutl","-sign","-rawin","-inkey",str(priv),
+                            "-in",str(doc),"-out",str(sig)],check=True,capture_output=True)
+            def check():
+                with pub.open("rb") as k,doc.open("rb") as raw,sig.open("rb") as signature:
+                    return verify(admission,k,raw,signature,self.now,self.expected,self.original_expiry)
+            self.assertEqual(check(),self.doc)
+            # A changed but otherwise valid time field invalidates the signature.
+            doc.write_bytes(self.raw(dict(self.doc,expires_at=self.now+7100)))
+            with self.assertRaises(admission.Refused):
+                check()
+
+    def test_nested_refusal_reason_is_safe_and_actionable(self):
+        render=getattr(m,"blocker_code",None)
+        self.assertTrue(callable(render),"nested blocker classifier is missing")
+        foreign=type("Refused",(ValueError,),{})
+        self.assertEqual(render(foreign("APPROVAL_WINDOW")),"APPROVAL_WINDOW")
+        self.assertEqual(render(foreign("unexpected sensitive detail")),"Refused")
+        self.assertEqual(render(OSError("secret synthetic text")),"OSError")
+
 if __name__=="__main__":unittest.main()

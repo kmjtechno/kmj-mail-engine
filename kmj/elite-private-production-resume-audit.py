@@ -128,6 +128,91 @@ def verify_file(path,uid,gid,mode,kind="file"):
     need(s.st_uid==uid and s.st_gid==gid and stat.S_IMODE(s.st_mode)==mode and
          (stat.S_ISREG(s.st_mode) and s.st_nlink==1 if kind=="file" else stat.S_ISDIR(s.st_mode)),
          "CANDIDATE_PATH_IDENTITY")
+def validate_renewal(raw,now,expected,original_expiry):
+    """A distinct, short-lived, owner-signed private recovery envelope.
+
+    Expected immutable fields come exclusively from the original reviewed
+    manifest/profile and current root-owned candidate config/account files.
+    No new release, public cutover, old-manifest rewrite or unsigned grant.
+    """
+    need(type(raw) is bytes and 0<len(raw)<=8192,"RENEWAL_MANIFEST_SIZE")
+    doc=strict(raw)
+    need(type(doc) is dict and set(doc)==set(expected)|{"issued_at","expires_at"},
+         "RENEWAL_FIELDS")
+    need(all(type(doc[key]) is type(value) and doc[key]==value
+             for key,value in expected.items()),"RENEWAL_IDENTITY")
+    issued,expires=doc["issued_at"],doc["expires_at"]
+    need(type(issued) is int and type(expires) is int and
+         type(now) is int and type(original_expiry) is int and
+         original_expiry<=issued<=now<expires<=issued+86400 and
+         expires-now>=4500,"RENEWAL_APPROVAL_WINDOW")
+    return doc
+
+def verify_owner_signed_renewal(admission,key,raw,signature,now,expected,original_expiry):
+    doc=validate_renewal(raw.read(8193),now,expected,original_expiry)
+    raw.seek(0);key.seek(0)
+    # The installed, independently pinned Ed25519 verifier validates the
+    # exact bytes against the very same owner key; no new trust root.
+    admission.verify_signature(key,raw,signature)
+    return doc
+
+def verify_candidate_admission(p,install,raw_profile,config_sha,accounts_sha,now):
+    admission=install.load_admission()
+    # Preserve the ORIGINAL immutable signed manifest and exact pin. Checking
+    # its historical structure at issuance is NOT current authorization.
+    # A fresh original still follows the existing complete admission gate.
+    with install.trusted_open(install.CANDIDATE/"manifest.json",8192,0o400) as f:
+        old_raw=f.read(8193)
+    history=strict(old_raw)
+    need(type(history) is dict and type(history.get("issued_at")) is int,
+         "ORIGINAL_MANIFEST_ISSUANCE")
+    original=install.verify_manifest_pins(old_raw,history["issued_at"])
+    need(original["issued_at"]<=now,"ORIGINAL_MANIFEST_NOT_YET_VALID")
+    if now<original["expires_at"]:
+        signed=admission.admit(p.SOURCE)
+        need(signed.get("owner_signature_verified") is True and
+             signed.get("binary_verified") is True and
+             signed.get("source_sha")==p.SOURCE and
+             signed.get("binary_sha256")==p.BINARY_SHA,
+             "SIGNED_ADMISSION_NOT_VERIFIED")
+        return "ORIGINAL"
+
+    # Only the expired historical admission path can use this separate
+    # owner authorization. All original release/build pins and bytes remain
+    # mandatory, including the historical signature and immutable artifact.
+    renewal=p.ETC/"admission-renewal"
+    need(os.path.lexists(renewal),"OWNER_SIGNED_RENEWAL_REQUIRED")
+    expected={
+        "schema":1,"scope":"ELITE_PRIVATE_REAL_DOMAIN_CANDIDATE_RECOVERY_ONLY",
+        "host":"KMJ-elite","source_sha":p.SOURCE,
+        "original_manifest_sha256":install.MANIFEST,
+        "cargo_lock_sha256":original["cargo_lock_sha256"],
+        "binary_sha256":p.BINARY_SHA,"binary_bytes":p.BINARY_BYTES,
+        "ci_run_id":original["ci_run_id"],"profile_sha256":sha(raw_profile),
+        "config_sha256":config_sha,"accounts_sha256":accounts_sha,
+    }
+    with admission.trusted_file(admission.KEY,4096) as key, \
+         install.trusted_open(install.CANDIDATE/"manifest.json",8192,0o400) as old, \
+         admission.trusted_file(install.CANDIDATE/"manifest.sig",64) as old_sig, \
+         admission.trusted_file(install.CANDIDATE/"kmj-mail-engine",admission.MAX_BINARY) as binary, \
+         install.trusted_open(renewal/"manifest.json",8192,0o400) as fresh, \
+         install.trusted_open(renewal/"manifest.sig",64,0o400) as fresh_sig:
+        need(old.read(8193)==old_raw,"ORIGINAL_MANIFEST_CHANGED")
+        old.seek(0)
+        admission.verify_signature(key,old,old_sig)
+        digest,size=admission.hash_stream(binary,admission.MAX_BINARY)
+        need(digest==p.BINARY_SHA and size==p.BINARY_BYTES,
+             "ORIGINAL_ADMISSION_BINARY_CHANGED")
+        verify_owner_signed_renewal(admission,key,fresh,fresh_sig,now,expected,
+                                    original["expires_at"])
+    return "OWNER_SIGNED_PRIVATE_RENEWAL"
+
+def blocker_code(exc):
+    # Nested pinned modules each define their own Refused class. Return only
+    # bounded categorical codes, never raw exceptions or tracebacks.
+    reason=str(exc) if type(exc).__name__=="Refused" else type(exc).__name__
+    return reason if re.fullmatch("[A-Z0-9_]{1,128}",reason) else type(exc).__name__
+
 def inventory(p,raw_profile,boot,install):
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
          "OWNER_ELITE_ROOT_ONLY")
@@ -178,10 +263,10 @@ def inventory(p,raw_profile,boot,install):
              and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o550 and
              st.st_size==p.BINARY_BYTES and hashlib.file_digest(f,"sha256").hexdigest()==p.BINARY_SHA,
              "CANDIDATE_BINARY_DRIFT")
-    signed=install.load_admission().admit(p.SOURCE)
-    need(signed.get("owner_signature_verified") is True and
-         signed.get("binary_verified") is True and signed.get("source_sha")==p.SOURCE,
-         "SIGNED_ADMISSION_NOT_VERIFIED")
+    admitted=verify_candidate_admission(p,install,raw_profile,
+        rec["config_sha256"],sha(trusted_root(p.ETC/"accounts.json",16384,0o600)),
+        int(time.time()))
+    print("KMJ_CANDIDATE_RESUME_ADMISSION="+admitted,flush=True)
     # The separately owned PG cluster is already online. Check its fixed HBA
     # and role against original reviewed security policy. No SQL mutations.
     need(p.pgsql("SHOW port;")==str(p.PGPORT) and
@@ -515,7 +600,5 @@ def owner_token(p):
 if __name__=="__main__":
     try:main()
     except BaseException as exc:
-        reason=str(exc) if isinstance(exc,Refused) else type(exc).__name__
-        if not re.fullmatch("[A-Z0-9_]{1,128}",reason):reason=type(exc).__name__
-        print("KMJ_CANDIDATE_RESUME=BLOCKED_"+reason,flush=True)
+        print("KMJ_CANDIDATE_RESUME=BLOCKED_"+blocker_code(exc),flush=True)
         sys.exit(2)
