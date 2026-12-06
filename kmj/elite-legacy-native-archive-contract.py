@@ -158,13 +158,13 @@ def plan(rows,owner_id,owner_address=OWNER_ADDRESS):
     for row in sorted(sorted_rows,key=lambda r:r["id"]):
         raw,h=inert_mime(row,owner_address)
         parsed=BytesParser(policy=policy.default).parsebytes(raw)
-        need(parsed["From"]==ARCHIVE_FROM and parsed["To"]==owner_address
-             and parsed.get("X-KMJ-Legacy-Source-SHA256")==h
-             and parsed.get("X-KMJ-Legacy-Folder")==row["folder"]
-             and parsed.get_content_type()=="text/plain"
-             and not parsed.defects and
-             parsed.get_content().startswith("Archived copy of KMJ internal workspace mail."),
-             "ARCHIVE_MIME_ROUNDTRIP")
+        need(parsed["From"]==ARCHIVE_FROM,"ARCHIVE_MIME_ROUNDTRIP_FROM")
+        need(parsed["To"]==owner_address,"ARCHIVE_MIME_ROUNDTRIP_TO")
+        need(str(parsed.get("X-KMJ-Legacy-Source-SHA256", "")).strip()==h,"ARCHIVE_MIME_ROUNDTRIP_SHA")
+        need(parsed.get("X-KMJ-Legacy-Folder")==row["folder"],"ARCHIVE_MIME_ROUNDTRIP_FOLDER")
+        need(parsed.get_content_type()=="text/plain","ARCHIVE_MIME_ROUNDTRIP_TYPE")
+        need(not parsed.defects,"ARCHIVE_MIME_ROUNDTRIP_DEFECTS")
+        need(parsed.get_content().startswith("Archived copy of KMJ internal workspace mail."),"ARCHIVE_MIME_ROUNDTRIP_BODY")
         copies.append(ArchiveItem(row["id"],h,digest(raw),row["folder"],row["created_at"],
                                   row["read_at"] is not None,raw))
     pin=digest(canonical({"owner_id":owner_id,"owner_address":owner_address,
@@ -177,7 +177,7 @@ def verify_archive_record(item,raw,folder,source_digest):
          source_digest==item.original_sha256,"ARCHIVE_EXACT_BLOB_READBACK")
     parsed=BytesParser(policy=policy.default).parsebytes(raw)
     need(parsed.get("X-KMJ-Legacy-Origin")==ORIGIN and
-         parsed.get("X-KMJ-Legacy-Source-SHA256")==item.original_sha256 and
+         str(parsed.get("X-KMJ-Legacy-Source-SHA256", "")).strip()==item.original_sha256 and
          parsed.get("X-KMJ-Legacy-Row-ID")==str(item.original_id) and
          parsed.get("X-KMJ-Legacy-Folder")==item.original_folder and
          parsed["To"]==OWNER_ADDRESS and parsed["From"]==ARCHIVE_FROM,
