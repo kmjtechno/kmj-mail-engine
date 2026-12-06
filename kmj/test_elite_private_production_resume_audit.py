@@ -17,7 +17,7 @@ def basic():
         "Domain":[{"id":"domain","name":"kmjtechno.com"}],
         "Account":[{"id":"admin","name":"admin"}],
         "Certificate":[],"NetworkListener":[],
-        "MtaStageRcpt":[{"id":"rcpt"}],"SystemSettings":[{"id":"settings"}]
+        "MtaStageRcpt":[{"id":"singleton"}],"SystemSettings":[{"id":"singleton"}]
     }
 class CheckpointAuditTests(unittest.TestCase):
     def setUp(self):
@@ -253,6 +253,78 @@ class CheckpointAuditTests(unittest.TestCase):
         self.assertNotIn("p.provision(",s)
         self.assertNotIn("p.create_cluster(",s)
         self.assertNotIn("pg_dropcluster",s)
+class SingletonRegistryTests(unittest.TestCase):
+    """Native GET without ids enumerates only persisted singleton rows.
+
+    Pinned 052c22c7 get.rs returns a default Object when the exact singleton
+    ID is requested. No default is manufactured by the recovery script.
+    """
+    def fake_api(self,kind,op,args):
+        self.assertEqual(op,"get")
+        if kind in ("MtaStageRcpt","SystemSettings"):
+            if "ids" not in args:
+                return {"list":[],"notFound":[]}
+            self.assertEqual(args["ids"],["singleton"])
+            return {"list":[{"id":"singleton"}],"notFound":[]}
+        return {"list":basic()[kind],"notFound":[]}
+
+    def test_real_empty_persisted_singletons_are_resolved_by_exact_id(self):
+        p=Mock()
+        p.DOMAIN="kmjtechno.com"
+        p.ACCOUNTS=("info","mail-pilot","qa-private")
+        p.start_recovery.return_value=123
+        p.registry.side_effect=lambda _b,_pid,_a,k,o,q:self.fake_api(k,o,q)
+        self.assertEqual(m.get_registry(p,Mock(),"synthetic")["class"],
+                         "INITIAL_BOOTSTRAP_ONLY")
+        p.stop_recovery.assert_called_once()
+        self.assertEqual(p.registry.call_count,8)
+
+    def test_foreign_or_multiple_singleton_records_remain_blocked(self):
+        for rows in ([{"id":"foreign"}],[{"id":"singleton"},{"id":"foreign"}]):
+            with self.subTest(rows=rows):
+                def api(kind,op,args):
+                    if kind=="MtaStageRcpt":
+                        return {"list":rows,"notFound":[]}
+                    return self.fake_api(kind,op,args)
+                p=Mock()
+                p.DOMAIN="kmjtechno.com"
+                p.ACCOUNTS=("info","mail-pilot","qa-private")
+                p.start_recovery.return_value=123
+                p.registry.side_effect=lambda _b,_pid,_a,k,o,q:api(k,o,q)
+                with self.assertRaises(m.Refused):m.get_registry(p,Mock(),"synthetic")
+                p.stop_recovery.assert_called_once()
+
+    def test_missing_explicit_singleton_never_synthesized(self):
+        for bad in ({"list":[],"notFound":[]},
+                    {"list":[{"id":"foreign"}],"notFound":[]},
+                    {"list":[{"id":"singleton"}],"notFound":["singleton"]}):
+            def api(kind,op,args):
+                if kind=="MtaStageRcpt" and "ids" in args:return bad
+                return self.fake_api(kind,op,args)
+            p=Mock()
+            p.DOMAIN="kmjtechno.com"
+            p.ACCOUNTS=("info","mail-pilot","qa-private")
+            p.start_recovery.return_value=123
+            p.registry.side_effect=lambda _b,_pid,_a,k,o,q:api(k,o,q)
+            with self.assertRaises(m.Refused):m.get_registry(p,Mock(),"synthetic")
+            p.stop_recovery.assert_called_once()
+
+    def test_provision_lookup_retains_effective_relay_properties_and_set_payload(self):
+        adapt=getattr(m,"singleton_registry_call",None)
+        self.assertTrue(callable(adapt),"native singleton adapter missing")
+        def api(kind,op,args):
+            if op=="set":
+                return {"updated":{"singleton":None}}
+            if "ids" not in args:return {"list":[],"notFound":[]}
+            self.assertEqual(args,{"ids":["singleton"],"properties":["id","allowRelaying"]})
+            return {"list":[{"id":"singleton","allowRelaying":{"else":"false"}}],"notFound":[]}
+        call=Mock(side_effect=api)
+        self.assertEqual(adapt(call,"MtaStageRcpt","get",{"properties":["id","allowRelaying"]})
+                         ["list"][0]["allowRelaying"],{"else":"false"})
+        payload={"update":{"singleton":{"allowRelaying":{"else":"false"}}}}
+        self.assertEqual(adapt(call,"MtaStageRcpt","set",payload),{"updated":{"singleton":None}})
+        call.assert_called_with("MtaStageRcpt","set",payload)
+
 class RenewalAdmissionTests(unittest.TestCase):
     def setUp(self):
         self.now=2_000_000
