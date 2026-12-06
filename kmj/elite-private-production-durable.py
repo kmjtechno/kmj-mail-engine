@@ -360,7 +360,7 @@ DROPIN=Path("/etc/systemd/system")/(CANDIDATE_UNIT+".d")/"90-kmj-durable-start.c
 DURABLE_DIR=Path("/etc/kmj-mail-engine/production-candidate/durable-start")
 ARCHIVE=Path("/var/lib/kmj-mail-engine/production-candidate/durable-evidence/restore-archive.pgdump")
 ARCHIVE_MAX=1024*1024*1024
-DURABLE_DROPIN="[Unit]\nRequires=postgresql@16-kmjmailprd.service\nAfter=postgresql@16-kmjmailprd.service\nStartLimitIntervalSec=300\nStartLimitBurst=3\n\n[Service]\n# Fixed, independently reviewed root pre-start guard only. The original\n# non-root ExecStart, capability and network restrictions remain unchanged.\nExecStartPre=+/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-private-production-durable.py --authorize-systemd-start\nRestart=on-failure\nRestartSec=10s\nTimeoutStartSec=180s\n"
+DURABLE_DROPIN="[Unit]\nRequires=postgresql@16-kmjmailprd.service\nAfter=postgresql@16-kmjmailprd.service\nStartLimitIntervalSec=300\nStartLimitBurst=3\n\n[Service]\n# Fixed, independently reviewed root pre-start guard only. The original\n# non-root ExecStart, capability and network restrictions remain unchanged.\nExecStartPre=+/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-private-production-durable.py --authorize-systemd-start\nRestart=on-failure\nRestartSec=10s\nTimeoutStartSec=180s\n\n[Install]\nWantedBy=multi-user.target\n"
 
 def root_directory(path,mode,gid=0):
     for parent in reversed(path.parents):
@@ -377,7 +377,7 @@ def validate_systemd_start(state,pid):
          state.get("FragmentPath")=="/etc/systemd/system/"+CANDIDATE_UNIT and
          state.get("DropInPaths")==str(DROPIN) and state.get("NeedDaemonReload")=="no" and
          state.get("User")==state.get("Group")=="kmjmailprd" and
-         state.get("UnitFileState") in ("static","enabled") and
+         state.get("UnitFileState") in ("static","disabled","enabled") and
          state.get("ActiveState")=="activating" and state.get("SubState")=="start-pre" and
          state.get("MainPID")=="0" and type(pid) is int and pid>1 and
          state.get("ControlPID")==str(pid),"DURABLE_SYSTEMD_START_IDENTITY")

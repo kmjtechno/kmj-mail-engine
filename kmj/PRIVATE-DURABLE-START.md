@@ -47,3 +47,20 @@ only that scratch cluster. It verifies the original live PID and evidence before
 and after. Only then does it preserve the fixed root-only original policy,
 archive and restore witness. It does not sign, install the startup guard,
 restart any existing service or cut over. Actual owner run and readback required.
+
+## Exact-reviewed grant and guard installer
+
+The new elite-private-durable-install.py must be independently reviewed and
+merged as PR #41, all checks green. Download the exact pinned installer into a
+new root:root 0600 /run/kmj-mail-durable-install-<random>.py. Run
+--prepare-grant FULL_REVIEWED_HEAD only after actual restore preparation passes.
+It verifies the independently reviewed source and root-owned evidence, stages
+one 30-day unsigned grant, and never extends a preexisting grant. The owner
+must sign those exact bytes with the historical local Ed25519 private key;
+keep the resulting grant.sig root:root 0400 in the fixed durable-start directory.
+Never send the private key or signature-generation credentials to the browser.
+Then --install-signed FULL_REVIEWED_HEAD verifies the signed grant and stages
+the exact guard/drop-in, verifies the unit, reloads systemd and confirms the
+same running PID. No restart or enable is performed. The new Install section
+allows a later separately qualified boot enable. Restart and reboot proof,
+actual systemd sandbox behavior, and public cutover remain explicit gates.
