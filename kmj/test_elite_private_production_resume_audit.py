@@ -253,4 +253,54 @@ class CheckpointAuditTests(unittest.TestCase):
         self.assertNotIn("p.provision(",s)
         self.assertNotIn("p.create_cluster(",s)
         self.assertNotIn("pg_dropcluster",s)
+class StagingRenewalTests(unittest.TestCase):
+    def setUp(self):
+        self.original={"schema":1,"scope":"ELITE_STAGING_ONLY","host":"KMJ-elite",
+            "source_sha":"a"*40,"cargo_lock_sha256":"b"*64,"binary_sha256":"c"*64,
+            "binary_bytes":123,"ci_run_id":42,"issued_at":100,"expires_at":200}
+        self.adm=Mock()
+        self.adm.manifest.side_effect=lambda raw,source,now: m.strict(raw)
+    def test_renewal_keeps_exact_release_identity(self):
+        renewed=dict(self.original,issued_at=201,expires_at=86601)
+        raw=m.validate_renewal(self.adm,"a"*40,self.original,renewed,201)
+        self.assertEqual(m.strict(raw),renewed)
+        self.adm.manifest.assert_called_once_with(raw,"a"*40,201)
+    def test_scope_artifact_and_ci_drift_refused(self):
+        for key,value in (("scope","PRODUCTION"),("binary_sha256","d"*64),
+                          ("source_sha","e"*40),("ci_run_id",43),("binary_bytes",124),
+                          ("cargo_lock_sha256","f"*64)):
+            renewed=dict(self.original,issued_at=201,expires_at=86601)
+            renewed[key]=value
+            with self.assertRaisesRegex(m.Refused,"RENEWAL_SCOPE_OR_TIME_DRIFT"):
+                m.validate_renewal(self.adm,"a"*40,self.original,renewed,201)
+    def test_overlap_refused(self):
+        with self.assertRaisesRegex(m.Refused,"RENEWAL_SCOPE_OR_TIME_DRIFT"):
+            m.validate_renewal(self.adm,"a"*40,self.original,
+                               dict(self.original,issued_at=199,expires_at=300),200)
+    def test_real_admission_time_guard_is_not_replaced(self):
+        ap=Path(__file__).with_name("elite-staging-admission.py")
+        asp=importlib.util.spec_from_file_location("actual_admission",ap)
+        adm=importlib.util.module_from_spec(asp)
+        asp.loader.exec_module(adm)
+        for issued,expiry,now in ((201,300,300),(201,300,200),(201,86602,202)):
+            with self.assertRaisesRegex(adm.Refused,"APPROVAL_WINDOW"):
+                m.validate_renewal(adm,"a"*40,self.original,
+                                   dict(self.original,issued_at=issued,expires_at=expiry),now)
+        self.assertEqual(m.strict(m.validate_renewal(adm,"a"*40,self.original,
+             dict(self.original,issued_at=201,expires_at=86601),202))["issued_at"],201)
+    def test_signature_length_refused_before_file_access(self):
+        with self.assertRaisesRegex(m.Refused,"RENEWAL_SIGNATURE_SIZE"):
+            m.verify_renewal_signature(self.adm,b"synthetic",b"short")
+        self.adm.trusted_file.assert_not_called()
+    def test_existing_receipt_never_overwritten(self):
+        p=Mock()
+        p.ETC=Path("/synthetic")
+        with patch.object(m.os,"getuid",return_value=0),patch.object(m.os,"geteuid",return_value=0),\
+             patch.object(m.socket,"gethostname",return_value="KMJ-elite"),\
+             patch.object(m,"prove_original_review"),patch.object(m,"verify_file"),\
+             patch.object(m.os.path,"lexists",return_value=True):
+            with self.assertRaisesRegex(m.Refused,"RENEWAL_ALREADY_EXISTS"):
+                m.renew_staging_admission(p,Mock(),b"synthetic")
+        p.write.assert_not_called()
+
 if __name__=="__main__":unittest.main()
