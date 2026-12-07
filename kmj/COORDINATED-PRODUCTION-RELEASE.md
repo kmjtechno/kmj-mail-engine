@@ -28,9 +28,13 @@ checks. No host installer is authorized by this document alone.
 - Preserve the original signed private binary, policy, verified backup,
   actual isolated restore and owner-signed grant. Verify actual private
   durable restart and health observer without switching public mail.
-- Complete owner/staff native transport and mailbox mapping, real scan and
-  migration lease, source/target reconciliation, and public frontdoor/rollback
-  qualification. Neither UI tests nor offline archive tests prove live import.
+- Complete owner/staff native transport and mailbox mapping, real SMTP DATA
+  scan, and public frontdoor/rollback qualification. The V4 history policy
+  admits either exact verified migration with a real writer lease or the
+  owner's separately approved backup-only fresh-mailbox path. The latter
+  requires complete legacy source versus restored encrypted offsite backup
+  reconciliation and excludes live historical import. Neither path waives
+  outstanding queue/retry reconciliation or rollback evidence.
 - Activate the reviewed Platform and mail authority in one controlled change
   window. Ensure one authoritative mail transport, no dual dispatch or
   legacy SMTP/Brevo fallback, with retained rollback. Verify actual external
@@ -41,3 +45,21 @@ checks. No host installer is authorized by this document alone.
 
 No production mutation is performed by this source integration. CI success
 is not an installation, restart, deliverability, or cutover receipt.
+
+## Private Milter bridge admission
+
+The reviewed bridge installer is a separate, private-only prerequisite. It
+requires exact reviewed installer/contract bytes copied into a root-owned
+0700 directory and verified out of band by the root operator. Run its
+`--preflight` first, then `--activate-private-bridge --confirm
+OWNER_ACTIVATE_PRIVATE_MILTER_BRIDGE_ONLY` only under the independently
+approved exact head. It admits only absent dedicated unit files, an unused
+loopback 7357 and an absent dedicated nftables table. It verifies existing
+milter identity and V6 option negotiation, installs a dedicated UID output
+fence before the socket, and verifies the candidate UID allowed and unrelated
+UID refused. Failures roll back only newly created artifacts; ambiguous state
+requires review rather than replay. No incumbent service restarts or boot
+enable. A UID probe is not proof that the confined native service can connect.
+Continuous firewall enforcement, native profile admission and actual SMTP
+DATA scanning/outage behavior are separate prerequisites. Never claim public
+mail qualification from this bridge receipt.
