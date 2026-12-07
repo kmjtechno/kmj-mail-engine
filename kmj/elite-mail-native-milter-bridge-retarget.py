@@ -195,9 +195,12 @@ def replace_bytes(path,expected,updated):
     need(path.read_bytes()==updated,"RETARGET_UNIT_REPLACE_READBACK")
 
 def probe_target(bridge,scanner,pids,baseline,files,uid):
-    bridge.verify_bridge_units(True)
+    # The proxy is socket-activated; an active listener does not imply its
+    # service is running until the first owned Milter negotiation. Trigger
+    # with the exact allowed native UID before requiring full service state.
     bridge.verify_fence(uid)
     bridge.uid_probe("kmjmailprd","allowed")
+    bridge.verify_bridge_units(True)
     bridge.uid_probe("nobody","denied")
     state=run([SC,"show","--all","--no-pager","--property=ExecStart,Requires,After",
                "--",SERVICE],"RETARGET_EFFECTIVE_UNIT")
@@ -240,9 +243,9 @@ def rollback(bridge,files,uid):
     run([SC,"start",SOCKET],"RETARGET_ROLLBACK_SOCKET_START",timeout=35)
     need(all(bridge.read_root(p,65536)==old for p,(old,_) in files.items()),
          "RETARGET_ROLLBACK_FILE_DRIFT")
-    bridge.verify_bridge_units(True)
     bridge.verify_fence(uid)
     bridge.uid_probe("kmjmailprd","allowed")
+    bridge.verify_bridge_units(True)
     bridge.uid_probe("nobody","denied")
 
 def rollback_owner(bridge,scanner,front):
