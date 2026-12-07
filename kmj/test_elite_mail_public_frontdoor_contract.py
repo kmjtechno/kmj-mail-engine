@@ -131,7 +131,8 @@ class FrontdoorTests(unittest.TestCase):
         for line in ("OnInfected Reject","OnFail Defer","OnClean Accept",
                      "MilterSocket unix:"+m.NATIVE_MILTER_SOCKET,
                      "ClamdSocket unix:"+m.NATIVE_CLAMD_SOCKET,"MilterSocketMode 600",
-                     "Foreground yes","FixStaleSocket no","AddHeader No"):
+                     "Foreground yes","FixStaleSocket no","AddHeader No",
+                     "TemporaryDirectory /run/kmj-mail-native-milter"):
             self.assertIn(line,cfg.splitlines())
         for option in ("OnInfected Quarantine","LocalNet","AllowList","SkipAuthenticated",
                        "VirusAction","MilterSocket inet:"):
@@ -158,6 +159,7 @@ class FrontdoorTests(unittest.TestCase):
             {"proposed_mta_stage_data_patch":{"maxMessageSize":{"else":"0"}}},
             {"config_text":policy["config_text"].replace("OnInfected Reject","OnInfected Quarantine")},
             {"config_text":policy["config_text"]+"SkipAuthenticated .*\n"},
+            {"config_text":policy["config_text"].replace("TemporaryDirectory /run/kmj-mail-native-milter","TemporaryDirectory /tmp")},
             {"host_mutation":True},
         ):
             with self.subTest(update=update),self.assertRaises(m.Refused):
