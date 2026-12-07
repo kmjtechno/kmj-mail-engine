@@ -93,14 +93,14 @@ def target_files(bridge,plan,uid):
     svc=UNIT_DIR/SERVICE
     need(sock in old and svc in old and len(old)==4,"RETARGET_BASE_FILES")
     new_sock=old[sock]
-    for o,n in ((b"Requires="+OLD_UNIT,b"Requires="+NEW_UNIT),
-                (b"After="+OLD_UNIT,b"After="+NEW_UNIT),
+    for o,n in ((b"Requires="+OLD_UNIT.encode(),b"Requires="+NEW_UNIT.encode()),
+                (b"After="+OLD_UNIT.encode(),b"After="+NEW_UNIT.encode()),
                 (b"ConditionPathExists="+OLD_SOCK.encode(),
                  b"ConditionPathExists="+NEW_SOCK.encode())):
         new_sock=swap_exact(new_sock,o,n,"RETARGET_SOCKET_TEMPLATE")
     new_svc=old[svc]
-    for o,n in ((b"Requires="+OLD_UNIT,b"Requires="+NEW_UNIT),
-                (b"After="+OLD_UNIT,b"After="+NEW_UNIT),
+    for o,n in ((b"Requires="+OLD_UNIT.encode(),b"Requires="+NEW_UNIT.encode()),
+                (b"After="+OLD_UNIT.encode(),b"After="+NEW_UNIT.encode()),
                 (b" --connections-max=64 "+OLD_SOCK.encode(),
                  b" --connections-max=64 "+NEW_SOCK.encode())):
         new_svc=swap_exact(new_svc,o,n,"RETARGET_SERVICE_TEMPLATE")
