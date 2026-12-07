@@ -1,0 +1,338 @@
+"""Fixed private candidate migration I/O, not a host activation tool.
+
+The reviewed owner-only migration driver must supply an immutable source plan,
+an actually held exclusive writer lease, observed target process/listener
+identity, the trusted private CA and exact server certificate SHA-256, the
+single mailbox's password, and the actual ClamAV peer identity. No standalone
+entry point, credential-file access, public DNS, SMTP, registry methods,
+mailbox creation, deletion, shell execution or service changes.
+
+Transport scope is a second boundary; existing migration orchestration still
+must scan every pending source, check target state, and reconcile every byte.
+Any uncertain upload/import poisons this transport: a newly reviewed lease
+and fresh target inventory are required to resume.
+"""
+import base64
+import hashlib
+import http.client
+import json
+from pathlib import Path
+import re
+import socket
+import ssl
+import stat
+import struct
+import time
+
+JMAP_HOST="127.0.0.1"
+JMAP_PORT=38443
+OWNER="info@kmjtechno.com"
+ARCHIVE="Legacy Internal Archive"
+CLAMD_SOCKET=Path("/run/clamav/clamd.ctl")
+CORE="urn:ietf:params:jmap:core"
+MAIL="urn:ietf:params:jmap:mail"
+MAX_MIME=266240
+MAX_JSON=2*1024*1024
+MAX_REPLY=4096
+MAX_IDS=1000
+TIMEOUT=15
+TAG="kmj-legacy-io"
+META=["id","blobId","size","receivedAt","mailboxIds","keywords"]
+
+class Refused(ValueError):pass
+def need(ok,reason):
+    if not ok:raise Refused(reason)
+
+def identifier(value):
+    need(type(value) is str and re.fullmatch("[A-Za-z0-9_-]{1,255}",value),
+         "MIGRATION_IO_ID")
+    return value
+
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+
+def strict_json(raw):
+    def unique(pairs):
+        out={}
+        for key,value in pairs:
+            need(key not in out,"MIGRATION_IO_DUPLICATE_JSON")
+            out[key]=value
+        return out
+    try:
+        obj=json.loads(raw,object_pairs_hook=unique,parse_constant=lambda _:
+            (_ for _ in ()).throw(Refused("MIGRATION_IO_NONFINITE")))
+    except (UnicodeError,json.JSONDecodeError,RecursionError):
+        raise Refused("MIGRATION_IO_JSON") from None
+    need(type(obj) is dict,"MIGRATION_IO_JSON_OBJECT")
+    return obj
+
+def remaining(deadline):
+    seconds=deadline-time.monotonic()
+    need(seconds>0,"MIGRATION_IO_DEADLINE")
+    return seconds
+
+class PrivateTransport:
+    def __init__(self,contract,password,ca_pem,server_sha256,assert_lease,assert_target,mode):
+        need(type(password) is str and re.fullmatch("[!-~]{1,128}",password) and ":" not in password
+             and type(ca_pem) is str and 0<len(ca_pem)<=16384
+             and type(server_sha256) is str and re.fullmatch("[a-f0-9]{64}",server_sha256)
+             and callable(assert_lease) and callable(assert_target)
+             and mode in ("inbox","archive"),"MIGRATION_IO_CONTEXT")
+        try:
+            self._tls=ssl.create_default_context(cadata=ca_pem)
+            self._tls.minimum_version=ssl.TLSVersion.TLSv1_2
+        except (ValueError,OSError):
+            raise Refused("MIGRATION_IO_CA") from None
+        self._auth="Basic "+base64.b64encode((OWNER+":"+password).encode("ascii")).decode("ascii")
+        self._pin=server_sha256
+        self._lease=assert_lease
+        self._target=assert_target
+        self._contract=contract
+        self._mode=mode
+        self._aid=None
+        self._mailbox=None
+        self._ids=set()
+        self._blobs={}
+        self._pending=None
+        self._poisoned=False
+
+    def _guard(self):
+        need(self._lease() is True and self._target() is True,"MIGRATION_IO_LEASE_OR_TARGET")
+
+    def _ready(self):
+        need(not self._poisoned and self._aid is not None,"MIGRATION_IO_SESSION_REQUIRED")
+        self._guard()
+
+    def _request(self,method,path,body,kind,limit,*,upload=False):
+        # Only internal callers construct these paths from verified fixed-scope
+        # identifiers. No redirect handler, proxy, supplied endpoint or retry.
+        self._guard()
+        deadline=time.monotonic()+TIMEOUT
+        conn=http.client.HTTPSConnection(JMAP_HOST,JMAP_PORT,context=self._tls,
+                                         timeout=remaining(deadline))
+        try:
+            conn.connect()
+            peer=conn.sock
+            need(peer is not None and peer.getpeername()==(JMAP_HOST,JMAP_PORT)
+                 and sha(peer.getpeercert(binary_form=True))==self._pin,
+                 "MIGRATION_IO_TLS_PEER")
+            # Do not transmit even the credential until peer and lease pass.
+            self._guard()
+            peer.settimeout(remaining(deadline))
+            headers={"Authorization":self._auth,"Accept":kind,"Accept-Encoding":"identity",
+                     "Content-Type":"message/rfc822" if upload else "application/json",
+                     "Connection":"close"}
+            conn.request(method,path,body=body,headers=headers)
+            peer.settimeout(remaining(deadline))
+            response=conn.getresponse()
+            need(response.status in ((200,201) if upload else (200,)) and
+                 response.getheader("Content-Encoding","identity").lower()=="identity" and
+                 response.getheader("Content-Type","").split(";",1)[0].strip().lower()==kind,
+                 "MIGRATION_IO_HTTP")
+            lengths=[v for k,v in response.getheaders() if k.lower()=="content-length"]
+            need(len(lengths)<=1 and (not lengths or
+                 (re.fullmatch("[0-9]{1,10}",lengths[0]) and int(lengths[0])<=limit)),
+                 "MIGRATION_IO_HTTP_LENGTH")
+            raw=bytearray()
+            # read1 closes the response/socket when the final Content-Length
+            # byte arrives (especially HTTP/1.0 Connection: close). Do not
+            # call settimeout again on the already closed descriptor.
+            while not response.isclosed():
+                peer.settimeout(remaining(deadline))
+                part=response.read1(min(65536,limit+1-len(raw)))
+                if not part:break
+                raw.extend(part)
+                need(len(raw)<=limit,"MIGRATION_IO_RESPONSE_BOUND")
+            need(0<len(raw)<=limit and (not lengths or len(raw)==int(lengths[0])),
+                 "MIGRATION_IO_RESPONSE_LENGTH")
+            self._guard()
+            return bytes(raw)
+        except Refused:raise
+        except (OSError,http.client.HTTPException,ValueError,TypeError):
+            raise Refused("MIGRATION_IO_PRIVATE_REQUEST_FAILED") from None
+        finally:conn.close()
+
+    def session(self):
+        need(not self._poisoned,"MIGRATION_IO_RECONCILE_REQUIRED")
+        self._aid=None
+        doc=strict_json(self._request("GET","/jmap/session",None,"application/json",MAX_JSON))
+        aid=identifier(self._contract.scoped_session(doc,OWNER))
+        self._aid=aid
+        self._mailbox=None;self._ids=set();self._blobs={};self._pending=None
+        return doc
+
+    def _mailbox_read(self,result):
+        if self._mode=="inbox":
+            mid=self._contract.inbox(result,self._aid)
+        else:
+            rows=result.get("list")
+            need(result.get("accountId")==self._aid and result.get("notFound")==[]
+                 and type(rows) is list and 0<len(rows)<=MAX_IDS
+                 and all(type(row) is dict for row in rows),"MIGRATION_IO_ARCHIVE_FOLDER")
+            ids=[identifier(row.get("id")) for row in rows]
+            need(len(set(ids))==len(ids),"MIGRATION_IO_ARCHIVE_DUPLICATE")
+            found=[r for r in rows if r.get("name")==ARCHIVE]
+            need(len(found)==1 and "role" in found[0] and found[0]["role"] is None
+                 and "parentId" in found[0] and found[0]["parentId"] is None
+                 and type(found[0].get("myRights")) is dict
+                 and found[0]["myRights"].get("mayReadItems") is True
+                 and found[0]["myRights"].get("mayAddItems") is True,
+                 "MIGRATION_IO_ARCHIVE_FOLDER")
+            mid=identifier(found[0]["id"])
+        need(self._mailbox is None or self._mailbox==mid,"MIGRATION_IO_MAILBOX_CHANGED")
+        self._mailbox=mid
+
+    def call(self,method,args):
+        self._ready()
+        need(type(args) is dict and args.get("accountId")==self._aid and
+             method in ("Mailbox/get","Email/query","Email/get","Email/import"),
+             "MIGRATION_IO_METHOD_SCOPE")
+        mutating=method=="Email/import"
+        if method=="Mailbox/get":
+            props=["id","role","myRights"] if self._mode=="inbox" else [
+                "id","name","role","parentId","myRights"]
+            need(args=={"accountId":self._aid,"properties":props},"MIGRATION_IO_MAILBOX_GET_SCOPE")
+        elif method=="Email/query":
+            need(self._mailbox is not None,"MIGRATION_IO_FOLDER_REQUIRED")
+            expected={"accountId":self._aid,"limit":129 if self._mode=="inbox" else 1001,
+                      "calculateTotal":True}
+            if self._mode=="archive":expected["filter"]={"inMailbox":self._mailbox}
+            need(args==expected and type(args["limit"]) is int and
+                 args["calculateTotal"] is True,"MIGRATION_IO_QUERY_SCOPE")
+        elif method=="Email/get":
+            ids=args.get("ids")
+            need(set(args)=={"accountId","ids","properties"} and self._mailbox is not None
+                 and type(ids) is list and len(ids)<=MAX_IDS
+                 and all(identifier(i) in self._ids for i in ids) and len(set(ids))==len(ids)
+                 and (args["properties"]==META or (not ids and args["properties"]==["id"])),
+                 "MIGRATION_IO_GET_SCOPE")
+        else:
+            need(set(args)=={"accountId","ifInState","emails"} and self._mailbox is not None
+                 and type(args["emails"]) is dict and set(args["emails"])=={"legacy"}
+                 and self._pending is not None and self._pending[3] is True,
+                 "MIGRATION_IO_IMPORT_SCOPE")
+            entry=args["emails"]["legacy"]
+            need(type(entry) is dict and set(entry)=={"blobId","mailboxIds","keywords","receivedAt"}
+                 and entry["blobId"]==self._pending[0] and
+                 type(entry["mailboxIds"]) is dict and set(entry["mailboxIds"])=={self._mailbox}
+                 and entry["mailboxIds"][self._mailbox] is True
+                 and type(entry["keywords"]) is dict and
+                 (entry["keywords"]=={} or (set(entry["keywords"])=={"$seen"}
+                   and entry["keywords"]["$seen"] is True)),"MIGRATION_IO_IMPORT_SCOPE")
+            identifier(args["ifInState"]);self._contract.stamp(entry["receivedAt"])
+            # Once the HTTP write is attempted, no failure path may replay it.
+            self._poisoned=True
+        payload=json.dumps({"using":[CORE,MAIL],"methodCalls":[[method,args,TAG]]},
+                           separators=(",",":"),allow_nan=False).encode()
+        need(len(payload)<=MAX_JSON,"MIGRATION_IO_REQUEST_BOUND")
+        doc=strict_json(self._request("POST","/jmap/",payload,"application/json",MAX_JSON))
+        rows=doc.get("methodResponses")
+        need(type(rows) is list and len(rows)==1 and type(rows[0]) is list
+             and len(rows[0])==3 and rows[0][0]==method and rows[0][2]==TAG
+             and type(rows[0][1]) is dict,"MIGRATION_IO_METHOD_RESPONSE")
+        result=rows[0][1]
+        need(result.get("accountId")==self._aid,"MIGRATION_IO_RESPONSE_ACCOUNT")
+        if method=="Mailbox/get":self._mailbox_read(result)
+        elif method=="Email/query":
+            ids=result.get("ids");total=result.get("total")
+            need(result.get("position")==0 and type(ids) is list and type(total) is int
+                 and len(ids)==total<= (128 if self._mode=="inbox" else MAX_IDS)
+                 and all(identifier(i) for i in ids) and len(set(ids))==len(ids),
+                 "MIGRATION_IO_QUERY_RESULT")
+            self._ids=set(ids);self._blobs={}
+        elif method=="Email/get":
+            items=result.get("list")
+            need(type(items) is list and result.get("notFound")==[] and
+                 len(items)==len(args["ids"]) and all(type(item) is dict for item in items)
+                 and {identifier(item.get("id")) for item in items}==set(args["ids"]),
+                 "MIGRATION_IO_GET_RESULT")
+            if args["properties"]==META:
+                for item in items:
+                    blob=identifier(item.get("blobId"));size=item.get("size")
+                    need(type(size) is int and 0<size<=MAX_MIME and
+                         (blob not in self._blobs or self._blobs[blob]==size),
+                         "MIGRATION_IO_BLOB_METADATA")
+                    self._blobs[blob]=size
+        elif mutating:
+            self._contract.import_response(result,self._aid,args["ifInState"])
+            self._pending=None
+            self._poisoned=False
+        return method,result
+
+    def upload(self,raw):
+        self._ready()
+        need(self._mailbox is not None and self._pending is None and
+             type(raw) is bytes and 0<len(raw)<=MAX_MIME,"MIGRATION_IO_UPLOAD_SCOPE")
+        self._poisoned=True
+        doc=strict_json(self._request("POST","/jmap/upload/"+self._aid+"/",raw,
+                     "application/json",MAX_JSON,upload=True))
+        need(doc.get("accountId")==self._aid and doc.get("type")=="message/rfc822"
+             and type(doc.get("size")) is int and doc["size"]==len(raw),
+             "MIGRATION_IO_UPLOAD_RESULT")
+        self._pending=(identifier(doc.get("blobId")),len(raw),sha(raw),False)
+        self._poisoned=False
+        return doc
+
+    def download(self,blob,size):
+        self._ready()
+        identifier(blob)
+        pending=self._pending
+        is_upload=pending is not None and blob==pending[0]
+        need(type(size) is int and 0<size<=MAX_MIME and
+             (size==pending[1] if is_upload else self._blobs.get(blob)==size),
+             "MIGRATION_IO_DOWNLOAD_SCOPE")
+        raw=self._request("GET","/jmap/download/"+self._aid+"/"+blob+
+                          "/message.eml?accept=message%2Frfc822",None,"message/rfc822",size)
+        need(len(raw)==size,"MIGRATION_IO_DOWNLOAD_SIZE")
+        if is_upload:
+            need(sha(raw)==pending[2],"MIGRATION_IO_UPLOADED_BYTES")
+            self._pending=(pending[0],pending[1],pending[2],True)
+        return raw
+
+class PrivateScanner:
+    """Real ClamAV INSTREAM adapter, no shell, no result or MIME logging.
+
+    The host driver must verify actual connected PID/UID/GID against the
+    admitted clamd unit, not pass a constant-true peer callback.
+    """
+    def __init__(self,assert_lease,assert_peer):
+        need(callable(assert_lease) and callable(assert_peer),"MIGRATION_SCAN_CONTEXT")
+        self._lease=assert_lease;self._peer=assert_peer
+
+    def scan(self,raw):
+        need(type(raw) is bytes and 0<len(raw)<=MAX_MIME and self._lease() is True,
+             "MIGRATION_SCAN_SCOPE")
+        deadline=time.monotonic()+TIMEOUT
+        try:
+            for parent in CLAMD_SOCKET.parents:
+                need(stat.S_ISDIR(parent.lstat().st_mode),"MIGRATION_SCAN_SOCKET_PARENT")
+            before=CLAMD_SOCKET.lstat()
+            need(stat.S_ISSOCK(before.st_mode),"MIGRATION_SCAN_SOCKET")
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+                conn.settimeout(remaining(deadline));conn.connect(str(CLAMD_SOCKET))
+                after=CLAMD_SOCKET.lstat()
+                need((before.st_dev,before.st_ino,before.st_uid,before.st_gid,before.st_mode)==
+                     (after.st_dev,after.st_ino,after.st_uid,after.st_gid,after.st_mode),
+                     "MIGRATION_SCAN_SOCKET_CHANGED")
+                peer=struct.unpack("3i",conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                need(peer[0]>0 and self._peer(*peer) is True and self._lease() is True,
+                     "MIGRATION_SCAN_PEER")
+                def send(data):
+                    conn.settimeout(remaining(deadline));conn.sendall(data)
+                send(b"zINSTREAM\0")
+                for start in range(0,len(raw),65536):
+                    block=raw[start:start+65536]
+                    send(struct.pack("!I",len(block))+block)
+                send(struct.pack("!I",0))
+                answer=bytearray()
+                while b"\0" not in answer:
+                    conn.settimeout(remaining(deadline))
+                    part=conn.recv(MAX_REPLY+1-len(answer))
+                    need(part,"MIGRATION_SCAN_TRUNCATED")
+                    answer.extend(part)
+                    need(len(answer)<=MAX_REPLY,"MIGRATION_SCAN_REPLY_BOUND")
+                need(bytes(answer)==b"stream: OK\0" and self._peer(*peer) is True
+                     and self._lease() is True,"MIGRATION_SCAN_NOT_CLEAN")
+        except Refused:raise
+        except (OSError,ValueError,struct.error):
+            raise Refused("MIGRATION_SCAN_UNAVAILABLE") from None
+        return {"status":"CLEAN","sha256":sha(raw)}

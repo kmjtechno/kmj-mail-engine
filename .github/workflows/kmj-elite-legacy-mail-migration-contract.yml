@@ -5,6 +5,8 @@ on:
     paths:
       - 'kmj/elite-legacy-mail-migration-contract.py'
       - 'kmj/elite-legacy-mail-import-orchestration.py'
+      - 'kmj/elite-legacy-migration-io.py'
+      - 'kmj/test_elite_legacy_migration_io.py'
       - 'kmj/elite-legacy-native-archive-contract.py'
       - 'kmj/elite-legacy-native-archive-import.py'
       - 'kmj/test_elite_legacy_native_archive_import.py'
@@ -17,6 +19,8 @@ on:
     paths:
       - 'kmj/elite-legacy-mail-migration-contract.py'
       - 'kmj/elite-legacy-mail-import-orchestration.py'
+      - 'kmj/elite-legacy-migration-io.py'
+      - 'kmj/test_elite_legacy_migration_io.py'
       - 'kmj/elite-legacy-native-archive-contract.py'
       - 'kmj/elite-legacy-native-archive-import.py'
       - 'kmj/test_elite_legacy_native_archive_import.py'
