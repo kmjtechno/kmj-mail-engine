@@ -38,15 +38,24 @@ PROTECTED=("postfix.service","opendkim.service","clamav-daemon.service",
            "kmj-mail-engine-production-candidate.service")
 SYSTEMCTL="/usr/bin/systemctl"
 NFT="/usr/sbin/nft"
+GENERATOR_DIRS=tuple(Path("/run/systemd")/name for name in
+                     ("generator.early","generator","generator.late"))
+GENERATED_MILTER=GENERATOR_DIRS[-1]/MILTER_UNIT
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","LANG":"C","SYSTEMD_PAGER":"cat"}
 class Refused(RuntimeError):pass
 def need(ok,code):
     if not ok:raise Refused(code)
 
-def run(args,*,data=None,timeout=20,code="BRIDGE_COMMAND_FAILED"):
+def run(args,*,data=None,timeout=20,code="BRIDGE_COMMAND_FAILED",generated_verify=False):
+    env=ENV
+    if generated_verify:
+        # This is the fixed, root-controlled offline verification path,
+        # not a caller-supplied environment or a bypass of unit validation.
+        need(args==unit_verify_command(),"BRIDGE_VERIFY_COMMAND_SCOPE")
+        env=dict(ENV,SYSTEMD_UNIT_PATH=":".join(map(str,GENERATOR_DIRS))+":")
     try:
         result=subprocess.run(args,input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                              env=ENV,timeout=timeout,check=False)
+                              env=env,timeout=timeout,check=False)
     except (OSError,subprocess.TimeoutExpired):
         raise Refused(code) from None
     need(result.returncode==0 and len(result.stdout)<=1048576,code)
@@ -529,14 +538,42 @@ def rollback(created,started,uid,files):
         path.unlink()
     if created:run([SYSTEMCTL,"daemon-reload"],timeout=30)
 
+def unit_verify_command():
+    return ["/usr/bin/systemd-analyze","verify",str(UNIT_DIR/FENCE),
+            str(UNIT_DIR/SERVICE),str(UNIT_DIR/SOCKET)]
+
+def verify_unit_files():
+    state=unit(MILTER_UNIT)
+    need(state["LoadState"]=="loaded" and state["ActiveState"]=="active"
+         and state["NeedDaemonReload"]=="no","BRIDGE_VERIFY_MILTER_STATE")
+    generated=state["UnitFileState"]=="generated"
+    if generated:
+        # The generated SysV unit actually loaded by PID1 must be the
+        # root-owned fixed file resolved by offline systemd verification.
+        need(state["FragmentPath"]==str(GENERATED_MILTER),
+             "BRIDGE_VERIFY_GENERATED_FRAGMENT")
+        for directory in GENERATOR_DIRS:
+            if os.path.lexists(directory):
+                trusted_dir(directory)
+                candidate=directory/MILTER_UNIT
+                need(candidate==GENERATED_MILTER or not os.path.lexists(candidate),
+                     "BRIDGE_VERIFY_GENERATED_SHADOW")
+        raw=read_root(GENERATED_MILTER,65536)
+        run(unit_verify_command(),timeout=30,code="BRIDGE_UNIT_VERIFY_GENERATED",
+            generated_verify=True)
+        need(read_root(GENERATED_MILTER,65536)==raw and unit(MILTER_UNIT)==state,
+             "BRIDGE_VERIFY_GENERATED_DRIFT")
+    else:
+        run(unit_verify_command(),timeout=30,code="BRIDGE_UNIT_VERIFY")
+        need(unit(MILTER_UNIT)==state,"BRIDGE_VERIFY_MILTER_DRIFT")
+    print("BRIDGE_UNIT_VERIFY=PASS",flush=True)
+
 def activate(plan):
     uid,baseline,files=preflight(plan)
     created=[];started=False
     try:
         for path,raw in files.items():write_new(path,raw,created)
-        run(["/usr/bin/systemd-analyze","verify",str(UNIT_DIR/FENCE),
-             str(UNIT_DIR/SERVICE),str(UNIT_DIR/SOCKET)],timeout=30,
-             code="BRIDGE_UNIT_VERIFY")
+        verify_unit_files()
         run([SYSTEMCTL,"daemon-reload"],timeout=30,code="BRIDGE_DAEMON_RELOAD")
         verify_bridge_units(False)
         need(protected()==baseline and not table_present() and
