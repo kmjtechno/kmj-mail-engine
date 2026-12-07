@@ -29,6 +29,9 @@ CHAIN="local_output"
 RULES=Path("/etc/kmj-mail-engine/production-candidate/milter-bridge.nft")
 UNIT_DIR=Path("/etc/systemd/system")
 MILTER=Path("/run/clamav/clamav-milter.ctl")
+MILTER_UNIT="clamav-milter.service"
+MILTER_CGROUP="/system.slice/clamav-milter.service"
+CGROUP_ROOT=Path("/sys/fs/cgroup")
 PROTECTED=("postfix.service","opendkim.service","clamav-daemon.service",
            "clamav-milter.service","kmj-mail-engine-staging.service",
            "kmj-mail-engine-production-candidate.service")
@@ -97,7 +100,7 @@ def units(plan,uid):
 
 def unit(name):
     need(name in (*PROTECTED,SOCKET,SERVICE,FENCE),"BRIDGE_UNIT_SCOPE")
-    fields=("LoadState","ActiveState","SubState","MainPID","InvocationID","UnitFileState")
+    fields=("LoadState","ActiveState","SubState","MainPID","InvocationID","UnitFileState","ControlGroup")
     raw=run([SYSTEMCTL,"show","--no-pager","--property="+",".join(fields),"--",name])
     data={}
     for line in raw.decode("ascii").splitlines():
@@ -112,8 +115,11 @@ def protected():
     need(all(s["LoadState"]=="loaded" and s["ActiveState"]=="active"
              for s in states.values()),"BRIDGE_EXISTING_SERVICE_NOT_ACTIVE")
     need(all(states[name]["SubState"]=="running" and int(states[name]["MainPID"])>1
-             for name in PROTECTED if name!="postfix.service"),"BRIDGE_EXISTING_PROCESS")
-    return (states,hashlib.sha256(run(["/usr/sbin/postconf","-h","smtpd_milters"])).hexdigest())
+             for name in PROTECTED if name not in ("postfix.service",MILTER_UNIT)),
+         "BRIDGE_EXISTING_PROCESS")
+    pid,identity=resolve_milter(states[MILTER_UNIT])
+    return (states,hashlib.sha256(run(["/usr/sbin/postconf","-h","smtpd_milters"])).hexdigest(),
+            pid,identity)
 
 def fds(pid):
     out=set()
@@ -136,6 +142,45 @@ def listener_inodes(raw):
     need(len(found)==1,"BRIDGE_MILTER_LISTENER")
     return found[0]
 
+def cgroup_pids(path):
+    need(path==MILTER_CGROUP,"BRIDGE_MILTER_CGROUP")
+    with (CGROUP_ROOT/path.lstrip("/")/"cgroup.procs").open() as stream:
+        raw=stream.read(65537)
+    parts=raw.split()
+    need(len(raw)<=65536 and 0<len(parts)<=256
+         and all(re.fullmatch(r"[1-9][0-9]{0,9}",v) for v in parts),
+         "BRIDGE_MILTER_CGROUP_PIDS")
+    pids=tuple(map(int,parts))
+    need(len(set(pids))==len(pids) and all(pid>1 for pid in pids),
+         "BRIDGE_MILTER_CGROUP_PIDS")
+    return pids
+
+def unix_milter_inode():
+    with Path("/proc/net/unix").open() as stream:
+        raw=stream.read(8388609)
+    need(len(raw)<=8388608,"BRIDGE_UNIX_BOUND")
+    return listener_inodes(raw)
+
+def resolve_milter(state):
+    """Generated SysV unit may report MainPID=0 despite a live daemon.
+    Never infer a process from its name or accept an unbound socket owner.
+    Pin one unique listener holder inside the exact active unit cgroup.
+    """
+    need(state["ActiveState"]=="active" and state["SubState"]=="running"
+         and state["ControlGroup"]==MILTER_CGROUP
+         and re.fullmatch(r"[0-9]{1,10}",state["MainPID"]),
+         "BRIDGE_MILTER_UNIT_IDENTITY")
+    main=int(state["MainPID"])
+    inode=unix_milter_inode()
+    holders=[pid for pid in cgroup_pids(state["ControlGroup"]) if inode in fds(pid)]
+    need(len(holders)==1 and main in (0,holders[0]),"BRIDGE_MILTER_UNIQUE_HOLDER")
+    pid=holders[0]
+    identity=milter_identity(pid)
+    need(identity[-1]==inode and unix_milter_inode()==inode
+         and pid in cgroup_pids(state["ControlGroup"]),
+         "BRIDGE_MILTER_LISTENER_DRIFT")
+    return pid,identity
+
 def milter_identity(pid):
     account=pwd.getpwnam("clamav")
     s=MILTER.lstat()
@@ -150,12 +195,24 @@ def milter_identity(pid):
          and stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,
          "BRIDGE_MILTER_EXECUTABLE")
     start=(p/"stat").read_text().rsplit(")",1)[1].split()[19]
-    with Path("/proc/net/unix").open() as f:
-        raw=f.read(8388609)
-    need(len(raw)<=8388608,"BRIDGE_UNIX_BOUND")
-    inode=listener_inodes(raw)
-    need(inode in fds(pid),"BRIDGE_MILTER_PROCESS_LISTENER")
-    return (s.st_dev,s.st_ino,s.st_uid,s.st_gid,s.st_mode,start,inode)
+    need("0::"+MILTER_CGROUP in (p/"cgroup").read_text().splitlines(),
+         "BRIDGE_MILTER_PROCESS_CGROUP")
+    ids={}
+    for line in (p/"status").read_text().splitlines():
+        key,sep,value=line.partition(":")
+        if key in ("Uid","Gid"):
+            values=value.split()
+            need(sep and key not in ids and len(values)==4
+                 and all(v.isascii() and v.isdigit() for v in values),
+                 "BRIDGE_MILTER_CREDENTIALS")
+            ids[key]=tuple(map(int,values))
+    need(set(ids)=={"Uid","Gid"} and ids["Uid"][1] in (0,account.pw_uid)
+         and ids["Gid"][1] in (0,account.pw_gid),"BRIDGE_MILTER_CREDENTIALS")
+    inode=unix_milter_inode()
+    need(inode in fds(pid) and (p/"stat").read_text().rsplit(")",1)[1].split()[19]==start,
+         "BRIDGE_MILTER_PROCESS_LISTENER")
+    return (s.st_dev,s.st_ino,s.st_uid,s.st_gid,s.st_mode,start,
+            st.st_dev,st.st_ino,ids["Uid"],ids["Gid"],inode)
 
 def exact(sock,n):
     raw=b""
@@ -181,8 +238,7 @@ def direct_milter(pid):
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
         sock.settimeout(5);sock.connect(str(MILTER))
         peer=struct.unpack("3i",sock.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-        account=pwd.getpwnam("clamav")
-        need(peer in ((pid,account.pw_uid,account.pw_gid),(pid,0,0))
+        need(peer==(pid,before[-3][1],before[-2][1])
              or (peer==(1,0,0) and before[-1] in fds(1)),"BRIDGE_MILTER_PEER")
         result=negotiate(sock)
     need(milter_identity(pid)==before,"BRIDGE_MILTER_DRIFT")
@@ -271,7 +327,7 @@ def preflight(plan):
     uid=pwd.getpwnam("kmjmailprd").pw_uid
     need(uid>0 and uid!=pwd.getpwnam("nobody").pw_uid,"BRIDGE_CANDIDATE_UID")
     baseline=protected()
-    pid=int(baseline[0]["clamav-milter.service"]["MainPID"])
+    pid=baseline[2]
     direct_milter(pid);uid_probe("clamav","unix")
     files=units(plan,uid)
     for path in files:
