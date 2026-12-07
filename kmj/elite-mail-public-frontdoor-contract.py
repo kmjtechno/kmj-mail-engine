@@ -229,6 +229,11 @@ def strict_native_scanner():
         "Foreground yes",
         "FixStaleSocket no",
         "ClamdSocket unix:"+NATIVE_CLAMD_SOCKET,
+        # FILDES uses an unlinked temporary regular file. Keep the buffer in
+        # the dedicated, host-visible 0700 runtime directory so the enforcing
+        # clamd AppArmor profile can recognize its received descriptor. Never
+        # use the distinct systemd PrivateTmp mount for cross-service FILDES.
+        "TemporaryDirectory /run/kmj-mail-native-milter",
         "ReadTimeout 45",
         "MaxFileSize 25M",
         "OnClean Accept",
@@ -332,6 +337,7 @@ def validate_strict_native_scanner(policy):
          and opts["OnClean"]=="Accept" and opts["MaxFileSize"]=="25M"
          and opts["MilterSocket"]=="unix:"+NATIVE_MILTER_SOCKET
          and opts["ClamdSocket"]=="unix:"+NATIVE_CLAMD_SOCKET
+         and opts["TemporaryDirectory"]=="/run/kmj-mail-native-milter"
          and not set(opts)&{"LocalNet","AllowList","SkipAuthenticated","VirusAction"},
          "NATIVE_SCANNER_FAIL_CLOSED")
     daemon=policy["dedicated_clamd"]
