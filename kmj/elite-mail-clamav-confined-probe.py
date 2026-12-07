@@ -57,7 +57,7 @@ def trusted(path,limit,pin=None,mode=None):
     with os.fdopen(fd,"rb") as f:
         s=os.fstat(f.fileno())
         need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1
-             and not s.st_mode&0o7222 and 0<s.st_size<=limit
+             and not s.st_mode&0o7022 and 0<s.st_size<=limit
              and (mode is None or stat.S_IMODE(s.st_mode)==mode),
              "PROBE_TRUSTED_FILE")
         raw=f.read(limit+1)
@@ -191,6 +191,13 @@ def parse_receipt(raw,mode):
 
 def run_child(source,mode,control_port):
     name="kmj-mail-milter-probe-"+uuid.uuid4().hex[:24]+".service"
+    absent=subprocess.run([SC,"show","--all","--no-pager",
+                           "--property=LoadState,ActiveState","--",name],
+                          env=ENV,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                          timeout=10)
+    need(absent.returncode==0 and set(absent.stdout.splitlines())==
+         {b"LoadState=not-found",b"ActiveState=inactive"},
+         "PROBE_TRANSIENT_NAME_COLLISION")
     try:
         p=subprocess.run(service_command(name,source,mode,control_port),env=ENV,
                          stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
