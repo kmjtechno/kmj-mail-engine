@@ -84,4 +84,86 @@ class MigrationTests(unittest.TestCase):
         for bad in (dict(result,accountId="other"),dict(result,oldState="state0"),dict(result,newState="state1"),
                     dict(result,notCreated={"legacy":{"type":"invalidEmail"}})):
             with self.assertRaises(m.Refused):m.import_response(bad,"aid","state1")
+class SourceSnapshotAdmissionTests(unittest.TestCase):
+    """Synthetic exact source export contract; no live file or import authority."""
+    def impl(self):
+        path=Path(__file__).with_name("elite-legacy-source-snapshot.py")
+        self.assertTrue(path.is_file(),"legacy source snapshot decoder is missing")
+        spec=importlib.util.spec_from_file_location("legacy_source_snapshot",path)
+        mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def fixture(self):
+        import base64
+        a=original(1,recipient="info@kmjtechno.com")
+        b=original(2,recipient="info@kmjtechno.com")
+        c=original(3,recipient="mail-pilot@kmjtechno.com")
+        originals=[]
+        for row in (a,b,c):
+            exported={key:value for key,value in row.items() if key!="mime"}
+            exported["mime_base64"]=base64.b64encode(row["mime"]).decode("ascii")
+            originals.append(exported)
+        native={"id":71,"mailbox_user_id":OWNER,"sender_user_id":OWNER,
+            "recipient_user_id":None,"thread_id":"00000000-0000-4000-8000-000000000071",
+            "folder":"drafts","subject":"Fixture","body":"Internal draft",
+            "is_starred":True,"read_at":None,"sent_at":None,"created_at":DATE,
+            "delivery_state":None,"recipient_email":None,"sender_email":None}
+        return {"schema":"KMJ_LEGACY_OWNER_SNAPSHOT_V1","consistency":"postgres_repeatable_read_only",
+            "owner_id":OWNER,"recipient":"info@kmjtechno.com","originals":originals,
+            "projections":[projection(a),projection(c,False)],"native_rows":[native],
+            "foreign_original_count":2,"foreign_projection_count":1,"foreign_native_count":4,
+            "production_cutover":False}
+
+    def archive(self):
+        spec=importlib.util.spec_from_file_location("legacy_snapshot_archive",
+            Path(__file__).with_name("elite-legacy-native-archive-contract.py"))
+        mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def parse(self,mod,doc,expected=None):
+        import json
+        raw=(json.dumps(doc,separators=(",",":"),ensure_ascii=False)+"\n").encode()
+        return mod.admit(raw,expected or m.sha(raw),OWNER,m,self.archive())
+
+    def test_exact_source_snapshot_produces_separate_inbox_and_inert_archive_plans(self):
+        mod=self.impl();doc=self.fixture();bundle=self.parse(mod,doc)
+        self.assertEqual(len(bundle.inbox.messages),1)
+        self.assertEqual(bundle.inbox.messages[0].mime,original(1,recipient="info@kmjtechno.com")["mime"])
+        self.assertTrue(bundle.inbox.messages[0].seen)
+        self.assertEqual(bundle.inbox.native_rows_preserved,5)
+        self.assertEqual(bundle.inbox.unpublished_preserved,1)
+        self.assertEqual(bundle.inbox.other_scope_preserved,1)
+        self.assertEqual(len(bundle.archive.messages),1)
+        self.assertEqual(bundle.archive.messages[0].original_id,71)
+        self.assertIn(b"X-KMJ-Legacy-Origin: KMJ-NATIVE-INTERNAL-ARCHIVE",bundle.archive.messages[0].mime)
+        self.assertEqual(bundle.summary()["foreign_native_preserved_not_exported"],4)
+        self.assertEqual(bundle.summary()["foreign_originals_preserved_not_exported"],2)
+        self.assertFalse(bundle.summary()["production_cutover"])
+        self.assertNotIn("Internal draft",repr(bundle))
+
+    def test_refuse_wrong_hash_owner_or_test_only_snapshot(self):
+        mod=self.impl();doc=self.fixture()
+        for bad in (dict(doc,owner_id=99),dict(doc,consistency="test_fixture_only"),
+                    dict(doc,production_cutover=True),dict(doc,foreign_projection_count=3),
+                    dict(doc,foreign_native_count=True),dict(doc,extra=True)):
+            with self.subTest(bad=bad.keys()):
+                with self.assertRaises(ValueError):self.parse(mod,bad)
+        with self.assertRaises(ValueError):self.parse(mod,doc,"0"*64)
+
+    def test_refuse_foreign_payload_corrupted_mime_and_orphan_projection(self):
+        mod=self.impl();doc=self.fixture()
+        for changed in (dict(doc,originals=[dict(doc["originals"][0],owner_id=99),*doc["originals"][1:]]),
+                        dict(doc,originals=[dict(doc["originals"][0],mime_base64="AAAA"),*doc["originals"][1:]]),
+                        dict(doc,originals=[dict(doc["originals"][0],mime_base64="invalid="),*doc["originals"][1:]]),
+                        dict(doc,projections=[dict(doc["projections"][0],event_id="00000000-0000-4000-8000-000000000099")]),
+                        dict(doc,native_rows=[dict(doc["native_rows"][0],mailbox_user_id=99)])):
+            with self.assertRaises(ValueError):self.parse(mod,changed)
+
+    def test_duplicate_json_keys_are_rejected_even_when_digest_matches(self):
+        mod=self.impl()
+        raw=b'{"schema":"KMJ_LEGACY_OWNER_SNAPSHOT_V1","schema":"KMJ_LEGACY_OWNER_SNAPSHOT_V1"}'
+        with self.assertRaises(ValueError):mod.admit(raw,m.sha(raw),OWNER,m,self.archive())
+
 if __name__=="__main__":unittest.main()
