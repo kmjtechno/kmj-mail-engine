@@ -1,0 +1,40 @@
+name: KMJ native scanner private bridge retarget admission
+
+on:
+  pull_request:
+    paths:
+      - 'kmj/elite-mail-native-milter-bridge-retarget.py'
+      - 'kmj/test_elite_mail_native_milter_bridge_retarget.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-install.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-contract.py'
+      - 'kmj/elite-mail-native-scanner-install.py'
+      - 'kmj/elite-mail-public-frontdoor-contract.py'
+      - '.github/workflows/kmj-private-native-bridge-retarget.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/elite-mail-native-milter-bridge-retarget.py'
+      - 'kmj/test_elite_mail_native_milter_bridge_retarget.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-install.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-contract.py'
+      - 'kmj/elite-mail-native-scanner-install.py'
+      - 'kmj/elite-mail-public-frontdoor-contract.py'
+      - '.github/workflows/kmj-private-native-bridge-retarget.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  private-native-bridge-retarget:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact private target transition and recovery
+        run: |
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_native_milter_bridge_retarget.py' -v
+          python3 -B -m py_compile kmj/elite-mail-native-milter-bridge-retarget.py
+          echo 'KMJ_PRIVATE_NATIVE_BRIDGE=SOURCE_ONLY_NO_PUBLIC_SWITCH'
