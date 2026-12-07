@@ -106,4 +106,34 @@ class PrivateRetargetTests(unittest.TestCase):
                        "127.0.0.1:3527 send-proxy-v2"):
             self.assertNotIn(phrase,source)
 
+
+    def test_on_demand_proxy_is_activated_before_full_unit_readback(self):
+        files=m.target_files(b,contract.preview(),1000)
+        scanner=Mock()
+        scanner.process.side_effect=[(123,"enforced"),(456,"unconfined")]
+        bridge=Mock()
+        bridge.protected.return_value="baseline"
+        armed=[False]
+        def uid(user,mode):
+            if (user,mode)==("kmjmailprd","allowed"):
+                armed[0]=True
+            else:
+                self.assertTrue(armed[0])
+        def live(active):
+            self.assertTrue(armed[0],"socket service must be triggered first")
+            self.assertTrue(active)
+        bridge.uid_probe.side_effect=uid
+        bridge.verify_bridge_units.side_effect=live
+        def fake_read(path):
+            return files[path][1]
+        with patch.object(m,"run",return_value=(
+            b"ExecStart=/usr/lib/systemd/systemd-socket-proxyd "
+            b"--connections-max=64 /run/kmj-mail-native-milter/milter.ctl\n"
+            b"Requires=kmj-mail-native-milter.service\nAfter=kmj-mail-native-milter.service\n"
+        )),patch.object(Path,"read_bytes",autospec=True,side_effect=fake_read):
+            m.probe_target(bridge,scanner,(123,456),"baseline",files,1000)
+        self.assertTrue(armed[0])
+        self.assertEqual(bridge.verify_bridge_units.call_count,1)
+        self.assertEqual(bridge.uid_probe.call_count,2)
+
 if __name__=="__main__":unittest.main()
