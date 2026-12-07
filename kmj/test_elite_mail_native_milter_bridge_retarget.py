@@ -21,7 +21,8 @@ class PrivateRetargetTests(unittest.TestCase):
     def test_dependencies_exact_pinned_final_approved_blobs(self):
         base=Path(__file__).parent
         for name,digest in ((m.BRIDGE,m.BRIDGE_BLOB),(m.SCANNER,m.SCANNER_BLOB),
-                            (m.CONTRACT,m.CONTRACT_BLOB),(m.BRIDGE_CONTRACT,m.BRIDGE_CONTRACT_BLOB)):
+                            (m.CONTRACT,m.CONTRACT_BLOB),(m.BRIDGE_CONTRACT,m.BRIDGE_CONTRACT_BLOB),
+                            (m.DATA_QA,m.DATA_QA_BLOB)):
             data=(base/name).read_bytes()
             self.assertEqual(m.git_blob(data),digest)
         self.assertEqual(len({m.OLD_UNIT,m.NEW_UNIT}),2)
