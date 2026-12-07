@@ -99,9 +99,7 @@ def transaction(s,body,expected):
             "direct_milter_transaction":True,
             "native_smtp_data_verified":False,"public_delivery":False}
 
-def probe():
-    need(sys.argv[1:]==["--verify-native-milter-direct-only"],
-         "MILTER_OWNER_SCOPE")
+def verify_direct():
     acct=pwd.getpwnam(USER)
     # Scope to original dedicated scanner only, never public SMTP/legacy Milter.
     unit="kmj-mail-native-milter.service"
@@ -134,6 +132,11 @@ def probe():
     return {"scope":"ACTUAL_DEDICATED_MILTER_FULL_TRANSACTION_ONLY",
             "actual_results":result,"native_smtp_data_verified":False,
             "mailbox_mutation":False,"production_cutover":False}
+
+def probe():
+    need(sys.argv[1:]==["--verify-native-milter-direct-only"],
+         "MILTER_OWNER_SCOPE")
+    return verify_direct()
 
 if __name__=="__main__":
     try:print(json.dumps(probe(),sort_keys=True))
