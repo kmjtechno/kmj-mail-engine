@@ -7,7 +7,7 @@ new launch/guard/drop-in/registry bytes. This file never installs a unit,
 renews a grant, mutates the registry, restarts a service or opens public SMTP.
 """
 import hashlib
-import io
+import copy
 import json
 import os
 from pathlib import Path
@@ -74,7 +74,7 @@ def expected_grant(hashes):
          "MILTER_ADMISSION_HASH")
     need(hashes["registry_contract_sha256"]==sha(canonical(registry_contract())),
          "MILTER_ADMISSION_REGISTRY_PIN")
-    return dict(FIXED,**hashes)
+    return dict(copy.deepcopy(FIXED),**hashes)
 def validate_grant(raw,expected,now,original_not_after):
     need(type(expected) is dict and set(expected)==set(FIXED)|HASH_FIELDS,
          "MILTER_ADMISSION_OBSERVED_FIELDS")
