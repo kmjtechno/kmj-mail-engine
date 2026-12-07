@@ -18,7 +18,7 @@ import sys
 
 DOMAIN="kmjtechno.com"
 HOST="mail.kmjtechno.com"
-SCHEMA="KMJ_MAIL_PUBLIC_REPLACEMENT_V3"
+SCHEMA="KMJ_MAIL_PUBLIC_REPLACEMENT_V4"
 # Preconditions can be proven before the public listener is switched.
 # Final public delivery cannot be proven until AFTER switch; requiring it
 # beforehand deadlocks activation. An authorized inbound outage is supported,
@@ -79,6 +79,17 @@ POST_REQUIRED={
     "legacy_platform_dispatch_and_smtp_brevo_fallback_fenced",
     "old_transport_no_longer_accepts_or_sends_mail",
 }
+# A fresh mailbox is an explicit alternative to live import, not a waived
+# preservation obligation. All other pre/post and retirement gates remain.
+BACKUP_ONLY_REQUIRED={
+    "owner_backup_only_history_decision_exact_release",
+    "all_legacy_owners_source_and_restored_backup_reconciled",
+    "legacy_encrypted_offsite_backup_readback_and_restore_verified",
+    "fresh_native_mailbox_baseline_verified",
+    "legacy_history_excluded_from_live_import_verified",
+}
+BACKUP_ONLY_PRE=(PRE_REQUIRED-{"live_import_exact_owner_scoped_readback"})|BACKUP_ONLY_REQUIRED
+HISTORY_MODES={"import_verified":PRE_REQUIRED,"backup_only_fresh_mailbox":BACKUP_ONLY_PRE}
 REQUIRED=PRE_REQUIRED|POST_REQUIRED
 RETIRE={
     "production_sustained_observation_window_complete",
@@ -113,7 +124,7 @@ def parse_report(raw):
     r=strict(raw)
     need(type(r) is dict and set(r)==
          {"schema","host","domain","public_ipv4","dns_mail_a","mx_target","mx_priority",
-          "phase","handoff_mode","incoming_outage_owner_authorized",
+          "phase","handoff_mode","history_mode","incoming_outage_owner_authorized",
           "current_smtp_port25","new_candidate_state","reported_checks","retirement_checks"},
          "REPORT_FIELDS")
     need(r["schema"]==SCHEMA and r["host"]==HOST and r["domain"]==DOMAIN,
@@ -148,8 +159,11 @@ def parse_report(raw):
     else:
         need(r["incoming_outage_owner_authorized"] is False,
              "CONTRADICTORY_SEAMLESS_HANDOFF")
+    need(type(r["history_mode"]) is str and r["history_mode"] in HISTORY_MODES,
+         "HISTORY_MODE_EXACT")
+    required=HISTORY_MODES[r["history_mode"]]|POST_REQUIRED
     checks=r["reported_checks"];retirement=r["retirement_checks"]
-    need(type(checks) is dict and set(checks)==REQUIRED and
+    need(type(checks) is dict and set(checks)==required and
          type(retirement) is dict and set(retirement)==RETIRE,
          "EVIDENCE_KEYS_EXACT")
     need(all(type(x) is bool for x in checks.values()) and
@@ -158,7 +172,7 @@ def parse_report(raw):
 
 def review_report(raw):
     p=parse_report(raw);checks=p["reported_checks"];retire=p["retirement_checks"]
-    pre_missing=sorted(k for k in PRE_REQUIRED if not checks[k])
+    pre_missing=sorted(k for k in HISTORY_MODES[p["history_mode"]] if not checks[k])
     post_missing=sorted(k for k in POST_REQUIRED if not checks[k])
     retirement_missing=sorted(k for k in RETIRE if not retire[k])
     if p["new_candidate_state"]=="inactive":
@@ -179,6 +193,7 @@ def review_report(raw):
         "scope":"SOURCE_ONLY_UNTRUSTED_REPORT_ADVISORY",
         "phase":p["phase"],
         "handoff_mode":p["handoff_mode"],
+        "history_mode":p["history_mode"],
         "host_ip_matches_dns":True,
         "private_candidate_handoff":handoff_report,
         "public_mail_handoff":public_report,
@@ -190,6 +205,7 @@ def review_report(raw):
         "authority_to_stop_opendkim":False,
         "authority_to_modify_mx_or_spf":False,
         "authority_to_delete_legacy_mail_or_backups":False,
+        "authority_to_import_legacy_mail":False,
         "authority_to_disable_legacy_workers":False,
         "authority_to_uninstall_legacy_packages":False,
         "authority_to_change_platform_transport":False,
