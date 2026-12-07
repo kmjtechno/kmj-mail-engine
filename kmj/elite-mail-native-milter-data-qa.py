@@ -82,7 +82,8 @@ def callback(s,code,body,protocol):
     return "continue"
 
 def transaction(s,body,expected):
-    need(body in (CLEAN,EICAR) and expected in ("clean","eicar"),
+    need((body==CLEAN and expected=="clean") or
+         (body==EICAR and expected=="eicar"),
          "MILTER_FIXTURE_SCOPE")
     protocol=negotiate(s)
     # Mirrors pinned Rust Milter client order: DATA before HEADER callbacks.
