@@ -52,6 +52,32 @@ class PrivateRetargetTests(unittest.TestCase):
         self.assertEqual(originals[m.UNIT_DIR/b.FENCE],
                          b.units(contract.preview(),1234)[m.UNIT_DIR/b.FENCE])
 
+    def test_full_milter_qa_refusal_keeps_private_bridge_unchanged(self):
+        class DirectQa:
+            class Refused(RuntimeError):
+                pass
+            @staticmethod
+            def verify_direct():
+                raise DirectQa.Refused("MILTER_DATA_ACTION_CLEAN_ACTUAL_74_EMPTY")
+        with self.assertRaisesRegex(
+            m.Refused, "^RETARGET_MILTER_DATA_ACTION_CLEAN_ACTUAL_74_EMPTY$"
+        ):
+            m.qualify_direct(DirectQa)
+
+    def test_direct_qa_cannot_treat_tempfail_as_clean_success(self):
+        class DirectQa:
+            class Refused(RuntimeError):
+                pass
+            @staticmethod
+            def verify_direct():
+                return {
+                    "scope":"ACTUAL_DEDICATED_MILTER_FULL_TRANSACTION_ONLY",
+                    "actual_results":[{"final_action":"t"},{"final_action":"r"}],
+                    "native_smtp_data_verified":False,
+                }
+        with self.assertRaisesRegex(m.Refused,"RETARGET_NATIVE_MILTER_DATA_QA"):
+            m.qualify_direct(DirectQa)
+
     def test_replacements_fail_if_source_differs(self):
         self.assertEqual(m.swap_exact(b"Requires=a.service",b"a.service",b"b.service","BAD"),
                          b"Requires=b.service")
