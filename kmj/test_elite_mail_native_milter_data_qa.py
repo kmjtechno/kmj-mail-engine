@@ -62,6 +62,18 @@ class MilterDataWireTests(unittest.TestCase):
         with self.assertRaisesRegex(m.Refused,"MILTER_EARLY_ACTION"):
             m.transaction(wire,m.EICAR,"eicar")
 
+    def test_clean_temporal_failure_exposes_exact_terminal_without_bypass(self):
+        for code,expected in ((b"t","74_EMPTY"),(b"r","72_EMPTY"),
+                              (b"q","71_EMPTY"),(b"a",None)):
+            wire,_=good(code)
+            if expected is None:
+                result=m.transaction(wire,m.CLEAN,"clean")
+                self.assertEqual(result["final_action"],"a")
+            else:
+                with self.assertRaisesRegex(
+                    m.Refused,"MILTER_DATA_ACTION_CLEAN_ACTUAL_"+expected
+                ):
+                    m.transaction(wire,m.CLEAN,"clean")
     def test_no_reply_flags_and_header_frames(self):
         proto=0x80|0x1000|0x80000
         wire,stages=good(b"r",proto)
