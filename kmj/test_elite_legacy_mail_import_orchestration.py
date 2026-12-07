@@ -96,4 +96,104 @@ class ImportOrchestrationTests(unittest.TestCase):
         f.items["e1"]["keywords"]={}
         with self.assertRaises(m.Refused):o.import_verified(m,p,f,clean,lambda:True)
         self.assertEqual(f.writes,2)
+class CombinedMigrationTests(unittest.TestCase):
+    def setUp(self):
+        from test_elite_legacy_native_archive_contract import original as native,n
+        from test_elite_legacy_mail_migration_contract import original as inbound,projection
+        import base64,json
+        self.archive=n
+        self.archive_importer=load("combined_archive_import","elite-legacy-native-archive-import.py")
+        self.snapshot=load("combined_snapshot","elite-legacy-source-snapshot.py")
+        row=inbound(1,owner=OWNER,recipient=n.OWNER_ADDRESS)
+        exported={k:v for k,v in row.items() if k!="mime"}
+        exported["mime_base64"]=base64.b64encode(row["mime"]).decode("ascii")
+        doc={"schema":"KMJ_LEGACY_OWNER_SNAPSHOT_V1","consistency":"postgres_repeatable_read_only",
+             "owner_id":OWNER,"recipient":n.OWNER_ADDRESS,"originals":[exported],
+             "projections":[projection(row)],"native_rows":[native(5,OWNER,"drafts")],
+             "foreign_original_count":0,"foreign_projection_count":0,"foreign_native_count":0,
+             "production_cutover":False}
+        raw=json.dumps(doc).encode()
+        self.bundle=self.snapshot.admit(raw,m.sha(raw),OWNER,m,n)
+        self.f=Fake()
+        self.role=None
+        self.lose_archive=False
+        self.account="a"
+
+    def peer(self,mode):
+        fixture=self
+        class Peer:
+            def session(self):
+                doc=fixture.f.session()
+                doc["username"]=fixture.archive.OWNER_ADDRESS
+                if mode=="archive" and fixture.account!="a":
+                    doc["accounts"]={fixture.account:doc["accounts"]["a"]}
+                    doc["primaryAccounts"][m.MAIL]=fixture.account
+                return doc
+            def call(self,method,args):
+                assert args["accountId"]=="a"
+                if method=="Mailbox/get":
+                    rows=[{"id":"inbox","name":"Inbox","role":"inbox","parentId":None,
+                           "myRights":{"mayReadItems":True,"mayAddItems":True}},
+                          {"id":"archive","name":fixture.archive.MAILBOX_NAME,"role":fixture.role,
+                           "parentId":None,"myRights":{"mayReadItems":True,"mayAddItems":True}}]
+                    return method,{"accountId":"a","state":"folder"+fixture.f.state(),"notFound":[],"list":rows}
+                if method=="Email/query" and mode=="archive":
+                    assert args["filter"]=={"inMailbox":"archive"}
+                    ids=[i for i,r in fixture.f.items.items() if "archive" in r["mailboxIds"]]
+                    return method,{"accountId":"a","position":0,"ids":ids,"total":len(ids)}
+                if method=="Email/import":
+                    entry=args["emails"]["legacy"]
+                    assert entry["mailboxIds"]=={mode:True}
+                    fixture.f.lost=mode=="archive" and fixture.lose_archive
+                return fixture.f.call(method,args)
+            def upload(self,raw):return fixture.f.upload(raw)
+            def download(self,blob,size):return fixture.f.download(blob,size)
+        return Peer()
+
+    def execute(self):
+        run=getattr(o,"import_combined",None)
+        self.assertTrue(callable(run),"combined Inbox/archive resume implementation missing")
+        return run(m,self.archive,self.archive_importer,self.snapshot,self.bundle,
+                   self.peer("inbox"),self.peer("archive"),clean,lambda:True)
+
+    def test_two_lanes_complete_and_resume_without_duplicate(self):
+        result=self.execute()
+        self.assertEqual((result["inbox"]["newly_imported"],result["archive"]["newly_imported"]),(1,1))
+        self.assertEqual(self.f.writes,2)
+        self.assertEqual([r["mailboxIds"] for r in self.f.items.values()],[{"inbox":True},{"archive":True}])
+        self.assertEqual([self.f.blobs[r["blobId"]] for r in self.f.items.values()],
+                         [self.bundle.inbox.messages[0].mime,self.bundle.archive.messages[0].mime])
+        result=self.execute()
+        self.assertEqual((result["inbox"]["newly_imported"],result["archive"]["newly_imported"]),(0,0))
+        self.assertEqual(self.f.writes,2)
+        self.assertFalse(result["production_cutover"])
+
+    def test_uncertain_archive_response_is_reconciled_on_new_run(self):
+        self.lose_archive=True
+        with self.assertRaises(TimeoutError):self.execute()
+        self.assertEqual(self.f.writes,2)
+        self.lose_archive=False
+        result=self.execute()
+        self.assertEqual((result["inbox"]["newly_imported"],result["archive"]["newly_imported"]),(0,0))
+        self.assertEqual(self.f.writes,2)
+
+    def test_foreign_archive_or_changed_flags_refuse_without_more_writes(self):
+        self.execute()
+        self.f.items["e2"]["keywords"]={"$draft":True}
+        with self.assertRaises(ValueError):self.execute()
+        self.assertEqual(self.f.writes,2)
+        self.f.items["e2"]["keywords"]={}
+        self.f.blobs[self.f.items["e2"]["blobId"]]=b"foreign bytes"
+        self.f.items["e2"]["size"]=len(b"foreign bytes")
+        with self.assertRaises(ValueError):self.execute()
+        self.assertEqual(self.f.writes,2)
+
+    def test_archive_identity_or_other_account_refuse_before_first_write(self):
+        self.role="inbox"
+        with self.assertRaises(ValueError):self.execute()
+        self.assertEqual(self.f.writes,0)
+        self.role=None;self.account="other"
+        with self.assertRaises(ValueError):self.execute()
+        self.assertEqual(self.f.writes,0)
+
 if __name__=="__main__":unittest.main()
