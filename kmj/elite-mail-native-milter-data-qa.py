@@ -92,9 +92,15 @@ def transaction(s,body,expected):
     send(s,b"E")
     action,data=response(s)
     # Any early accept or returned quarantine is unsafe for the EICAR case.
-    need((expected=="clean" and action in (b"a",b"c") and not data)
-         or (expected=="eicar" and action==b"r" and not data),
-         "MILTER_DATA_ACTION_"+expected.upper())
+    # Fail closed. A clean fixture receiving a different terminal action
+    # must expose the bounded *code* in the receipt, never message content,
+    # milter payloads, user addresses or raw scanner/journal diagnostics.
+    # A 't' terminal means defer; never downgrade OnFail=Defer to Accept.
+    permitted=(expected=="clean" and action in (b"a",b"c") and not data) or (
+        expected=="eicar" and action==b"r" and not data)
+    need(permitted,
+         "MILTER_DATA_ACTION_"+expected.upper()+"_ACTUAL_"+
+         action.hex().upper()+("_WITH_DATA" if data else "_EMPTY"))
     send(s,b"Q")
     return {"fixture":expected,"final_action":action.decode("ascii"),
             "direct_milter_transaction":True,
