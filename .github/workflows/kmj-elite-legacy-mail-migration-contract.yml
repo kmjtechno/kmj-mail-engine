@@ -6,6 +6,7 @@ on:
       - 'kmj/elite-legacy-mail-migration-contract.py'
       - 'kmj/elite-legacy-mail-import-orchestration.py'
       - 'kmj/elite-legacy-migration-io.py'
+      - 'kmj/elite-legacy-source-snapshot.py'
       - 'kmj/test_elite_legacy_migration_io.py'
       - 'kmj/elite-legacy-native-archive-contract.py'
       - 'kmj/elite-legacy-native-archive-import.py'
@@ -20,6 +21,7 @@ on:
       - 'kmj/elite-legacy-mail-migration-contract.py'
       - 'kmj/elite-legacy-mail-import-orchestration.py'
       - 'kmj/elite-legacy-migration-io.py'
+      - 'kmj/elite-legacy-source-snapshot.py'
       - 'kmj/test_elite_legacy_migration_io.py'
       - 'kmj/elite-legacy-native-archive-contract.py'
       - 'kmj/elite-legacy-native-archive-import.py'
@@ -49,4 +51,7 @@ jobs:
         run: |
           python3 -B -m py_compile kmj/elite-legacy-mail-migration-contract.py \
             kmj/elite-legacy-mail-import-orchestration.py \
-            kmj/elite-legacy-native-archive-import.py
+            kmj/elite-legacy-native-archive-import.py \
+            kmj/elite-legacy-native-archive-contract.py \
+            kmj/elite-legacy-migration-io.py \
+            kmj/elite-legacy-source-snapshot.py
