@@ -133,7 +133,10 @@ class PrivateTransport:
                  (re.fullmatch("[0-9]{1,10}",lengths[0]) and int(lengths[0])<=limit)),
                  "MIGRATION_IO_HTTP_LENGTH")
             raw=bytearray()
-            while True:
+            # read1 closes the response/socket when the final Content-Length
+            # byte arrives (especially HTTP/1.0 Connection: close). Do not
+            # call settimeout again on the already closed descriptor.
+            while not response.isclosed():
                 peer.settimeout(remaining(deadline))
                 part=response.read1(min(65536,limit+1-len(raw)))
                 if not part:break
