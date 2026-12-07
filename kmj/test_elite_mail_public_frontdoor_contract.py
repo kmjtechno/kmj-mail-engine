@@ -130,7 +130,7 @@ class FrontdoorTests(unittest.TestCase):
         cfg=policy["config_text"]
         for line in ("OnInfected Reject","OnFail Defer","OnClean Accept",
                      "MilterSocket unix:"+m.NATIVE_MILTER_SOCKET,
-                     "ClamdSocket unix:"+m.CLAMD_SOCKET,"MilterSocketMode 600",
+                     "ClamdSocket unix:"+m.NATIVE_CLAMD_SOCKET,"MilterSocketMode 600",
                      "Foreground yes","FixStaleSocket no","AddHeader No"):
             self.assertIn(line,cfg.splitlines())
         for option in ("OnInfected Quarantine","LocalNet","AllowList","SkipAuthenticated",
@@ -180,5 +180,60 @@ class FrontdoorTests(unittest.TestCase):
                     "scanner_limit_and_exclusion_policy_verified",
                     "reviewed_bridge_retarget_and_exact_rollback"):
             self.assertIn(req,m.proof_requirements())
+
+
+    def test_strict_clamd_does_not_reuse_incumbent_policy_or_socket(self):
+        policy=m.strict_native_scanner()
+        daemon=policy["dedicated_clamd"]
+        self.assertEqual(daemon,m.strict_native_clamd())
+        self.assertEqual(policy["native_clamd_socket"],m.NATIVE_CLAMD_SOCKET)
+        self.assertNotEqual(m.NATIVE_CLAMD_SOCKET,m.LEGACY_CLAMD_SOCKET)
+        cfg=daemon["config_text"].splitlines()
+        for line in ("LocalSocket "+m.NATIVE_CLAMD_SOCKET,"LocalSocketMode 600",
+                     "FixStaleSocket no","DatabaseDirectory "+m.SIGNATURE_DB,
+                     "AlertExceedsMax yes","AlertEncryptedArchive yes",
+                     "AlertEncryptedDoc yes","ScanMail yes","ScanArchive yes",
+                     "StreamMaxLength 25M","MaxFileSize 25M","MaxScanSize 100M",
+                     "MaxRecursion 16","MaxFiles 10000","MaxThreads 4","MaxQueue 16"):
+            self.assertIn(line,cfg)
+        self.assertFalse(any(line.startswith(("TCPSocket ","TCPAddr ","ExcludePath "))
+                             for line in cfg))
+        self.assertIn("ClamdSocket unix:"+m.NATIVE_CLAMD_SOCKET,policy["config_text"])
+        self.assertNotIn(m.LEGACY_CLAMD_SOCKET,policy["config_text"])
+        self.assertTrue(daemon["signature_database_read_only"])
+        self.assertTrue(daemon["no_legacy_scanner_fallback"])
+        self.assertTrue(daemon["resource_qualification_required"])
+        self.assertFalse(daemon["public_cutover"])
+        self.assertFalse(daemon["host_mutation"])
+        self.assertTrue(daemon["legacy_clamd_unchanged"])
+
+    def test_strict_clamd_and_milter_nonroot_dependency_and_no_fallback(self):
+        policy=m.strict_native_scanner()
+        daemon=policy["dedicated_clamd"]
+        for text in (policy["service_text"],daemon["service_text"]):
+            for line in ("User=clamav","Group=clamav","PrivateNetwork=yes",
+                         "RestrictAddressFamilies=AF_UNIX","IPAddressDeny=any",
+                         "ProtectSystem=strict","InaccessiblePaths=/run/clamav"):
+                self.assertIn(line,text.splitlines())
+        for line in ("ReadOnlyPaths="+m.SIGNATURE_DB,
+                     "RuntimeDirectory=kmj-mail-native-clamd","RuntimeDirectoryMode=0700",
+                     "LoadCredential=native-clamd.conf:"+m.NATIVE_CLAMD_CONFIG,
+                     "ExecStart=/usr/sbin/clamd --config-file=%d/native-clamd.conf"):
+            self.assertIn(line,daemon["service_text"].splitlines())
+        self.assertIn("Requires="+m.NATIVE_CLAMD_UNIT,policy["service_text"].splitlines())
+        self.assertIn("After="+m.NATIVE_CLAMD_UNIT,policy["service_text"].splitlines())
+        self.assertNotIn("Requires=clamav-daemon.service",policy["service_text"])
+        for update in (
+            {"no_legacy_scanner_fallback":False},
+            {"signature_database_read_only":False},
+            {"config_text":daemon["config_text"].replace("AlertExceedsMax yes","AlertExceedsMax no")},
+            {"config_text":daemon["config_text"].replace("AlertEncryptedArchive yes","AlertEncryptedArchive no")},
+            {"config_text":daemon["config_text"].replace("AlertEncryptedDoc yes","AlertEncryptedDoc no")},
+            {"config_text":daemon["config_text"]+"TCPSocket 3310\n"},
+            {"config_text":daemon["config_text"].replace(m.NATIVE_CLAMD_SOCKET,m.LEGACY_CLAMD_SOCKET)},
+            {"resource_qualification_required":False},
+        ):
+            with self.subTest(update=update),self.assertRaises(m.Refused):
+                m.validate_strict_native_scanner(dict(policy,dedicated_clamd=dict(daemon,**update)))
 
 if __name__=="__main__":unittest.main()
