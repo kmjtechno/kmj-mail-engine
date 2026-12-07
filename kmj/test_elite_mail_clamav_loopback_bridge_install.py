@@ -127,4 +127,36 @@ class BridgeInstallTests(unittest.TestCase):
             self.assertIn([b.SYSTEMCTL,"start",b.SOCKET],calls)
             self.assertFalse(any("enable" in x or "restart" in x for x in calls))
 
+
+    def test_generated_unit_mainpid_zero_requires_unique_cgroup_holder(self):
+        state={"ActiveState":"active","SubState":"running","MainPID":"0",
+               "ControlGroup":b.MILTER_CGROUP}
+        identity=("pinned-process", "9931")
+        with patch.object(b,"unix_milter_inode",return_value="9931"), \
+             patch.object(b,"cgroup_pids",return_value=(71,72)), \
+             patch.object(b,"fds",side_effect=lambda p:{"9931"} if p==72 else set()), \
+             patch.object(b,"milter_identity",return_value=identity):
+            self.assertEqual(b.resolve_milter(state),(72,identity))
+            self.assertEqual(b.resolve_milter(dict(state,MainPID="72")),(72,identity))
+            for bad in (dict(state,MainPID="71"),dict(state,ControlGroup="/other"),
+                        dict(state,ActiveState="inactive"),dict(state,MainPID="unknown")):
+                with self.assertRaises(b.Refused):b.resolve_milter(bad)
+
+    def test_generated_unit_refuses_zero_duplicate_or_drifting_listener(self):
+        state={"ActiveState":"active","SubState":"running","MainPID":"0",
+               "ControlGroup":b.MILTER_CGROUP}
+        with patch.object(b,"unix_milter_inode",return_value="9931"), \
+             patch.object(b,"cgroup_pids",return_value=(71,72)):
+            for sockets in (set(),{"9931"}):
+                with patch.object(b,"fds",return_value=sockets):
+                    with self.assertRaises(b.Refused):b.resolve_milter(state)
+            with patch.object(b,"fds",side_effect=lambda p:{"9931"} if p==72 else set()), \
+                 patch.object(b,"milter_identity",return_value=("other","9932")):
+                with self.assertRaises(b.Refused):b.resolve_milter(state)
+        with patch.object(b,"unix_milter_inode",return_value="9931"), \
+             patch.object(b,"cgroup_pids",side_effect=[(71,72),(71,)]), \
+             patch.object(b,"fds",side_effect=lambda p:{"9931"} if p==72 else set()), \
+             patch.object(b,"milter_identity",return_value=("process","9931")):
+            with self.assertRaises(b.Refused):b.resolve_milter(state)
+
 if __name__=="__main__":unittest.main()
