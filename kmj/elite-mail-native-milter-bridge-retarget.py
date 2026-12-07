@@ -311,6 +311,22 @@ def activate(bridge,scanner,front):
             "candidate_profile_changed":False,"candidate_restart":False,
             "smtp_data_scan_verified":False,"boot_enable":False,"public_cutover":False}
 
+def qualify_direct(dataqa):
+    """Translate only reviewed Milter QA refusals; never waive a failed scan."""
+    try:
+        qa=dataqa.verify_direct()
+    except dataqa.Refused as exc:
+        reason=str(exc)
+        need(re.fullmatch(r"[A-Z0-9_]{1,112}",reason) is not None,
+             "RETARGET_NATIVE_MILTER_QA_REASON")
+        raise Refused("RETARGET_"+reason) from None
+    need(qa["scope"]=="ACTUAL_DEDICATED_MILTER_FULL_TRANSACTION_ONLY"
+         and qa["actual_results"][0]["final_action"] in ("a","c")
+         and qa["actual_results"][1]["final_action"]=="r"
+         and qa["native_smtp_data_verified"] is False,
+         "RETARGET_NATIVE_MILTER_DATA_QA")
+    return qa
+
 def main():
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
          "RETARGET_ELITE_ROOT")
@@ -335,21 +351,7 @@ def main():
                     "host_mutation":False,"public_cutover":False}
         elif mode==["--activate-private-native-bridge",
                     "--confirm","OWNER_RETARGET_PRIVATE_MILTER_ONLY"]:
-            try:
-                qa=dataqa.verify_direct()
-            except dataqa.Refused as exc:
-                # The reviewed helper has its own Refused exception class;
-                # without translation the outer guard only prints REFUSED,
-                # hiding the exact terminal action while blocking activation.
-                reason=str(exc)
-                need(re.fullmatch(r"[A-Z0-9_]{1,112}",reason) is not None,
-                     "RETARGET_NATIVE_MILTER_QA_REASON")
-                raise Refused("RETARGET_"+reason) from None
-            need(qa["scope"]=="ACTUAL_DEDICATED_MILTER_FULL_TRANSACTION_ONLY"
-                 and qa["actual_results"][0]["final_action"] in ("a","c")
-                 and qa["actual_results"][1]["final_action"]=="r"
-                 and qa["native_smtp_data_verified"] is False,
-                 "RETARGET_NATIVE_MILTER_DATA_QA")
+            qa=qualify_direct(dataqa)
             result=activate(bridge,scanner,front)
             result["pre_target_native_milter_qa"]=qa
         elif mode==["--rollback-private-bridge",
