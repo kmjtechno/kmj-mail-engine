@@ -140,7 +140,8 @@ def parse_unit(name,raw):
     else:
         need(data["LoadState"]=="loaded" and set(data)==set(fields)
              and data["FragmentPath"] and data["UnitFileState"]
-             and re.fullmatch(r"[0-9a-f]{32}",data["InvocationID"])
+             and (re.fullmatch(r"[0-9a-f]{32}",data["InvocationID"])
+                  or (data["InvocationID"]=="" and data["ActiveState"]=="inactive"))
              and data["NeedDaemonReload"] in ("yes","no"),code)
         if name!=SOCKET:
             need(re.fullmatch(r"[0-9]{1,10}",data["MainPID"]),code)
@@ -165,7 +166,7 @@ def verify_bridge_units(active):
     need(sk["Listen"]=="127.0.0.1:7357 (Stream)" and sk["Accept"]=="no"
          and sk["Triggers"]==SERVICE,"BRIDGE_SOCKET_EFFECTIVE_CONFIG")
     if active:
-        need(sk["ActiveState"]=="active" and sk["SubState"]=="listening"
+        need(sk["ActiveState"]=="active" and sk["SubState"] in ("listening","running")
              and states[FENCE]["ActiveState"]=="active"
              and states[FENCE]["SubState"]=="exited"
              and states[SERVICE]["ActiveState"]=="active"
