@@ -285,7 +285,8 @@ def forked_connection_owner(sock,pid,before,peer,expected_server=None):
         state=unit("clamav-milter.service")
         need(exited_root_parent(peer,pid,state),"BRIDGE_MILTER_FORK_PEER_CHANGED")
         need(resolve_milter(state)==(pid,before),"BRIDGE_MILTER_DRIFT")
-        need(sock.getpeername()==str(MILTER),"BRIDGE_MILTER_CONNECTED_PATH")
+        need(sock.getpeername() in (str(MILTER),"/var/run/clamav/clamav-milter.ctl"),
+             "BRIDGE_MILTER_CONNECTED_PATH")
         inode=str(os.fstat(sock.fileno()).st_ino)
         need(inode in fds(os.getpid()),"BRIDGE_CLIENT_SOCKET_OWNERSHIP")
         raw=run(["/usr/bin/ss","-H","-xanp"],timeout=max(0.1,deadline-time.monotonic()))
