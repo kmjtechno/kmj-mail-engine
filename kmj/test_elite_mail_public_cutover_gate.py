@@ -13,6 +13,7 @@ def report():
         "public_ipv4":"150.242.200.81","dns_mail_a":"150.242.200.81",
         "mx_target":"mail.kmjtechno.com","mx_priority":10,
         "phase":"pre_cutover","handoff_mode":"planned_incoming_outage",
+        "history_mode":"import_verified",
         "incoming_outage_owner_authorized":True,
         "current_smtp_port25":"postfix","new_candidate_state":"inactive",
         "reported_checks":{k:False for k in c.REQUIRED},
@@ -208,5 +209,57 @@ class PublicCutoverTests(unittest.TestCase):
     def test_old_v2_reports_do_not_implicitly_admit_new_authority_boundary(self):
         with self.assertRaisesRegex(c.Refused,"REPORT_IDENTITY"):
             c.review_report(pack(dict(report(),schema="KMJ_MAIL_PUBLIC_REPLACEMENT_V2")))
+
+
+    def backup_only(self):
+        r=report()
+        r.update(history_mode="backup_only_fresh_mailbox",
+                 new_candidate_state="private_qualified")
+        r["reported_checks"]={k:True for k in c.BACKUP_ONLY_PRE|c.POST_REQUIRED}
+        return r
+
+    def test_backup_only_requires_all_preservation_evidence_without_live_import(self):
+        r=self.backup_only()
+        self.assertNotIn("live_import_exact_owner_scoped_readback",r["reported_checks"])
+        self.assertEqual(c.PRE_REQUIRED- c.BACKUP_ONLY_PRE,
+                         {"live_import_exact_owner_scoped_readback"})
+        got=c.review_report(pack(r))
+        self.assertEqual(got["history_mode"],"backup_only_fresh_mailbox")
+        self.assertEqual(got["private_candidate_handoff"],
+                         "REPORTED_READY_FOR_GUARDED_HANDOFF_NOT_AUTHORIZED")
+        self.assertFalse(got["authority_to_import_legacy_mail"])
+        self.assertFalse(got["authority_to_delete_legacy_mail_or_backups"])
+        for key in c.BACKUP_ONLY_PRE:
+            with self.subTest(missing=key):
+                checks=dict(r["reported_checks"],**{key:False})
+                got=c.review_report(pack(dict(r,reported_checks=checks)))
+                self.assertEqual(got["private_candidate_handoff"],"BLOCKED")
+                self.assertIn(key,got["missing_cutover_checks"])
+
+    def test_history_modes_cannot_mix_evidence_or_default(self):
+        r=self.backup_only()
+        for bad in (dict(r,history_mode="import_verified"),dict(r,history_mode="skip"),
+                    dict(r,history_mode=True),dict(r,history_mode=[]),
+                    dict(r,reported_checks=dict(r["reported_checks"],live_import_exact_owner_scoped_readback=True)),
+                    {k:v for k,v in r.items() if k!="history_mode"}):
+            with self.subTest(bad=bad),self.assertRaises(c.Refused):
+                c.review_report(pack(bad))
+        with self.assertRaisesRegex(c.Refused,"REPORT_IDENTITY"):
+            c.review_report(pack(dict(report(),schema="KMJ_MAIL_PUBLIC_REPLACEMENT_V3")))
+
+    def test_backup_only_does_not_weaken_post_cutover_or_retirement(self):
+        r=self.backup_only()
+        r.update(phase="post_cutover",current_smtp_port25="kmj-frontend",
+                 new_candidate_state="public_qualified")
+        r["retirement_checks"]={k:True for k in c.RETIRE}
+        got=c.review_report(pack(r))
+        self.assertEqual(got["old_mail_retirement"],
+                         "REPORTED_COMPLETE_REQUIRES_INDEPENDENT_ATTESTATION")
+        for key in c.POST_REQUIRED:
+            got=c.review_report(pack(dict(r,reported_checks=dict(r["reported_checks"],**{key:False}))))
+            self.assertEqual(got["old_mail_retirement"],"BLOCKED")
+        for key in c.RETIRE:
+            got=c.review_report(pack(dict(r,retirement_checks=dict(r["retirement_checks"],**{key:False}))))
+            self.assertEqual(got["old_mail_retirement"],"BLOCKED")
 
 if __name__=="__main__":unittest.main()
