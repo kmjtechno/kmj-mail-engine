@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import time
+import tempfile
 import types
 import zipfile
 
@@ -124,6 +125,15 @@ def memory_available():
     need(match is not None,"SCANNER_MEMORY_READBACK")
     return int(match.group(1))
 
+def resource_unit(text,unit):
+    need(text.count("[Service]\n")==1 and unit in (CLAMD,MILTER),
+         "SCANNER_UNIT_TEMPLATE")
+    limits=("MemoryHigh=3G\nMemoryMax=4G\nCPUQuota=400%\nTasksMax=128\n"
+            if unit==CLAMD else "MemoryMax=512M\nTasksMax=128\n")
+    need(not re.search(r"(?m)^(MemoryHigh|MemoryMax|CPUQuota|TasksMax)=",text),
+         "SCANNER_RESOURCE_TEMPLATE_DRIFT")
+    return text.replace("[Service]\n","[Service]\n"+limits).encode()
+
 def file_plan(front):
     policy=front.validate_strict_native_scanner(front.strict_native_scanner())
     daemon=policy["dedicated_clamd"]
@@ -137,8 +147,8 @@ def file_plan(front):
     return {
         ETC/"native-clamd.conf":(daemon["config_text"].encode(),0o600),
         ETC/"native-milter.conf":(policy["config_text"].encode(),0o600),
-        UNITS/CLAMD:(daemon["service_text"].encode(),0o644),
-        UNITS/MILTER:(policy["service_text"].encode(),0o644),
+        UNITS/CLAMD:(resource_unit(daemon["service_text"],CLAMD),0o644),
+        UNITS/MILTER:(resource_unit(policy["service_text"],MILTER),0o644),
     }
 
 def incumbent(bridge):
@@ -154,7 +164,7 @@ def preflight(bridge,front):
     bridge.trusted_dir(ETC);bridge.trusted_dir(UNITS)
     acct=pwd.getpwnam("clamav")
     need(acct.pw_uid>0 and acct.pw_gid>0,"SCANNER_NONROOT")
-    for path in (Path("/usr/sbin/clamd"),Path("/usr/sbin/clamav-milter")):
+    for path in (Path("/usr/sbin/clamd"),Path("/usr/sbin/clamav-milter"),Path("/usr/bin/zip")):
         s=path.lstat()
         need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022
              and os.access(path,os.X_OK),"SCANNER_EXECUTABLE")
@@ -224,6 +234,24 @@ def nested_fixture():
     need(len(raw)<8192,"SCANNER_NESTED_TEST_BOUND")
     return raw
 
+def encrypted_fixture():
+    # A tiny encrypted ZIP of harmless synthetic text. The password is a
+    # fixed public QA string, never a user credential. No customer data.
+    with tempfile.TemporaryDirectory(prefix="kmj-native-scan-fixture-",dir="/run") as tmp:
+        folder=Path(tmp)
+        raw=folder/"clean.txt";archive=folder/"encrypted.zip"
+        raw.write_bytes(CLEAN)
+        run(["/usr/bin/zip","-q","-j","-P","KMJ-SYNTHETIC-TEST",
+             str(archive),str(raw)],"SCANNER_ENCRYPTED_FIXTURE",timeout=10)
+        with zipfile.ZipFile(archive) as z:
+            files=z.infolist()
+            need(len(files)==1 and files[0].flag_bits&1 and
+                 z.read(files[0],pwd=b"KMJ-SYNTHETIC-TEST")==CLEAN,
+                 "SCANNER_ENCRYPTED_FIXTURE_READBACK")
+        result=archive.read_bytes()
+        need(0<len(result)<8192,"SCANNER_ENCRYPTED_FIXTURE_BOUND")
+        return result
+
 def scanner_qa(pid):
     need(scanner_command(pid,b"zPING\0")==b"PONG","SCANNER_PING")
     version=scanner_command(pid,b"zVERSION\0")
@@ -236,8 +264,11 @@ def scanner_qa(pid):
     nested=scan(pid,nested_fixture())
     need(re.fullmatch(rb"stream: Heuristics\.Limits\.Exceeded[^\r\n]{0,100} FOUND",
                      nested) is not None,"SCANNER_RECURSION_ALERT_TEST")
+    encrypted=scan(pid,encrypted_fixture())
+    need(re.fullmatch(rb"stream: Heuristics\.Encrypted[^\r\n]{0,100} FOUND",
+                     encrypted) is not None,"SCANNER_ENCRYPTED_ARCHIVE_ALERT_TEST")
     return {"clean":"PASS","eicar":"FOUND","recursion_limit_alert":"FOUND",
-            "encrypted_archive_and_document_verified":False,
+            "encrypted_archive_alert":"FOUND","encrypted_document_verified":False,
             "signature_version":version.decode("ascii")}
 
 def milter_qa(pid):
@@ -260,7 +291,15 @@ def ready(name,exe,path,deadline):
     while time.monotonic()<deadline:
         # An existing socket is never trusted merely because it exists.
         if path.exists():
-            return process(name,exe)
+            pid,label=process(name,exe)
+            try:
+                if name==CLAMD:
+                    need(scanner_command(pid,b"zPING\0")==b"PONG","SCANNER_PING")
+                else:
+                    with open_peer(path,pid):pass
+                return pid,label
+            except (ConnectionRefusedError,FileNotFoundError,TimeoutError):
+                pass
         time.sleep(.5)
     raise Refused("SCANNER_SOCKET_READY_"+("CLAMD" if name==CLAMD else "MILTER"))
 
@@ -319,6 +358,7 @@ def activate(bridge,front):
                 "clamd_pid":cpid,"milter_pid":mpid,"apparmor":label,
                 "clamd_qa":qa,"milter_negotiation_version":v,
                 "available_memory_kib":memory_available(),
+                "resource_limits_installed":True,"peak_reload_load_verified":False,
                 "incumbent_unchanged":True,"bridge_retargeted":False,
                 "boot_enable_performed":False,"signature_reload_qualified":False,
                 "actual_native_smtp_data_scan_verified":False,
