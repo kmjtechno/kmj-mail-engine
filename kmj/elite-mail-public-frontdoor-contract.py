@@ -31,6 +31,12 @@ TCP={
 }
 BACKENDS={spec[2] for spec in TCP.values()}
 MILTER_PORT=7357
+NATIVE_MILTER_UNIT="kmj-mail-native-milter.service"
+NATIVE_MILTER_SOCKET="/run/kmj-mail-native-milter/milter.ctl"
+NATIVE_MILTER_CONFIG="/etc/kmj-mail-engine/production-candidate/native-milter.conf"
+CLAMD_SOCKET="/run/clamav/clamd.ctl"
+MILTER_MAX_BYTES=25*1024*1024
+NATIVE_MAX_MESSAGE_BYTES=20*1024*1024
 class Refused(ValueError):pass
 def need(ok,reason):
     if not ok:raise Refused(reason)
@@ -115,6 +121,125 @@ def clamav_milter_spec():
         "dataTimeout":"60s",
         "maxResponseSize":65536,
     }
+def strict_native_scanner():
+    """Separate native-only scanner policy, never rewrite the legacy milter.
+
+    Existing ClamAV OnInfected=Quarantine is not sufficient: pinned native
+    Milter Modification::Quarantine only inserts an X-Quarantine header.
+    An explicit Reject action is required instead. ClamAV skips messages
+    larger than its Milter MaxFileSize, so the native SMTP DATA/BDAT limit
+    must be strictly smaller, including headroom for protocol overhead.
+    Shared clamd limits/exclusions are separately observed, not changed here.
+    """
+    cfg="\n".join((
+        "# REVIEW ONLY - native mail, separate from the incumbent milter",
+        "MilterSocket unix:"+NATIVE_MILTER_SOCKET,
+        "MilterSocketMode 600",
+        "Foreground yes",
+        "FixStaleSocket no",
+        "ClamdSocket unix:"+CLAMD_SOCKET,
+        "ReadTimeout 45",
+        "MaxFileSize 25M",
+        "OnClean Accept",
+        "OnInfected Reject",
+        "OnFail Defer",
+        "AddHeader No",
+        "LogInfected Off",
+        "LogClean Off",
+        "",
+    ))
+    service="\n".join((
+        "# REVIEW ONLY - NOT an install or activation authorization",
+        "[Unit]",
+        "Description=KMJ Native Mail dedicated reject-on-infection Milter",
+        "Requires=clamav-daemon.service",
+        "After=clamav-daemon.service",
+        "[Service]",
+        "Type=exec",
+        "User=clamav",
+        "Group=clamav",
+        "RuntimeDirectory=kmj-mail-native-milter",
+        "RuntimeDirectoryMode=0700",
+        "ExecStart=/usr/sbin/clamav-milter --config-file="+NATIVE_MILTER_CONFIG,
+        "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
+        "PrivateNetwork=yes",
+        "RestrictAddressFamilies=AF_UNIX",
+        "IPAddressDeny=any",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateDevices=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+        "UMask=0077",
+        "Restart=on-failure",
+        "RestartSec=5s",
+        "",
+    ))
+    return {
+        "scope":"SOURCE_ONLY_NATIVE_REJECT_POLICY",
+        "config_path":NATIVE_MILTER_CONFIG,
+        "unit_name":NATIVE_MILTER_UNIT,
+        "unix_socket":NATIVE_MILTER_SOCKET,
+        "shared_clamd_socket":CLAMD_SOCKET,
+        "config_text":cfg,
+        "service_text":service,
+        "milter_max_bytes":MILTER_MAX_BYTES,
+        "smtp_raw_message_max_bytes":NATIVE_MAX_MESSAGE_BYTES,
+        # Native registry MtaStageData has an Expression-valued maxMessageSize.
+        # No conditional exemptions for authenticated or local senders.
+        "proposed_mta_stage_data_patch":{"maxMessageSize":{
+            "else":str(NATIVE_MAX_MESSAGE_BYTES)}},
+        "bridge_target_switch_required":True,
+        "existing_bridge_negotiation_proves_scanning":False,
+        "incumbent_config_unchanged":True,
+        "required_clamd_observations":{
+            "StreamMaxLength_min_bytes":MILTER_MAX_BYTES,
+            "AlertExceedsMax":True,
+            "effective_archive_and_encrypted_content_policy_verified":True,
+        },
+        "required_qualification":[
+            "actual_dedicated_foreground_milter_owner_socket_and_config",
+            "actual_clamd_limits_and_fresh_signatures",
+            "no_local_authenticated_or_address_scan_exemptions",
+            "native_smtp_max_size_and_data_bdat_boundary_readback",
+            "real_clean_accept_and_eicar_5xx_with_no_mailbox_delivery",
+            "real_scanner_error_4xx_without_touching_incumbent",
+            "oversize_smtp_rejected_before_scan_limit",
+            "unscannable_archive_policy_verified",
+            "reviewed_bridge_retarget_and_exact_rollback",
+            "boot_and_continuous_fence_qualification",
+        ],
+        "host_mutation":False,
+        "public_cutover":False,
+    }
+
+def validate_strict_native_scanner(policy):
+    need(policy==strict_native_scanner(),"NATIVE_SCANNER_POLICY_DRIFT")
+    lines=policy["config_text"].splitlines()
+    opts={}
+    for line in lines:
+        if not line or line.startswith("#"):continue
+        key,sep,value=line.partition(" ")
+        need(sep and value and key not in opts,"NATIVE_SCANNER_CONFIG_FIELDS")
+        opts[key]=value
+    need(opts["OnInfected"]=="Reject" and opts["OnFail"]=="Defer"
+         and opts["OnClean"]=="Accept" and opts["MaxFileSize"]=="25M"
+         and opts["MilterSocket"]=="unix:"+NATIVE_MILTER_SOCKET
+         and opts["ClamdSocket"]=="unix:"+CLAMD_SOCKET
+         and not set(opts)&{"LocalNet","AllowList","SkipAuthenticated","VirusAction"},
+         "NATIVE_SCANNER_FAIL_CLOSED")
+    need(0<policy["smtp_raw_message_max_bytes"]<policy["milter_max_bytes"]
+         and policy["proposed_mta_stage_data_patch"]==
+             {"maxMessageSize":{"else":str(policy["smtp_raw_message_max_bytes"])}},
+         "NATIVE_SCANNER_SIZE_BOUND")
+    return policy
+
 def nginx_jmap_location():
     return "\n".join([
         "# REVIEW-ONLY location. To be integrated with an existing HTTPS vhost",
@@ -153,6 +278,10 @@ def proof_requirements():
         "clamav_milter_installed_running_loopback_7357",
         "nonroot_stalwart_landlock_connect_7357_verified",
         "mta_milter_registry_exact_readback",
+        "dedicated_native_milter_reject_not_header_only_quarantine",
+        "native_smtp_size_bounded_below_scanner_and_stream_limits",
+        "scanner_limit_and_exclusion_policy_verified",
+        "reviewed_bridge_retarget_and_exact_rollback",
         "smtp_milter_unavailable_tempfail_not_accept",
         "smtp_milter_eicar_reject_and_clean_accept_actual_ingest",
         "built_in_spam_filter_enabled_and_authenticated_source_ip",
@@ -160,6 +289,7 @@ def proof_requirements():
     ]
 def plan():
     l=listeners();cfg=haproxy_config();ng=nginx_jmap_location();av=clamav_milter_spec()
+    scanner=validate_strict_native_scanner(strict_native_scanner())
     need(len(l)==4 and len({a for s in l.values() for a in s["bind"]})==4
          and all(a.startswith("127.0.0.1:") for s in l.values() for a in s["bind"])
          and all(s["overrideProxyTrustedNetworks"]=={"127.0.0.1":True} for s in l.values()),
@@ -183,6 +313,7 @@ def plan():
         "proxy_only_bind_ports":sorted(BACKENDS),
         "stalwart_listener_props":l,
         "proposed_clamav_mta_milter":av,
+        "proposed_native_scanner_policy":scanner,
         "haproxy_example":cfg,
         "nginx_jmap_location_example":ng,
         "required_public_url":"https://"+MAIL_HOST,
