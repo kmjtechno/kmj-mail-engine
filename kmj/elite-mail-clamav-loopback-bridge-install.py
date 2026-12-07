@@ -483,6 +483,7 @@ def preflight(plan):
     baseline=protected()
     pid=baseline[2]
     direct_milter(pid);uid_probe("clamav","unix")
+    print("BRIDGE_EXISTING_MILTER_NEGOTIATION=PASS",flush=True)
     files=units(plan,uid)
     for path in files:
         trusted_dir(path.parent)
@@ -491,6 +492,7 @@ def preflight(plan):
         state=unit(name)
         need(state["LoadState"]=="not-found" and state["ActiveState"]=="inactive",
              "BRIDGE_UNIT_EXISTS")
+    print("BRIDGE_TARGET_UNITS_ABSENT=PASS",flush=True)
     rows=ports()
     need(not any(a.endswith(":7357") for a,_ in rows)
          and any(a=="150.242.200.81:25" and '"master"' in line for a,line in rows),
@@ -502,6 +504,7 @@ def preflight(plan):
          stat.S_ISREG(es.st_mode) and es.st_uid==0 and not es.st_mode&0o022
          and os.access(exe,os.X_OK),"BRIDGE_PROXYD_IDENTITY")
     run([NFT,"-c","-f","-"],data=files[RULES],code="BRIDGE_NFT_SYNTAX")
+    print("BRIDGE_NFT_SYNTAX=PASS",flush=True)
     need(protected()==baseline,"BRIDGE_INCUMBENT_DRIFT")
     return uid,baseline,files
 
