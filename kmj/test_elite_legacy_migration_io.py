@@ -192,4 +192,49 @@ class MigrationIOTests(unittest.TestCase):
             with self.subTest(answer=answer):
                 with self.assertRaises(m.Refused):self.scan_fixture(m,answer)
 
+
+    def test_socket_activated_scanner_requires_pinned_observation(self):
+        m=self.impl()
+        identity=(1280075,110,116,(1,2,110,116,0o140666),"9921",
+                  ("manager-start",),("daemon-start",))
+        with patch.object(m,"_observe_clamd",return_value=identity):
+            guard=m.ClamdPeerGuard()
+            self.assertTrue(guard(1,0,0))
+            self.assertTrue(guard(1280075,110,116))
+            self.assertFalse(guard(1,110,116))
+            self.assertFalse(guard(1280075,0,0))
+            self.assertFalse(guard(7,110,116))
+        for changed in (
+            (1280076,*identity[1:]),
+            (*identity[:4],"9922",*identity[5:]),
+            (*identity[:-1],("new-daemon-start",)),
+        ):
+            with patch.object(m,"_observe_clamd",return_value=changed):
+                self.assertFalse(guard(1,0,0))
+        with patch.object(m,"_observe_clamd",side_effect=m.Refused("MISSING_SHARED_FD")):
+            self.assertFalse(guard(1,0,0))
+            with self.assertRaises(m.Refused):
+                m.ClamdPeerGuard()
+
+    def test_named_listener_requires_unique_listening_stream(self):
+        m=self.impl()
+        header="Num RefCount Protocol Flags Type St Inode Path\n"
+        row="000: 00000002 00000000 00010000 0001 01 9921 /run/clamav/clamd.ctl\n"
+        self.assertEqual(m._clamd_listener(header+row),"9921")
+        for bad in (
+            header,header+row+row,
+            header+row.replace("00010000","00000000"),
+            header+row.replace("0001 01","0002 01"),
+            header+row.replace("clamd.ctl","unrelated.ctl"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(m.Refused):m._clamd_listener(bad)
+
+    def test_scanner_default_uses_guard(self):
+        m=self.impl()
+        with patch.object(m,"ClamdPeerGuard") as factory:
+            scan=m.PrivateScanner(lambda:True)
+            factory.assert_called_once_with()
+            self.assertIs(scan._peer,factory.return_value)
+
 if __name__=="__main__":unittest.main()
