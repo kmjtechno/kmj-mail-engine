@@ -5,6 +5,8 @@ on:
     paths:
       - 'kmj/elite-mail-native-milter-bridge-retarget.py'
       - 'kmj/test_elite_mail_native_milter_bridge_retarget.py'
+      - 'kmj/elite-mail-native-milter-data-qa.py'
+      - 'kmj/test_elite_mail_native_milter_data_qa.py'
       - 'kmj/elite-mail-clamav-loopback-bridge-install.py'
       - 'kmj/elite-mail-clamav-loopback-bridge-contract.py'
       - 'kmj/elite-mail-native-scanner-install.py'
@@ -15,6 +17,8 @@ on:
     paths:
       - 'kmj/elite-mail-native-milter-bridge-retarget.py'
       - 'kmj/test_elite_mail_native_milter_bridge_retarget.py'
+      - 'kmj/elite-mail-native-milter-data-qa.py'
+      - 'kmj/test_elite_mail_native_milter_data_qa.py'
       - 'kmj/elite-mail-clamav-loopback-bridge-install.py'
       - 'kmj/elite-mail-clamav-loopback-bridge-contract.py'
       - 'kmj/elite-mail-native-scanner-install.py'
@@ -36,5 +40,6 @@ jobs:
       - name: Verify exact private target transition and recovery
         run: |
           python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_native_milter_bridge_retarget.py' -v
-          python3 -B -m py_compile kmj/elite-mail-native-milter-bridge-retarget.py
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_native_milter_data_qa.py' -v
+          python3 -B -m py_compile kmj/elite-mail-native-milter-bridge-retarget.py kmj/elite-mail-native-milter-data-qa.py
           echo 'KMJ_PRIVATE_NATIVE_BRIDGE=SOURCE_ONLY_NO_PUBLIC_SWITCH'
