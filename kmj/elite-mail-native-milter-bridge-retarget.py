@@ -138,7 +138,9 @@ def verify_live(bridge,scanner,front):
     # No currently open TCP bridge sessions; fail closed rather than drop DATA.
     active=run(["/usr/bin/ss","-H","-tan","state","established"],
                "RETARGET_ACTIVE_TCP")
-    need(not any(b":7357" in line.split(b" ")[:5] for line in active.splitlines()),
+    need(not any(b":7357" in fields[2] or b":7357" in fields[3]
+                 for fields in (line.split() for line in active.splitlines())
+                 if len(fields)>=4),
          "RETARGET_INFLIGHT_MILTER_CONNECTION")
     need(bridge.protected()==baseline,"RETARGET_INCUMBENT_DRIFT")
     return baseline,files,uid,(pid_c,pid_m)
@@ -241,6 +243,46 @@ def rollback(bridge,files,uid):
     bridge.uid_probe("kmjmailprd","allowed")
     bridge.uid_probe("nobody","denied")
 
+def rollback_owner(bridge,scanner,front):
+    need(BACKUP.is_dir() and not BACKUP.is_symlink()
+         and BACKUP.lstat().st_uid==0 and
+         stat.S_IMODE(BACKUP.lstat().st_mode)==0o700,
+         "RETARGET_ROLLBACK_RECEIPT_DIRECTORY")
+    uid=pwd.getpwnam("kmjmailprd").pw_uid
+    plan=bridge.contract()
+    baseline=bridge.protected()
+    bridge.verify_fence(uid)
+    bridge.verify_bridge_units(True)
+    files=target_files(bridge,plan,uid)
+    need(scanner.process(scanner.CLAMD,"/usr/sbin/clamd")[0]>1 and
+         scanner.process(scanner.MILTER,"/usr/sbin/clamav-milter")[0]>1,
+         "RETARGET_ROLLBACK_SCANNER_DRIFT")
+    for path,(old,new) in files.items():
+        need(bridge.read_root(path,65536)==new and
+             (BACKUP/("old-"+path.name)).read_bytes()==old and
+             (BACKUP/("new-"+path.name)).read_bytes()==new,
+             "RETARGET_ROLLBACK_RECEIPT_DRIFT")
+    record=json.loads((BACKUP/"receipt.json").read_bytes())
+    need(record=={
+        "schema":"KMJ_PRIVATE_MILTER_BRIDGE_REVERSIBLE_V1",
+        "original_socket_sha256":hashlib.sha256(files[UNIT_DIR/SOCKET][0]).hexdigest(),
+        "target_socket_sha256":hashlib.sha256(files[UNIT_DIR/SOCKET][1]).hexdigest(),
+        "original_service_sha256":hashlib.sha256(files[UNIT_DIR/SERVICE][0]).hexdigest(),
+        "target_service_sha256":hashlib.sha256(files[UNIT_DIR/SERVICE][1]).hexdigest(),
+        "public_cutover":False,"candidate_restart":False,
+    },"RETARGET_ROLLBACK_MANIFEST")
+    connections=run(["/usr/bin/ss","-H","-tan","state","established"],
+                    "RETARGET_ROLLBACK_ACTIVE_TCP")
+    need(not any(b":7357" in row[2] or b":7357" in row[3]
+                 for row in (line.split() for line in connections.splitlines())
+                 if len(row)>=4),"RETARGET_ROLLBACK_INFLIGHT")
+    rollback(bridge,files,uid)
+    need(bridge.protected()==baseline,"RETARGET_ROLLBACK_INCUMBENT_CHANGED")
+    return {"scope":"PRIVATE_BRIDGE_EXACT_ROLLBACK",
+            "original_legacy_milter_restored":True,
+            "uid_fence_preserved":True,
+            "candidate_restart":False,"public_cutover":False}
+
 def activate(bridge,scanner,front):
     baseline,files,uid,pids=verify_live(bridge,scanner,front)
     snapshot(files,baseline)
@@ -288,6 +330,9 @@ def main():
         elif mode==["--activate-private-native-bridge",
                     "--confirm","OWNER_RETARGET_PRIVATE_MILTER_ONLY"]:
             result=activate(bridge,scanner,front)
+        elif mode==["--rollback-private-bridge",
+                    "--confirm","OWNER_RESTORE_ORIGINAL_PRIVATE_MILTER_ONLY"]:
+            result=rollback_owner(bridge,scanner,front)
         else:raise Refused("RETARGET_OWNER_SCOPE")
         print(json.dumps(result,sort_keys=True),flush=True)
     finally:os.close(fd)
