@@ -9,6 +9,8 @@ on:
       - 'kmj/test_elite_mail_public_frontdoor_contract.py'
       - 'kmj/elite-mail-clamav-loopback-bridge-contract.py'
       - 'kmj/test_elite_mail_clamav_loopback_bridge_contract.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-install.py'
+      - 'kmj/test_elite_mail_clamav_loopback_bridge_install.py'
       - '.github/workflows/kmj-elite-mail-public-cutover-gate.yml'
   push:
     branches: [main]
@@ -19,6 +21,8 @@ on:
       - 'kmj/test_elite_mail_public_frontdoor_contract.py'
       - 'kmj/elite-mail-clamav-loopback-bridge-contract.py'
       - 'kmj/test_elite_mail_clamav_loopback_bridge_contract.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-install.py'
+      - 'kmj/test_elite_mail_clamav_loopback_bridge_install.py'
       - '.github/workflows/kmj-elite-mail-public-cutover-gate.yml'
 
 permissions:
@@ -39,4 +43,4 @@ jobs:
           python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_clamav_*.py' -v
           echo 'KMJ_MAIL_CUTOVER=OFFLINE_POLICY_ONLY_NO_HOST_MUTATION'
       - name: Compile pure gate
-        run: python3 -B -m py_compile kmj/elite-mail-public-cutover-gate.py kmj/elite-mail-public-frontdoor-contract.py kmj/elite-mail-clamav-loopback-bridge-contract.py
+        run: python3 -B -m py_compile kmj/elite-mail-public-cutover-gate.py kmj/elite-mail-public-frontdoor-contract.py kmj/elite-mail-clamav-loopback-bridge-contract.py kmj/elite-mail-clamav-loopback-bridge-install.py
