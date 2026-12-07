@@ -29,6 +29,8 @@ CONTRACT="elite-mail-public-frontdoor-contract.py"
 CONTRACT_BLOB="55d6e138d892f7173593c3033f26063a187d0026"
 BRIDGE_CONTRACT="elite-mail-clamav-loopback-bridge-contract.py"
 BRIDGE_CONTRACT_BLOB="49a4cb86510d8c8daec9bbe1ff7156315e064e7c"
+DATA_QA="elite-mail-native-milter-data-qa.py"
+DATA_QA_BLOB="7fde2e80078ed9689b55edb778ab52c6822a3f35"
 ETC=Path("/etc/kmj-mail-engine/production-candidate")
 BACKUP=ETC/"private-native-bridge-rollback-07122026"
 UNIT_DIR=Path("/etc/systemd/system")
@@ -318,6 +320,7 @@ def main():
     trusted(own.with_name(BRIDGE_CONTRACT),BRIDGE_CONTRACT_BLOB)
     scanner=module(own.with_name(SCANNER),SCANNER_BLOB)
     front=module(own.with_name(CONTRACT),CONTRACT_BLOB)
+    dataqa=module(own.with_name(DATA_QA),DATA_QA_BLOB)
     bridge.trusted_dir(ETC)
     fd=os.open(ETC,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:
@@ -329,7 +332,14 @@ def main():
                     "host_mutation":False,"public_cutover":False}
         elif mode==["--activate-private-native-bridge",
                     "--confirm","OWNER_RETARGET_PRIVATE_MILTER_ONLY"]:
+            qa=dataqa.verify_direct()
+            need(qa["scope"]=="ACTUAL_DEDICATED_MILTER_FULL_TRANSACTION_ONLY"
+                 and qa["actual_results"][0]["final_action"] in ("a","c")
+                 and qa["actual_results"][1]["final_action"]=="r"
+                 and qa["native_smtp_data_verified"] is False,
+                 "RETARGET_NATIVE_MILTER_DATA_QA")
             result=activate(bridge,scanner,front)
+            result["pre_target_native_milter_qa"]=qa
         elif mode==["--rollback-private-bridge",
                     "--confirm","OWNER_RESTORE_ORIGINAL_PRIVATE_MILTER_ONLY"]:
             result=rollback_owner(bridge,scanner,front)
