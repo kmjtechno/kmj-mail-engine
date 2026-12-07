@@ -71,7 +71,7 @@ class SharedTempTests(unittest.TestCase):
                 self.assertFalse(r["public_cutover"])
                 self.assertFalse(r["incumbent_restart"])
                 self.assertEqual(json.loads((backup/"receipt.json").read_text()),r)
-                with self.assertRaises(FileExistsError):
+                with self.assertRaisesRegex(m.Refused,"REPAIR_BACKUP_ALREADY_EXISTS"):
                     m.snapshot(old,new,oldaa,newaa,b"enforce-profile")
 
     def test_failed_preflight_never_mutates_host(self):
