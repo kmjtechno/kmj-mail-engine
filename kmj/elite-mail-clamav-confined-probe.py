@@ -26,6 +26,9 @@ import uuid
 BASE=Path("/usr/local/libexec/kmj-mail-engine")
 NETWORK=BASE/"elite-private-network-confinement.py"
 NETWORK_SHA="6123f2833fb407b1bad9e7961fb5cf6d64fc33bca3d2bfdb4349113e538c3b4c"
+PROFILE=BASE/"elite-private-production-candidate.py"
+PROFILE_SHA="28980016c708769c0874cc05ebbd0cc6360c8a493567632ba834af2d4a07ee39"
+CANDIDATE="kmj-mail-engine-production-candidate.service"
 BRIDGE="elite-mail-clamav-loopback-bridge-install.py"
 BRIDGE_SHA="350b34ba396325cb192ebcfd8b4fc85bd6d93c0b7115d81a549c186b7804717f"
 USER="kmjmailprd"
@@ -181,7 +184,13 @@ def parse_receipt(raw,mode):
     rows=[line[len(MARKER):] for line in raw.decode("ascii").splitlines()
           if line.startswith(MARKER)]
     need(len(rows)==1,"PROBE_RECEIPT_COUNT")
-    doc=json.loads(rows[0])
+    def unique(pairs):
+        out={}
+        for key,value in pairs:
+            need(key not in out,"PROBE_RECEIPT_DUPLICATE")
+            out[key]=value
+        return out
+    doc=json.loads(rows[0],object_pairs_hook=unique)
     need(type(doc) is dict and type(doc.get("native_smtp_data_verified")) is bool,
          "PROBE_RECEIPT_FIELDS")
     need(doc==expected_result(mode,doc.get("landlock_abi"),
@@ -232,6 +241,17 @@ def bridge_snapshot(bridge,plan,uid):
          "PROBE_BRIDGE_BIND")
     return bridge.protected()
 
+def current_guard_marker(baseline):
+    inv=baseline[0][CANDIDATE]["InvocationID"]
+    need(re.fullmatch(r"[a-f0-9]{32}",inv) and inv!="0"*32,
+         "PROBE_CANDIDATE_INVOCATION")
+    marker="KMJ_PRIVATE_DURABLE_START_POLICY=VERIFIED_ONE_HOUR"
+    p=subprocess.run(["/usr/bin/journalctl","--no-pager","--quiet",
+                      "_SYSTEMD_INVOCATION_ID="+inv,"-o","cat",
+                      "--grep=^"+marker+"$"],
+                     env=ENV,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15)
+    return p.returncode==0 and p.stdout.splitlines()==[marker.encode("ascii")]
+
 def host():
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
          "PROBE_ELITE_ROOT")
@@ -248,6 +268,8 @@ def host():
         bridge.uid_probe(USER,"allowed")
         bridge.uid_probe("nobody","denied")
         before=bridge_snapshot(bridge,plan,uid)
+        original_profile=trusted(PROFILE,262144,PROFILE_SHA,0o444)
+        original_guard_marker=current_guard_marker(before)
         with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as control:
             control.bind(("127.0.0.1",0));control.listen(4)
             port=control.getsockname()[1];validate_control_port(port)
@@ -260,11 +282,14 @@ def host():
             try:conn,_=control.accept()
             except BlockingIOError:pass
             else:conn.close();raise Refused("PROBE_UNRELATED_ENDPOINT_CONNECTED")
-        need(bridge_snapshot(bridge,plan,uid)==before,"PROBE_INCUMBENT_DRIFT")
+        need(bridge_snapshot(bridge,plan,uid)==before and
+             trusted(PROFILE,262144,PROFILE_SHA,0o444)==original_profile,
+             "PROBE_INCUMBENT_DRIFT")
         bridge.uid_probe("nobody","denied")
         bridge.verify_fence(uid)
         return {"scope":"ACTUAL_TRANSIENT_CONFINED_MILTER_TRANSPORT",
                 "policies":results,"bridge_uid_fence_verified":True,
+                "current_candidate_guard_marker_observed":original_guard_marker,
                 "candidate_profile_changed":False,"candidate_restart":False,
                 "native_smtp_data_verified":False,"registry_mutation":False,
                 "continuous_fence_qualified":False,"public_cutover":False}
