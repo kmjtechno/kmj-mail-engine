@@ -18,6 +18,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 
 CONTRACT="elite-mail-clamav-loopback-bridge-contract.py"
 CONTRACT_SHA="4b7bc2f2073d1f7fd425bb2def952c056625da6399a6bc06a6fddddbb6c579fa"
@@ -222,7 +223,7 @@ def exact(sock,n):
         raw+=chunk
     return raw
 
-def negotiate(sock):
+def negotiate(sock,verify_connected=None):
     # Same V6 option flags as the signed Stalwart source. No envelope or DATA.
     sock.sendall(struct.pack("!IBIII",13,ord("O"),6,0xff,0x42))
     length=struct.unpack("!I",exact(sock,4))[0]
@@ -230,17 +231,101 @@ def negotiate(sock):
     code,version,actions,protocol=struct.unpack("!BIII",exact(sock,length))
     need(code==ord("O") and 2<=version<=6 and actions&~0xff==0,
          "BRIDGE_MILTER_NEGOTIATION")
+    if verify_connected is not None:verify_connected()
     sock.sendall(b"\x00\x00\x00\x01Q")
     return (version,actions,protocol)
+
+def reciprocal_established(raw,client_inode):
+    """Match the connected UNIX stream by reciprocal kernel socket inodes.
+
+    The listener inode and the established server-side inode are distinct.
+    Process names and ss's optional users annotation are NOT trusted for
+    ownership; the caller must check the actual server inode in /proc FD.
+    """
+    need(re.fullmatch(r"[1-9][0-9]*",client_inode),"BRIDGE_CLIENT_INODE")
+    rows=[]
+    for line in raw.splitlines():
+        p=line.split()
+        if len(p)>=8 and p[0]=="u_str" and p[5].isdigit() and p[7].isdigit():
+            rows.append(p[:8])
+    clients=[r for r in rows if r[5]==client_inode]
+    if not clients:return None
+    need(len(clients)==1,"BRIDGE_CLIENT_SOCKET_AMBIGUOUS")
+    client=clients[0]
+    need(client[1]=="ESTAB" and client[4]=="*" and client[6]=="*"
+         and client[7] not in ("0",client_inode),"BRIDGE_CLIENT_SOCKET_STATE")
+    server_inode=client[7]
+    servers=[r for r in rows if r[5]==server_inode]
+    if not servers:return None
+    need(len(servers)==1,"BRIDGE_SERVER_SOCKET_AMBIGUOUS")
+    server=servers[0]
+    need(server[1]=="ESTAB" and server[4] in
+         (str(MILTER),"/var/run/clamav/clamav-milter.ctl")
+         and server[6]=="*" and server[7]==client_inode,
+         "BRIDGE_SERVER_SOCKET_RECIPROCAL")
+    # An inconsistent one-way reference or second endpoint is not evidence.
+    need(sum(r[7]==client_inode for r in rows)==1
+         and sum(r[7]==server_inode for r in rows)==1,
+         "BRIDGE_SERVER_SOCKET_AMBIGUOUS")
+    return server_inode
+
+def exited_root_parent(peer,pid,state):
+    # Specific generated forking unit case. A live unrelated root process,
+    # PID 1 or reused PID must not enter this path. Absence alone grants no
+    # trust: reciprocal connection ownership is mandatory below.
+    old,uid,gid=peer
+    return (old>1 and old!=pid and (uid,gid)==(0,0)
+            and state["MainPID"]=="0"
+            and state["ControlGroup"]==MILTER_CGROUP
+            and not os.path.lexists("/proc/"+str(old)))
+
+def forked_connection_owner(sock,pid,before,peer,expected_server=None):
+    deadline=time.monotonic()+3
+    while True:
+        state=unit("clamav-milter.service")
+        need(exited_root_parent(peer,pid,state),"BRIDGE_MILTER_FORK_PEER_CHANGED")
+        need(resolve_milter(state)==(pid,before),"BRIDGE_MILTER_DRIFT")
+        need(sock.getpeername() in (str(MILTER),"/var/run/clamav/clamav-milter.ctl"),
+             "BRIDGE_MILTER_CONNECTED_PATH")
+        inode=str(os.fstat(sock.fileno()).st_ino)
+        need(inode in fds(os.getpid()),"BRIDGE_CLIENT_SOCKET_OWNERSHIP")
+        raw=run(["/usr/bin/ss","-H","-xanp"],timeout=max(0.1,deadline-time.monotonic()))
+        server=reciprocal_established(raw.decode("utf-8","strict"),inode)
+        if server is not None:
+            need(server!=before[-1],"BRIDGE_MILTER_LISTENER_NOT_CONNECTION")
+            if server in fds(pid):
+                need(expected_server is None or server==expected_server,
+                     "BRIDGE_MILTER_CONNECTION_DRIFT")
+                need(resolve_milter(unit("clamav-milter.service"))==(pid,before)
+                     and server in fds(pid)
+                     and str(os.fstat(sock.fileno()).st_ino)==inode
+                     and inode in fds(os.getpid())
+                     and struct.unpack("3i",sock.getsockopt(socket.SOL_SOCKET,
+                         socket.SO_PEERCRED,12))==peer,
+                     "BRIDGE_MILTER_CONNECTION_DRIFT")
+                need(exited_root_parent(peer,pid,unit("clamav-milter.service")),
+                     "BRIDGE_MILTER_FORK_PEER_CHANGED")
+                return server
+        # connect may return before accept() creates a daemon FD.
+        need(expected_server is None and time.monotonic()<deadline,
+             "BRIDGE_MILTER_CONNECTION_NOT_OWNED")
+        time.sleep(0.05)
 
 def direct_milter(pid):
     before=milter_identity(pid)
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
         sock.settimeout(5);sock.connect(str(MILTER))
         peer=struct.unpack("3i",sock.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-        need(peer==(pid,before[-3][1],before[-2][1])
-             or (peer==(1,0,0) and before[-1] in fds(1)),"BRIDGE_MILTER_PEER")
-        result=negotiate(sock)
+        if (peer==(pid,before[-3][1],before[-2][1])
+                or (peer==(1,0,0) and before[-1] in fds(1))):
+            result=negotiate(sock)
+        else:
+            state=unit("clamav-milter.service")
+            need(exited_root_parent(peer,pid,state),"BRIDGE_MILTER_PEER")
+            server=forked_connection_owner(sock,pid,before,peer)
+            def verify():
+                forked_connection_owner(sock,pid,before,peer,server)
+            result=negotiate(sock,verify)
     need(milter_identity(pid)==before,"BRIDGE_MILTER_DRIFT")
     return result
 

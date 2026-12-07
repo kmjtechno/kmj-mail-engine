@@ -159,4 +159,67 @@ class BridgeInstallTests(unittest.TestCase):
              patch.object(b,"milter_identity",return_value=("process","9931")):
             with self.assertRaises(b.Refused):b.resolve_milter(state)
 
+
+    def test_forked_peer_reciprocal_kernel_connection(self):
+        rows=(
+            'u_str ESTAB 0 0 * 63842717 * 63774416 users:(("python3",pid=2263198,fd=3))\n'
+            'u_str ESTAB 0 0 /var/run/clamav/clamav-milter.ctl 63774416 * 63842717 users:(("clamav-milter",pid=1278326,fd=7))\n'
+        )
+        self.assertEqual(b.reciprocal_established(rows,"63842717"),"63774416")
+        self.assertIsNone(b.reciprocal_established(rows.splitlines()[0],"63842717"))
+        for bad in (
+            rows.replace("clamav-milter.ctl","other.ctl"),
+            rows.replace("63774416 * 63842717","63774416 * 1234"),
+            rows+rows.splitlines()[1]+"\n",
+            rows+rows.splitlines()[0]+"\n",
+            rows.replace("ESTAB","LISTEN"),
+        ):
+            with self.subTest(bad=bad),self.assertRaises(b.Refused):
+                b.reciprocal_established(bad,"63842717")
+
+    def test_historical_peer_requires_specific_exited_root_parent(self):
+        state={"MainPID":"0","ControlGroup":b.MILTER_CGROUP}
+        with patch.object(b.os.path,"lexists",return_value=False):
+            self.assertTrue(b.exited_root_parent((1278325,0,0),1278326,state))
+            for peer in ((1,0,0),(0,0,0),(1278326,0,0),(1278325,121,0),
+                         (1278325,0,128)):
+                self.assertFalse(b.exited_root_parent(peer,1278326,state))
+            self.assertFalse(b.exited_root_parent((1278325,0,0),1278326,
+                             dict(state,MainPID="1278326")))
+            self.assertFalse(b.exited_root_parent((1278325,0,0),1278326,
+                             dict(state,ControlGroup="/other")))
+        with patch.object(b.os.path,"lexists",return_value=True):
+            self.assertFalse(b.exited_root_parent((1278325,0,0),1278326,state))
+
+    def test_forked_peer_requires_live_daemon_accepted_fd_and_stability(self):
+        state={"MainPID":"0","ControlGroup":b.MILTER_CGROUP}
+        identity=("pinned-process","44498211")
+        peer=(1278325,0,0)
+        from unittest.mock import MagicMock
+        sock=MagicMock()
+        sock.getpeername.return_value=str(b.MILTER)
+        sock.fileno.return_value=3
+        sock.getsockopt.return_value=struct.pack("3i",*peer)
+        rows=(b"u_str ESTAB 0 0 * 63842717 * 63774416\n"
+              b"u_str ESTAB 0 0 /var/run/clamav/clamav-milter.ctl 63774416 * 63842717\n")
+        def owned(p):
+            return {"44498211","63774416"} if p==1278326 else {"63842717"}
+        with patch.object(b,"unit",return_value=state), \
+             patch.object(b,"resolve_milter",return_value=(1278326,identity)), \
+             patch.object(b.os.path,"lexists",return_value=False), \
+             patch.object(b.os,"getpid",return_value=2263198), \
+             patch.object(b.os,"fstat") as fs, \
+             patch.object(b,"fds",side_effect=owned), \
+             patch.object(b,"run",return_value=rows):
+            fs.return_value.st_ino=63842717
+            self.assertEqual(b.forked_connection_owner(sock,1278326,identity,peer),"63774416")
+            with self.assertRaisesRegex(b.Refused,"BRIDGE_MILTER_CONNECTION_DRIFT"):
+                b.forked_connection_owner(sock,1278326,identity,peer,"wrong")
+            with patch.object(b,"fds",side_effect=lambda p:{"44498211"} if p==1278326 else {"63842717"}):
+                with self.assertRaisesRegex(b.Refused,"BRIDGE_MILTER_CONNECTION_NOT_OWNED"):
+                    b.forked_connection_owner(sock,1278326,identity,peer,"63774416")
+            with patch.object(b,"resolve_milter",return_value=(1278326,("changed","44498211"))):
+                with self.assertRaisesRegex(b.Refused,"BRIDGE_MILTER_DRIFT"):
+                    b.forked_connection_owner(sock,1278326,identity,peer)
+
 if __name__=="__main__":unittest.main()
