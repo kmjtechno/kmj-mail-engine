@@ -123,4 +123,117 @@ class FrontdoorTests(unittest.TestCase):
                      "postconf -e","subprocess.run(", "os.system(", "socket.socket(",
                      "os.chmod(", "os.unlink(", "os.replace("):
             self.assertNotIn(term,source)
+
+    def test_native_milter_rejects_instead_of_header_only_quarantine(self):
+        policy=m.strict_native_scanner()
+        self.assertEqual(m.validate_strict_native_scanner(policy),policy)
+        cfg=policy["config_text"]
+        for line in ("OnInfected Reject","OnFail Defer","OnClean Accept",
+                     "MilterSocket unix:"+m.NATIVE_MILTER_SOCKET,
+                     "ClamdSocket unix:"+m.NATIVE_CLAMD_SOCKET,"MilterSocketMode 600",
+                     "Foreground yes","FixStaleSocket no","AddHeader No"):
+            self.assertIn(line,cfg.splitlines())
+        for option in ("OnInfected Quarantine","LocalNet","AllowList","SkipAuthenticated",
+                       "VirusAction","MilterSocket inet:"):
+            self.assertNotIn(option,cfg)
+        self.assertNotEqual(policy["unix_socket"],"/run/clamav/clamav-milter.ctl")
+        self.assertTrue(policy["bridge_target_switch_required"])
+        self.assertFalse(policy["existing_bridge_negotiation_proves_scanning"])
+        self.assertFalse(policy["host_mutation"])
+        self.assertFalse(policy["public_cutover"])
+
+    def test_native_smtp_cap_has_headroom_below_clamd_milter_limit(self):
+        policy=m.strict_native_scanner()
+        self.assertEqual(policy["smtp_raw_message_max_bytes"],20*1024*1024)
+        self.assertEqual(policy["milter_max_bytes"],25*1024*1024)
+        self.assertEqual(policy["proposed_mta_stage_data_patch"],
+                         {"maxMessageSize":{"else":"20971520"}})
+        self.assertEqual(policy["required_clamd_observations"]["StreamMaxLength_min_bytes"],
+                         policy["milter_max_bytes"])
+        self.assertTrue(policy["required_clamd_observations"]["AlertExceedsMax"])
+        for update in (
+            {"smtp_raw_message_max_bytes":0},
+            {"smtp_raw_message_max_bytes":25*1024*1024},
+            {"milter_max_bytes":10*1024*1024},
+            {"proposed_mta_stage_data_patch":{"maxMessageSize":{"else":"0"}}},
+            {"config_text":policy["config_text"].replace("OnInfected Reject","OnInfected Quarantine")},
+            {"config_text":policy["config_text"]+"SkipAuthenticated .*\n"},
+            {"host_mutation":True},
+        ):
+            with self.subTest(update=update),self.assertRaises(m.Refused):
+                m.validate_strict_native_scanner(dict(policy,**update))
+
+    def test_dedicated_nonroot_unit_and_private_config_credential(self):
+        policy=m.strict_native_scanner()
+        text=policy["service_text"]
+        for line in ("User=clamav","Group=clamav","PrivateNetwork=yes",
+                     "RestrictAddressFamilies=AF_UNIX","IPAddressDeny=any",
+                     "NoNewPrivileges=yes","ProtectSystem=strict",
+                     "RuntimeDirectory=kmj-mail-native-milter","RuntimeDirectoryMode=0700",
+                     "LoadCredential=native-milter.conf:"+m.NATIVE_MILTER_CONFIG,
+                     "ExecStart=/usr/sbin/clamav-milter --config-file=%d/native-milter.conf"):
+            self.assertIn(line,text.splitlines())
+        self.assertNotIn("/etc/clamav/clamav-milter.conf",text)
+        self.assertEqual(m.plan()["proposed_native_scanner_policy"],policy)
+        for req in ("dedicated_native_milter_reject_not_header_only_quarantine",
+                    "native_smtp_size_bounded_below_scanner_and_stream_limits",
+                    "scanner_limit_and_exclusion_policy_verified",
+                    "reviewed_bridge_retarget_and_exact_rollback"):
+            self.assertIn(req,m.proof_requirements())
+
+
+    def test_strict_clamd_does_not_reuse_incumbent_policy_or_socket(self):
+        policy=m.strict_native_scanner()
+        daemon=policy["dedicated_clamd"]
+        self.assertEqual(daemon,m.strict_native_clamd())
+        self.assertEqual(policy["native_clamd_socket"],m.NATIVE_CLAMD_SOCKET)
+        self.assertNotEqual(m.NATIVE_CLAMD_SOCKET,m.LEGACY_CLAMD_SOCKET)
+        cfg=daemon["config_text"].splitlines()
+        for line in ("LocalSocket "+m.NATIVE_CLAMD_SOCKET,"LocalSocketMode 600",
+                     "FixStaleSocket no","DatabaseDirectory "+m.SIGNATURE_DB,
+                     "AlertExceedsMax yes","AlertEncryptedArchive yes",
+                     "AlertEncryptedDoc yes","ScanMail yes","ScanArchive yes",
+                     "StreamMaxLength 25M","MaxFileSize 25M","MaxScanSize 100M",
+                     "MaxRecursion 16","MaxFiles 10000","MaxThreads 4","MaxQueue 16"):
+            self.assertIn(line,cfg)
+        self.assertFalse(any(line.startswith(("TCPSocket ","TCPAddr ","ExcludePath "))
+                             for line in cfg))
+        self.assertIn("ClamdSocket unix:"+m.NATIVE_CLAMD_SOCKET,policy["config_text"])
+        self.assertNotIn(m.LEGACY_CLAMD_SOCKET,policy["config_text"])
+        self.assertTrue(daemon["signature_database_read_only"])
+        self.assertTrue(daemon["no_legacy_scanner_fallback"])
+        self.assertTrue(daemon["resource_qualification_required"])
+        self.assertFalse(daemon["public_cutover"])
+        self.assertFalse(daemon["host_mutation"])
+        self.assertTrue(daemon["legacy_clamd_unchanged"])
+
+    def test_strict_clamd_and_milter_nonroot_dependency_and_no_fallback(self):
+        policy=m.strict_native_scanner()
+        daemon=policy["dedicated_clamd"]
+        for text in (policy["service_text"],daemon["service_text"]):
+            for line in ("User=clamav","Group=clamav","PrivateNetwork=yes",
+                         "RestrictAddressFamilies=AF_UNIX","IPAddressDeny=any",
+                         "ProtectSystem=strict","InaccessiblePaths=/run/clamav"):
+                self.assertIn(line,text.splitlines())
+        for line in ("ReadOnlyPaths="+m.SIGNATURE_DB,
+                     "RuntimeDirectory=kmj-mail-native-clamd","RuntimeDirectoryMode=0700",
+                     "LoadCredential=native-clamd.conf:"+m.NATIVE_CLAMD_CONFIG,
+                     "ExecStart=/usr/sbin/clamd --config-file=%d/native-clamd.conf"):
+            self.assertIn(line,daemon["service_text"].splitlines())
+        self.assertIn("Requires="+m.NATIVE_CLAMD_UNIT,policy["service_text"].splitlines())
+        self.assertIn("After="+m.NATIVE_CLAMD_UNIT,policy["service_text"].splitlines())
+        self.assertNotIn("Requires=clamav-daemon.service",policy["service_text"])
+        for update in (
+            {"no_legacy_scanner_fallback":False},
+            {"signature_database_read_only":False},
+            {"config_text":daemon["config_text"].replace("AlertExceedsMax yes","AlertExceedsMax no")},
+            {"config_text":daemon["config_text"].replace("AlertEncryptedArchive yes","AlertEncryptedArchive no")},
+            {"config_text":daemon["config_text"].replace("AlertEncryptedDoc yes","AlertEncryptedDoc no")},
+            {"config_text":daemon["config_text"]+"TCPSocket 3310\n"},
+            {"config_text":daemon["config_text"].replace(m.NATIVE_CLAMD_SOCKET,m.LEGACY_CLAMD_SOCKET)},
+            {"resource_qualification_required":False},
+        ):
+            with self.subTest(update=update),self.assertRaises(m.Refused):
+                m.validate_strict_native_scanner(dict(policy,dedicated_clamd=dict(daemon,**update)))
+
 if __name__=="__main__":unittest.main()
