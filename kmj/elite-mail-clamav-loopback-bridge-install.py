@@ -238,6 +238,10 @@ def table_present():
 def fence_matches(raw,uid):
     try:
         rows=json.loads(raw)["nftables"]
+        if type(rows) is not list or not 3<=len(rows)<=4 or any(
+                type(x) is not dict or len(x)!=1 or
+                next(iter(x)) not in ("metainfo","table","chain","rule") for x in rows):
+            return False
         groups={k:[x[k] for x in rows if k in x] for k in ("table","chain","rule")}
         if any(len(v)!=1 for v in groups.values()):return False
         t,c,r=(groups[k][0] for k in ("table","chain","rule"))
@@ -251,6 +255,9 @@ def fence_matches(raw,uid):
                 and b=={"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":7357}}
                 and d.get("match",{}).get("op")=="!="
                 and d["match"]["left"]=={"meta":{"key":"skuid"}}
+                and type(d["match"]["right"]["set"]) is list
+                and len(d["match"]["right"]["set"])==2
+                and all(type(v) is int for v in d["match"]["right"]["set"])
                 and set(d["match"]["right"]["set"])=={0,uid}
                 and e=={"reject":{"type":"tcp reset"}})
     except (ValueError,KeyError,TypeError,AttributeError):return False
@@ -339,6 +346,8 @@ def activate(plan):
         raise
     return {"scope":"PRIVATE_MILTER_BRIDGE_ONLY","bridge_active":True,
             "uid_fence_verified":True,"milter_negotiation_verified":True,
+            "candidate_service_network_confinement_qualified":False,
+            "fence_continuous_enforcement_qualified":False,
             "unrelated_local_uid_denied":True,"incumbent_services_unchanged":True,
             "boot_enable_performed":False,"candidate_profile_changed":False,
             "actual_native_smtp_data_scan_verified":False,"public_cutover":False}
