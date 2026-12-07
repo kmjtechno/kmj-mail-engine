@@ -30,7 +30,7 @@ CONTRACT_BLOB="55d6e138d892f7173593c3033f26063a187d0026"
 BRIDGE_CONTRACT="elite-mail-clamav-loopback-bridge-contract.py"
 BRIDGE_CONTRACT_BLOB="49a4cb86510d8c8daec9bbe1ff7156315e064e7c"
 DATA_QA="elite-mail-native-milter-data-qa.py"
-DATA_QA_BLOB="3fcfd366bc08b2c20bc8beb9659df38e16c82576"
+DATA_QA_BLOB="fc9973da8906d5a86b1716d4ab49bcbbd77f965d"
 ETC=Path("/etc/kmj-mail-engine/production-candidate")
 BACKUP=ETC/"private-native-bridge-rollback-07122026"
 UNIT_DIR=Path("/etc/systemd/system")
@@ -335,7 +335,16 @@ def main():
                     "host_mutation":False,"public_cutover":False}
         elif mode==["--activate-private-native-bridge",
                     "--confirm","OWNER_RETARGET_PRIVATE_MILTER_ONLY"]:
-            qa=dataqa.verify_direct()
+            try:
+                qa=dataqa.verify_direct()
+            except dataqa.Refused as exc:
+                # The reviewed helper has its own Refused exception class;
+                # without translation the outer guard only prints REFUSED,
+                # hiding the exact terminal action while blocking activation.
+                reason=str(exc)
+                need(re.fullmatch(r"[A-Z0-9_]{1,112}",reason) is not None,
+                     "RETARGET_NATIVE_MILTER_QA_REASON")
+                raise Refused("RETARGET_"+reason) from None
             need(qa["scope"]=="ACTUAL_DEDICATED_MILTER_FULL_TRANSACTION_ONLY"
                  and qa["actual_results"][0]["final_action"] in ("a","c")
                  and qa["actual_results"][1]["final_action"]=="r"
