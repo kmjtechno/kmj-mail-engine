@@ -124,7 +124,7 @@ def verify_relay(pidc,pidm=None):
     prefix=isolation(pidc)
     need(listener_rows(cmd(prefix+["/usr/bin/ss","-H","-ltn"],"STREAM_PRIVATE_PORTS"))==["127.0.0.1:"+str(PORT)],
          "STREAM_PRIVATE_LISTENER")
-    probe="import socket; s=socket.create_connection(('127.0.0.1',7331),5); s.settimeout(5); s.sendall(b'zPING\\0'); r=s.recv(64); s.close(); assert r==b'PONG\\0',r"
+    probe="import socket; s=socket.create_connection(('127.0.0.1',7331),5); s.settimeout(5); s.sendall(b'zPING\\0'); r=s.makefile('rb').read(5); s.close(); assert r==b'PONG\\0'"
     cmd(prefix+["/usr/bin/python3","-I","-B","-c",probe],"STREAM_RELAY_PING",15)
     state=dict(x.split("=",1) for x in sc("show","--no-pager","--all","--property=ActiveState,SubState,MainPID,User,FragmentPath,DropInPaths,NeedDaemonReload","--",SVC).decode("ascii").splitlines())
     need(state.get("ActiveState")=="active" and state.get("SubState")=="running" and
@@ -179,6 +179,7 @@ def repair(helper,retarget,bridge,scanner,front,dataqa):
             changed.append(p);helper.write_atomic(p,new[p][0],old[p][0],new[p][1])
         for p in (UNITS/SK,UNITS/SVC):
             changed.append(p);retarget.root_write(p,new[p][0],new[p][1])
+        retarget.fsync_dir(UNITS);retarget.fsync_dir(ETC)
         cmd(["/usr/bin/systemd-analyze","verify",str(TARGET),str(UNITS/SK),str(UNITS/SVC)],"STREAM_UNIT_VERIFY")
         sc("daemon-reload");sc("start",SK)
         verify_relay(pidc)
@@ -188,11 +189,15 @@ def repair(helper,retarget,bridge,scanner,front,dataqa):
         need(scanner.process(CLAMD,"/usr/sbin/clamd")[0]==pidc and
              scanner.process(MILTER,"/usr/sbin/clamav-milter")[0]!=pidm and bridge.protected()==incumbent,
              "STREAM_PROTECTED_DRIFT")
+        result={"scope":"PRIVATE_NATIVE_INSTREAM_REPAIR","direct_milter":q,"backup":str(backup),
+                "clamd_unchanged":True,"apparmor_unchanged":True,"public_cutover":False}
+        retarget.root_write(backup/"success.json",(json.dumps(result,sort_keys=True)+"\n").encode(),0o600)
+        retarget.fsync_dir(backup)
     except BaseException:
         try:
             sc("stop",MILTER)
             for name in (SVC,SK):
-                if os.path.lexists(UNITS/name):sc("stop",name)
+                if sc("show","--property=LoadState","--value","--",name).strip()==b"loaded":sc("stop",name)
             for p in reversed(changed):
                 if p in old:
                     b=helper.read_fixed(p,old[p][1],262144)
@@ -209,15 +214,11 @@ def repair(helper,retarget,bridge,scanner,front,dataqa):
         except BaseException:
             print("KMJ_PRIVATE_INSTREAM_REPAIR=ROLLBACK_REVIEW_REQUIRED",flush=True);raise
         raise
-    result={"scope":"PRIVATE_NATIVE_INSTREAM_REPAIR","direct_milter":q,"backup":str(backup),
-            "clamd_unchanged":True,"apparmor_unchanged":True,"public_cutover":False}
-    retarget.root_write(backup/"success.json",(json.dumps(result,sort_keys=True)+"\n").encode(),0o600)
-    retarget.fsync_dir(backup)
     return result
 def main():
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite","STREAM_ELITE_ROOT")
     own=Path(__file__)
-    need(own.is_absolute() and stat.S_IMODE(own.parent.lstat().st_mode)==0o700,"STREAM_PRIVATE_DIRECTORY")
+    need(own.is_absolute() and stat.S_IMODE(own.parent.lstat().st_mode)==0o700 and own.parent.lstat().st_uid==0,"STREAM_PRIVATE_DIRECTORY")
     modules={n:source(own.with_name(n),p) for n,p in PINS.items()}
     helper=modules["elite-mail-native-milter-shared-temp-repair.py"]
     retarget=modules["elite-mail-native-milter-bridge-retarget.py"]
