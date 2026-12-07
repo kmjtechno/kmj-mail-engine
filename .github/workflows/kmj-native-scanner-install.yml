@@ -1,0 +1,37 @@
+name: KMJ native scanner host-install contract
+
+on:
+  pull_request:
+    paths:
+      - 'kmj/elite-mail-native-scanner-install.py'
+      - 'kmj/test_elite_mail_native_scanner_install.py'
+      - 'kmj/elite-mail-public-frontdoor-contract.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-install.py'
+      - '.github/workflows/kmj-native-scanner-install.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/elite-mail-native-scanner-install.py'
+      - 'kmj/test_elite_mail_native_scanner_install.py'
+      - 'kmj/elite-mail-public-frontdoor-contract.py'
+      - 'kmj/elite-mail-clamav-loopback-bridge-install.py'
+      - '.github/workflows/kmj-native-scanner-install.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-scanner-install-contract:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact policy and transactional admission
+        run: |
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_native_scanner_install.py' -v
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_public_frontdoor_contract.py' -v
+          python3 -B -m py_compile kmj/elite-mail-native-scanner-install.py
+          echo 'KMJ_NATIVE_SCANNER=OFFLINE_CONTRACT_ONLY_NO_HOST_MUTATION'
