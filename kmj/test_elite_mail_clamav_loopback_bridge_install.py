@@ -95,6 +95,7 @@ class BridgeInstallTests(unittest.TestCase):
              patch.object(b,"table_present",return_value=False), \
              patch.object(b,"ports",return_value=[]), \
              patch.object(b,"verify_fence",side_effect=b.Refused("FENCE_FAILED")), \
+             patch.object(b,"verify_bridge_units"), \
              patch.object(b,"rollback") as rollback:
             with self.assertRaisesRegex(b.Refused,"FENCE_FAILED"):b.activate(contract.preview())
             rollback.assert_called_once_with(list(files),True,1234,files)
