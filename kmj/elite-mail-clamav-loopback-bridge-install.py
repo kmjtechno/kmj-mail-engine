@@ -43,10 +43,13 @@ class Refused(RuntimeError):pass
 def need(ok,code):
     if not ok:raise Refused(code)
 
-def run(args,*,data=None,timeout=20):
-    result=subprocess.run(args,input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                          env=ENV,timeout=timeout,check=False)
-    need(result.returncode==0 and len(result.stdout)<=1048576,"BRIDGE_COMMAND_FAILED")
+def run(args,*,data=None,timeout=20,code="BRIDGE_COMMAND_FAILED"):
+    try:
+        result=subprocess.run(args,input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                              env=ENV,timeout=timeout,check=False)
+    except (OSError,subprocess.TimeoutExpired):
+        raise Refused(code) from None
+    need(result.returncode==0 and len(result.stdout)<=1048576,code)
     return result.stdout
 
 def trusted_dir(path):
@@ -99,21 +102,85 @@ def units(plan,uid):
     return {RULES:fence_rules(uid),UNIT_DIR/FENCE:fence.encode(),
             UNIT_DIR/SERVICE:service_text.encode(),UNIT_DIR/SOCKET:socket_text.encode()}
 
-def unit(name):
-    need(name in (*PROTECTED,SOCKET,SERVICE,FENCE),"BRIDGE_UNIT_SCOPE")
-    fields=("LoadState","ActiveState","SubState","MainPID","InvocationID","UnitFileState","ControlGroup")
-    raw=run([SYSTEMCTL,"show","--no-pager","--property="+",".join(fields),"--",name])
+UNIT_COMMON=("Id","LoadState","ActiveState","SubState","InvocationID",
+             "UnitFileState","FragmentPath","DropInPaths","NeedDaemonReload")
+UNIT_SERVICE=("MainPID","ControlGroup")
+UNIT_SOCKET=("Listen","Accept","Triggers")
+UNIT_LABEL={SOCKET:"SOCKET",SERVICE:"PROXY",FENCE:"FENCE",
+            "postfix.service":"POSTFIX","opendkim.service":"OPENDKIM",
+            "clamav-daemon.service":"CLAMD",MILTER_UNIT:"MILTER",
+            "kmj-mail-engine-staging.service":"STAGING",
+            "kmj-mail-engine-production-candidate.service":"CANDIDATE"}
+
+def unit_fields(name):
+    need(name in UNIT_LABEL,"BRIDGE_UNIT_SCOPE")
+    return UNIT_COMMON+(UNIT_SOCKET if name==SOCKET else UNIT_SERVICE)
+
+def parse_unit(name,raw):
+    fields=unit_fields(name)
+    code="BRIDGE_UNIT_FIELDS_"+UNIT_LABEL[name]
     data={}
     for line in raw.decode("ascii").splitlines():
         k,sep,v=line.partition("=")
-        need(sep and k in fields and k not in data,"BRIDGE_UNIT_FIELDS")
+        need(sep and k in fields and k not in data,code)
         data[k]=v
-    need(set(data)==set(fields),"BRIDGE_UNIT_FIELDS")
+    need({"Id","LoadState","ActiveState","SubState"}<=set(data)
+         and data["Id"]==name,code)
+    if data["LoadState"]=="not-found":
+        # Missing units have only a generic Unit object on some systemd
+        # versions. They need not expose Service or Socket properties.
+        # Never infer that a failed, masked, loaded or active unit is absent.
+        need(name in (SOCKET,SERVICE,FENCE)
+             and data["ActiveState"]=="inactive" and data["SubState"]=="dead"
+             and data.get("MainPID","") in ("","0")
+             and not data.get("ControlGroup") and not data.get("FragmentPath")
+             and not data.get("DropInPaths") and not data.get("Listen")
+             and data.get("InvocationID","") in ("","0"*32),
+             "BRIDGE_UNIT_NOT_ABSENT_"+UNIT_LABEL[name])
+    else:
+        need(data["LoadState"]=="loaded" and set(data)==set(fields)
+             and data["FragmentPath"] and data["UnitFileState"]
+             and (re.fullmatch(r"[0-9a-f]{32}",data["InvocationID"])
+                  or (data["InvocationID"]=="" and data["ActiveState"]=="inactive"))
+             and data["NeedDaemonReload"] in ("yes","no"),code)
+        if name!=SOCKET:
+            need(re.fullmatch(r"[0-9]{1,10}",data["MainPID"]),code)
     return data
+
+def unit(name):
+    fields=unit_fields(name)
+    # --all preserves empty generic properties; service-only properties
+    # must not be requested for .socket units.
+    raw=run([SYSTEMCTL,"show","--all","--no-pager","--property="+",".join(fields),
+             "--",name],code="BRIDGE_UNIT_QUERY_"+UNIT_LABEL[name])
+    return parse_unit(name,raw)
+
+def verify_bridge_units(active):
+    states={name:unit(name) for name in (SOCKET,SERVICE,FENCE)}
+    for name,data in states.items():
+        need(data["LoadState"]=="loaded"
+             and data["FragmentPath"]==str(UNIT_DIR/name)
+             and not data["DropInPaths"] and data["NeedDaemonReload"]=="no",
+             "BRIDGE_UNIT_EFFECTIVE_"+UNIT_LABEL[name])
+    sk=states[SOCKET]
+    need(sk["Listen"]=="127.0.0.1:7357 (Stream)" and sk["Accept"]=="no"
+         and sk["Triggers"]==SERVICE,"BRIDGE_SOCKET_EFFECTIVE_CONFIG")
+    if active:
+        need(sk["ActiveState"]=="active" and sk["SubState"] in ("listening","running")
+             and states[FENCE]["ActiveState"]=="active"
+             and states[FENCE]["SubState"]=="exited"
+             and states[SERVICE]["ActiveState"]=="active"
+             and states[SERVICE]["SubState"]=="running"
+             and int(states[SERVICE]["MainPID"])>1,
+             "BRIDGE_RUNTIME_STATE")
+    else:
+        need(all(data["ActiveState"]=="inactive" and data["SubState"]=="dead"
+                 for data in states.values()),"BRIDGE_PRESTART_UNIT_STATE")
 
 def protected():
     states={name:unit(name) for name in PROTECTED}
     need(all(s["LoadState"]=="loaded" and s["ActiveState"]=="active"
+             and s["NeedDaemonReload"]=="no"
              for s in states.values()),"BRIDGE_EXISTING_SERVICE_NOT_ACTIVE")
     need(all(states[name]["SubState"]=="running" and int(states[name]["MainPID"])>1
              for name in PROTECTED if name not in ("postfix.service",MILTER_UNIT)),
@@ -361,7 +428,8 @@ with socket.socket(socket.AF_UNIX if mode=="unix" else socket.AF_INET,socket.SOC
 def uid_probe(user,mode):
     need((user,mode) in (("clamav","unix"),("kmjmailprd","allowed"),("nobody","denied")),
          "BRIDGE_PROBE_SCOPE")
-    raw=run(["/usr/sbin/runuser","-u",user,"--","/usr/bin/python3","-I","-B","-c",PROBE,mode],timeout=15)
+    raw=run(["/usr/sbin/runuser","-u",user,"--","/usr/bin/python3","-I","-B","-c",PROBE,mode],
+            timeout=15,code="BRIDGE_UID_PROBE_"+mode.upper())
     need(raw==(b"DENIED\n" if mode=="denied" else b"NEGOTIATED\n"),"BRIDGE_UID_PROBE")
 
 def ports():
@@ -404,7 +472,8 @@ def fence_matches(raw,uid):
     except (ValueError,KeyError,TypeError,AttributeError):return False
 
 def verify_fence(uid):
-    need(fence_matches(run([NFT,"-j","list","table","inet",TABLE]),uid),"BRIDGE_FENCE_READBACK")
+    need(fence_matches(run([NFT,"-j","-n","list","table","inet",TABLE],
+                           code="BRIDGE_NFT_QUERY"),uid),"BRIDGE_FENCE_READBACK")
 
 def preflight(plan):
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
@@ -414,6 +483,7 @@ def preflight(plan):
     baseline=protected()
     pid=baseline[2]
     direct_milter(pid);uid_probe("clamav","unix")
+    print("BRIDGE_EXISTING_MILTER_NEGOTIATION=PASS",flush=True)
     files=units(plan,uid)
     for path in files:
         trusted_dir(path.parent)
@@ -422,6 +492,7 @@ def preflight(plan):
         state=unit(name)
         need(state["LoadState"]=="not-found" and state["ActiveState"]=="inactive",
              "BRIDGE_UNIT_EXISTS")
+    print("BRIDGE_TARGET_UNITS_ABSENT=PASS",flush=True)
     rows=ports()
     need(not any(a.endswith(":7357") for a,_ in rows)
          and any(a=="150.242.200.81:25" and '"master"' in line for a,line in rows),
@@ -432,7 +503,8 @@ def preflight(plan):
     need(exe==Path("/usr/lib/systemd/systemd-socket-proxyd") and
          stat.S_ISREG(es.st_mode) and es.st_uid==0 and not es.st_mode&0o022
          and os.access(exe,os.X_OK),"BRIDGE_PROXYD_IDENTITY")
-    run([NFT,"-c","-f","-"],data=files[RULES])
+    run([NFT,"-c","-f","-"],data=files[RULES],code="BRIDGE_NFT_SYNTAX")
+    print("BRIDGE_NFT_SYNTAX=PASS",flush=True)
     need(protected()==baseline,"BRIDGE_INCUMBENT_DRIFT")
     return uid,baseline,files
 
@@ -463,12 +535,14 @@ def activate(plan):
     try:
         for path,raw in files.items():write_new(path,raw,created)
         run(["/usr/bin/systemd-analyze","verify",str(UNIT_DIR/FENCE),
-             str(UNIT_DIR/SERVICE),str(UNIT_DIR/SOCKET)],timeout=30)
-        run([SYSTEMCTL,"daemon-reload"],timeout=30)
+             str(UNIT_DIR/SERVICE),str(UNIT_DIR/SOCKET)],timeout=30,
+             code="BRIDGE_UNIT_VERIFY")
+        run([SYSTEMCTL,"daemon-reload"],timeout=30,code="BRIDGE_DAEMON_RELOAD")
+        verify_bridge_units(False)
         need(protected()==baseline and not table_present() and
              not any(a.endswith(":7357") for a,_ in ports()),"BRIDGE_PRESTART_DRIFT")
         started=True
-        run([SYSTEMCTL,"start",SOCKET],timeout=30)
+        run([SYSTEMCTL,"start",SOCKET],timeout=30,code="BRIDGE_SOCKET_START")
         verify_fence(uid)
         need([a for a,_ in ports() if a.endswith(":7357")]==["127.0.0.1:7357"],
              "BRIDGE_LOCAL_BIND")
@@ -476,8 +550,7 @@ def activate(plan):
         uid_probe("nobody","denied")
         verify_fence(uid)
         need(protected()==baseline,"BRIDGE_INCUMBENT_DRIFT")
-        need(unit(SOCKET)["ActiveState"]=="active" and unit(FENCE)["ActiveState"]=="active",
-             "BRIDGE_RUNTIME_STATE")
+        verify_bridge_units(True)
     except BaseException:
         try:rollback(created,started,uid,files)
         except BaseException:

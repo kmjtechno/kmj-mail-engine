@@ -95,6 +95,7 @@ class BridgeInstallTests(unittest.TestCase):
              patch.object(b,"table_present",return_value=False), \
              patch.object(b,"ports",return_value=[]), \
              patch.object(b,"verify_fence",side_effect=b.Refused("FENCE_FAILED")), \
+             patch.object(b,"verify_bridge_units"), \
              patch.object(b,"rollback") as rollback:
             with self.assertRaisesRegex(b.Refused,"FENCE_FAILED"):b.activate(contract.preview())
             rollback.assert_called_once_with(list(files),True,1234,files)
@@ -110,7 +111,7 @@ class BridgeInstallTests(unittest.TestCase):
              patch.object(b,"ports",side_effect=[[],[("127.0.0.1:7357","owned")]]), \
              patch.object(b,"verify_fence") as fence, \
              patch.object(b,"uid_probe") as probe, \
-             patch.object(b,"unit",return_value={"ActiveState":"active"}), \
+             patch.object(b,"verify_bridge_units") as units, \
              patch.object(b,"rollback") as rollback:
             got=b.activate(contract.preview())
             self.assertTrue(got["bridge_active"])
@@ -122,6 +123,7 @@ class BridgeInstallTests(unittest.TestCase):
             self.assertEqual([x.args for x in probe.call_args_list],
                              [("kmjmailprd","allowed"),("nobody","denied")])
             self.assertEqual(fence.call_count,2)
+            self.assertEqual([c.args for c in units.call_args_list],[(False,),(True,)])
             rollback.assert_not_called()
             calls=[x.args[0] for x in run.call_args_list]
             self.assertIn([b.SYSTEMCTL,"start",b.SOCKET],calls)
@@ -221,5 +223,77 @@ class BridgeInstallTests(unittest.TestCase):
             with patch.object(b,"resolve_milter",return_value=(1278326,("changed","44498211"))):
                 with self.assertRaisesRegex(b.Refused,"BRIDGE_MILTER_DRIFT"):
                     b.forked_connection_owner(sock,1278326,identity,peer)
+
+
+    def unit_record(self,name,active=False,socket_running=False):
+        data={"Id":name,"LoadState":"loaded",
+              "ActiveState":"active" if active else "inactive",
+              "SubState":"dead","InvocationID":"a"*32 if active else "",
+              "UnitFileState":"static","FragmentPath":str(b.UNIT_DIR/name),
+              "DropInPaths":"","NeedDaemonReload":"no"}
+        if name==b.SOCKET:
+            data.update(Listen="127.0.0.1:7357 (Stream)",Accept="no",Triggers=b.SERVICE)
+            if active:data["SubState"]="running" if socket_running else "listening"
+        else:
+            data.update(MainPID="1234" if active and name!=b.FENCE else "0",
+                        ControlGroup="/system.slice/"+name if active else "")
+            if active:data["SubState"]="exited" if name==b.FENCE else "running"
+        return data
+
+    def pack_unit(self,data):
+        return "".join(k+"="+v+"\n" for k,v in data.items()).encode("ascii")
+
+    def test_missing_generic_units_have_no_service_or_socket_properties(self):
+        for name in (b.SOCKET,b.SERVICE,b.FENCE):
+            data={"Id":name,"LoadState":"not-found","ActiveState":"inactive","SubState":"dead"}
+            self.assertEqual(b.parse_unit(name,self.pack_unit(data)),data)
+            for drift in ({"ActiveState":"active"},{"SubState":"failed"},
+                          {"FragmentPath":"/unexpected"},{"InvocationID":"a"*32},
+                          {"Id":"some-other.service"}):
+                with self.subTest(name=name,drift=drift),self.assertRaises(b.Refused):
+                    b.parse_unit(name,self.pack_unit(dict(data,**drift)))
+        absent={"Id":b.MILTER_UNIT,"LoadState":"not-found",
+                "ActiveState":"inactive","SubState":"dead"}
+        with self.assertRaises(b.Refused):
+            b.parse_unit(b.MILTER_UNIT,self.pack_unit(absent))
+
+    def test_loaded_socket_never_requires_mainpid_or_controlgroup(self):
+        data=self.unit_record(b.SOCKET,True)
+        with patch.object(b,"run",return_value=self.pack_unit(data)) as run:
+            self.assertEqual(b.unit(b.SOCKET),data)
+            args=run.call_args.args[0]
+            self.assertIn("--all",args)
+            props=next(x for x in args if x.startswith("--property=")).split("=",1)[1].split(",")
+            self.assertIn("Listen",props)
+            self.assertNotIn("MainPID",props)
+            self.assertNotIn("ControlGroup",props)
+        data["LoadState"]="masked"
+        with self.assertRaises(b.Refused):
+            b.parse_unit(b.SOCKET,self.pack_unit(data))
+
+    def test_loaded_service_requires_exact_properties(self):
+        data=self.unit_record(b.SERVICE,True)
+        self.assertEqual(b.parse_unit(b.SERVICE,self.pack_unit(data)),data)
+        for key in ("MainPID","ControlGroup","InvocationID","FragmentPath"):
+            with self.subTest(key=key),self.assertRaises(b.Refused):
+                b.parse_unit(b.SERVICE,self.pack_unit({k:v for k,v in data.items() if k!=key}))
+        with self.assertRaises(b.Refused):
+            b.parse_unit(b.SERVICE,self.pack_unit(data)+b"MainPID=1234\n")
+        with self.assertRaises(b.Refused):
+            b.parse_unit(b.SERVICE,self.pack_unit(dict(data,MainPID="unknown")))
+
+    def test_effective_bridge_units_prestart_and_active_readback(self):
+        for active,socket_running in ((False,False),(True,False),(True,True)):
+            states={name:self.unit_record(name,active,socket_running)
+                    for name in (b.SOCKET,b.SERVICE,b.FENCE)}
+            with patch.object(b,"unit",side_effect=lambda name:states[name]):
+                b.verify_bridge_units(active)
+                states[b.SOCKET]["Listen"]="0.0.0.0:7357 (Stream)"
+                with self.assertRaisesRegex(b.Refused,"BRIDGE_SOCKET_EFFECTIVE_CONFIG"):
+                    b.verify_bridge_units(active)
+                states[b.SOCKET]["Listen"]="127.0.0.1:7357 (Stream)"
+                states[b.SERVICE]["DropInPaths"]="/unexpected"
+                with self.assertRaisesRegex(b.Refused,"BRIDGE_UNIT_EFFECTIVE_PROXY"):
+                    b.verify_bridge_units(active)
 
 if __name__=="__main__":unittest.main()
