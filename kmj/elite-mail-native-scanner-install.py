@@ -26,7 +26,7 @@ import types
 import zipfile
 
 CONTRACT="elite-mail-public-frontdoor-contract.py"
-CONTRACT_BLOB="55d6e138d892f7173593c3033f26063a187d0026"
+CONTRACT_BLOB="0f7ecb2c3a05c08fa4eeeea2049d95e9b4f4a445"
 BRIDGE="elite-mail-clamav-loopback-bridge-install.py"
 BRIDGE_SHA="350b34ba396325cb192ebcfd8b4fc85bd6d93c0b7115d81a549c186b7804717f"
 ETC=Path("/etc/kmj-mail-engine/production-candidate")
