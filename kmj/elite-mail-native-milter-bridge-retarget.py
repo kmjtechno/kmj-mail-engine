@@ -24,13 +24,13 @@ import types
 BRIDGE="elite-mail-clamav-loopback-bridge-install.py"
 BRIDGE_BLOB="e2fee936f31a57e88f25f4a68df7b6095f08d8db"
 SCANNER="elite-mail-native-scanner-install.py"
-SCANNER_BLOB="41a79c61fad7fdfd3433498444796fa7ec200384"
+SCANNER_BLOB="229ff7a3581f32234c8a4c55722ba48e61ac2aa8"
 CONTRACT="elite-mail-public-frontdoor-contract.py"
-CONTRACT_BLOB="55d6e138d892f7173593c3033f26063a187d0026"
+CONTRACT_BLOB="0f7ecb2c3a05c08fa4eeeea2049d95e9b4f4a445"
 BRIDGE_CONTRACT="elite-mail-clamav-loopback-bridge-contract.py"
 BRIDGE_CONTRACT_BLOB="49a4cb86510d8c8daec9bbe1ff7156315e064e7c"
 DATA_QA="elite-mail-native-milter-data-qa.py"
-DATA_QA_BLOB="3fcfd366bc08b2c20bc8beb9659df38e16c82576"
+DATA_QA_BLOB="fc9973da8906d5a86b1716d4ab49bcbbd77f965d"
 ETC=Path("/etc/kmj-mail-engine/production-candidate")
 BACKUP=ETC/"private-native-bridge-rollback-07122026"
 UNIT_DIR=Path("/etc/systemd/system")
@@ -311,6 +311,22 @@ def activate(bridge,scanner,front):
             "candidate_profile_changed":False,"candidate_restart":False,
             "smtp_data_scan_verified":False,"boot_enable":False,"public_cutover":False}
 
+def qualify_direct(dataqa):
+    """Translate only reviewed Milter QA refusals; never waive a failed scan."""
+    try:
+        qa=dataqa.verify_direct()
+    except dataqa.Refused as exc:
+        reason=str(exc)
+        need(re.fullmatch(r"[A-Z0-9_]{1,112}",reason) is not None,
+             "RETARGET_NATIVE_MILTER_QA_REASON")
+        raise Refused("RETARGET_"+reason) from None
+    need(qa["scope"]=="ACTUAL_DEDICATED_MILTER_FULL_TRANSACTION_ONLY"
+         and qa["actual_results"][0]["final_action"] in ("a","c")
+         and qa["actual_results"][1]["final_action"]=="r"
+         and qa["native_smtp_data_verified"] is False,
+         "RETARGET_NATIVE_MILTER_DATA_QA")
+    return qa
+
 def main():
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
          "RETARGET_ELITE_ROOT")
@@ -335,12 +351,7 @@ def main():
                     "host_mutation":False,"public_cutover":False}
         elif mode==["--activate-private-native-bridge",
                     "--confirm","OWNER_RETARGET_PRIVATE_MILTER_ONLY"]:
-            qa=dataqa.verify_direct()
-            need(qa["scope"]=="ACTUAL_DEDICATED_MILTER_FULL_TRANSACTION_ONLY"
-                 and qa["actual_results"][0]["final_action"] in ("a","c")
-                 and qa["actual_results"][1]["final_action"]=="r"
-                 and qa["native_smtp_data_verified"] is False,
-                 "RETARGET_NATIVE_MILTER_DATA_QA")
+            qa=qualify_direct(dataqa)
             result=activate(bridge,scanner,front)
             result["pre_target_native_milter_qa"]=qa
         elif mode==["--rollback-private-bridge",
