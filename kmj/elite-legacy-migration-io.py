@@ -16,6 +16,9 @@ import base64
 import hashlib
 import http.client
 import json
+import os
+import pwd
+import subprocess
 from pathlib import Path
 import re
 import socket
@@ -288,15 +291,168 @@ class PrivateTransport:
             self._pending=(pending[0],pending[1],pending[2],True)
         return raw
 
+CLAMD_UNIT="clamav-daemon.service"
+CLAMD_SOCKET_UNIT="clamav-daemon.socket"
+SYSTEMCTL="/usr/bin/systemctl"
+PROC_LIMIT=8*1024*1024
+
+def _read_clamd_proc(path,limit=PROC_LIMIT):
+    with Path(path).open("rb") as stream:
+        raw=stream.read(limit+1)
+    need(len(raw)<=limit,"MIGRATION_SCAN_PROC_BOUND")
+    return raw.decode("ascii","strict")
+
+def _clamd_unit(name,fields):
+    need(name in (CLAMD_UNIT,CLAMD_SOCKET_UNIT),"MIGRATION_SCAN_UNIT_SCOPE")
+    result=subprocess.run([SYSTEMCTL,"show","--no-pager",
+        "--property="+",".join(fields),"--",name],
+        stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+        env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C","LC_ALL":"C"},
+        timeout=3,check=False)
+    need(result.returncode==0 and len(result.stdout)<=8192,"MIGRATION_SCAN_UNIT")
+    data={}
+    for line in result.stdout.decode("ascii","strict").splitlines():
+        key,sep,value=line.partition("=")
+        need(sep and key in fields and key not in data,"MIGRATION_SCAN_UNIT_FIELDS")
+        data[key]=value
+    need(set(data)==set(fields),"MIGRATION_SCAN_UNIT_FIELDS")
+    return data
+
+def _clamd_start(pid):
+    line=_read_clamd_proc(Path("/proc")/str(pid)/"stat",8192)
+    fields=line.rsplit(")",1)[-1].split()
+    need(len(fields)>19 and fields[19].isdigit(),"MIGRATION_SCAN_PROCESS_STAT")
+    return fields[19]
+
+def _clamd_process(pid,exe_names):
+    p=Path("/proc")/str(pid)
+    start=_clamd_start(pid)
+    exe=os.readlink(p/"exe")
+    s=(p/"exe").stat()
+    need(exe in exe_names and stat.S_ISREG(s.st_mode) and s.st_uid==0
+         and not s.st_mode&0o022,"MIGRATION_SCAN_PROCESS_EXE")
+    status=_read_clamd_proc(p/"status",65536)
+    ids={}
+    for line in status.splitlines():
+        key,sep,value=line.partition(":")
+        if key in ("Uid","Gid"):
+            parts=value.split()
+            need(sep and key not in ids and len(parts)==4
+                 and all(v.isascii() and v.isdigit() for v in parts),
+                 "MIGRATION_SCAN_PROCESS_CREDENTIALS")
+            ids[key]=tuple(map(int,parts))
+    need(set(ids)=={"Uid","Gid"} and _clamd_start(pid)==start,
+         "MIGRATION_SCAN_PROCESS_CHANGED")
+    return (start,exe,s.st_dev,s.st_ino,ids["Uid"],ids["Gid"])
+
+def _clamd_listener(raw):
+    found=[]
+    for line in raw.splitlines()[1:]:
+        parts=line.split(maxsplit=7)
+        if len(parts)==8 and parts[7] in (str(CLAMD_SOCKET),"/var/run/clamav/clamd.ctl"):
+            if parts[4]=="0001" and parts[5]=="01" and int(parts[3],16)&0x10000:
+                need(parts[6].isascii() and parts[6].isdigit(),"MIGRATION_SCAN_LISTENER")
+                found.append(parts[6])
+    need(len(found)==1,"MIGRATION_SCAN_LISTENER")
+    return found[0]
+
+def _clamd_fds(pid):
+    found=set()
+    for n,fd in enumerate((Path("/proc")/str(pid)/"fd").iterdir()):
+        need(n<8192,"MIGRATION_SCAN_FD_BOUND")
+        try:
+            link=os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        match=re.fullmatch(r"socket:\[([0-9]+)\]",link)
+        if match:found.add(match[1])
+    return found
+
+def _clamd_path():
+    for parent in CLAMD_SOCKET.parents:
+        s=parent.lstat()
+        need(stat.S_ISDIR(s.st_mode) and not s.st_mode&0o002,
+             "MIGRATION_SCAN_SOCKET_PARENT")
+    s=CLAMD_SOCKET.lstat()
+    account=pwd.getpwnam("clamav")
+    need(stat.S_ISSOCK(s.st_mode) and s.st_uid==account.pw_uid
+         and s.st_gid==account.pw_gid,"MIGRATION_SCAN_SOCKET_OWNER")
+    return (s.st_dev,s.st_ino,s.st_uid,s.st_gid,s.st_mode)
+
+def _observe_clamd():
+    """Root-only observation of the fixed systemd-activated Elite scanner.
+
+    No arbitrary unit/path, credential, service operation, or command input.
+    PID 1 alone is never enough: exactly one named listener must be held
+    by both the manager and the live clamd process.
+    """
+    need(os.getuid()==os.geteuid()==0 and
+         socket.gethostname().split(".")[0]=="KMJ-elite","MIGRATION_SCAN_HOST")
+    service_fields=("ActiveState","SubState","MainPID","TriggeredBy")
+    socket_fields=("ActiveState","SubState","Accept","Listen","Triggers")
+    svc=_clamd_unit(CLAMD_UNIT,service_fields)
+    sock=_clamd_unit(CLAMD_SOCKET_UNIT,socket_fields)
+    need(svc["ActiveState"]=="active" and svc["SubState"]=="running"
+         and re.fullmatch(r"[1-9][0-9]{0,9}",svc["MainPID"])
+         and svc["TriggeredBy"]==CLAMD_SOCKET_UNIT
+         and sock=={"ActiveState":"active","SubState":"running","Accept":"no",
+                    "Listen":str(CLAMD_SOCKET)+" (Stream)","Triggers":CLAMD_UNIT},
+         "MIGRATION_SCAN_SOCKET_UNIT")
+    pid=int(svc["MainPID"])
+    need(pid>1,"MIGRATION_SCAN_PROCESS")
+    path=_clamd_path()
+    manager=_clamd_process(1,("/usr/lib/systemd/systemd","/lib/systemd/systemd"))
+    daemon=_clamd_process(pid,("/usr/sbin/clamd","/usr/bin/clamd"))
+    account=pwd.getpwnam("clamav")
+    need(manager[4]==(0,0,0,0) and manager[5]==(0,0,0,0)
+         and daemon[4][1]==account.pw_uid and daemon[5][1]==account.pw_gid,
+         "MIGRATION_SCAN_PROCESS_CREDENTIALS")
+    inode=_clamd_listener(_read_clamd_proc("/proc/net/unix"))
+    need(inode in _clamd_fds(1) and inode in _clamd_fds(pid),
+         "MIGRATION_SCAN_SHARED_LISTENER")
+    need(_clamd_path()==path and
+         _clamd_listener(_read_clamd_proc("/proc/net/unix"))==inode and
+         _clamd_process(1,("/usr/lib/systemd/systemd","/lib/systemd/systemd"))==manager and
+         _clamd_process(pid,("/usr/sbin/clamd","/usr/bin/clamd"))==daemon and
+         _clamd_unit(CLAMD_UNIT,service_fields)==svc and
+         _clamd_unit(CLAMD_SOCKET_UNIT,socket_fields)==sock,
+         "MIGRATION_SCAN_IDENTITY_CHANGED")
+    return (pid,account.pw_uid,account.pw_gid,path,inode,manager,daemon)
+
+class ClamdPeerGuard:
+    """Pin the observed service/listener for one reviewed migration run.
+
+    Refuse drift rather than silently re-admit a restarted scanner. Called
+    before sending bytes and again before returning a clean scan receipt.
+    This is peer identity, not a writer lease or public cutover authorization.
+    """
+    def __init__(self):
+        try:
+            self._identity=_observe_clamd()
+        except (OSError,KeyError,ValueError,subprocess.SubprocessError):
+            raise Refused("MIGRATION_SCAN_IDENTITY_UNAVAILABLE") from None
+
+    def __call__(self,pid,uid,gid):
+        try:
+            current=_observe_clamd()
+            return (current==self._identity and
+                    (pid,uid,gid) in ((1,0,0),current[:3]))
+        except (OSError,KeyError,ValueError,subprocess.SubprocessError):
+            return False
+
+
 class PrivateScanner:
     """Real ClamAV INSTREAM adapter, no shell, no result or MIME logging.
 
-    The host driver must verify actual connected PID/UID/GID against the
-    admitted clamd unit, not pass a constant-true peer callback.
+    Default peer guard verifies the fixed Elite systemd-activated clamd unit.
+    Alternate callbacks are for independently admitted drivers/test fixtures;
+    a constant-true callback is not production peer evidence.
     """
-    def __init__(self,assert_lease,assert_peer):
-        need(callable(assert_lease) and callable(assert_peer),"MIGRATION_SCAN_CONTEXT")
-        self._lease=assert_lease;self._peer=assert_peer
+    def __init__(self,assert_lease,assert_peer=None):
+        need(callable(assert_lease) and (assert_peer is None or callable(assert_peer)),
+             "MIGRATION_SCAN_CONTEXT")
+        self._lease=assert_lease
+        self._peer=ClamdPeerGuard() if assert_peer is None else assert_peer
 
     def scan(self,raw):
         need(type(raw) is bytes and 0<len(raw)<=MAX_MIME and self._lease() is True,
