@@ -1,0 +1,26 @@
+name: KMJ isolated native ClamAV INSTREAM contract
+on:
+  pull_request:
+    paths:
+      - 'kmj/elite-mail-native-instream-repair.py'
+      - 'kmj/test_elite_mail_native_instream_repair.py'
+      - '.github/workflows/kmj-native-instream-repair.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kmj/elite-mail-native-instream-repair.py'
+      - 'kmj/test_elite_mail_native_instream_repair.py'
+      - '.github/workflows/kmj-native-instream-repair.yml'
+permissions:
+  contents: read
+jobs:
+  native-instream-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify scoped offline INSTREAM contract
+        run: |
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_native_instream_repair.py' -v
+          python3 -B -m py_compile kmj/elite-mail-native-instream-repair.py
+          echo KMJ_NATIVE_INSTREAM=SOURCE_ONLY_NO_PUBLIC_SWITCH
