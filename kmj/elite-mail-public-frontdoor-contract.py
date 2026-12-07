@@ -34,7 +34,11 @@ MILTER_PORT=7357
 NATIVE_MILTER_UNIT="kmj-mail-native-milter.service"
 NATIVE_MILTER_SOCKET="/run/kmj-mail-native-milter/milter.ctl"
 NATIVE_MILTER_CONFIG="/etc/kmj-mail-engine/production-candidate/native-milter.conf"
-CLAMD_SOCKET="/run/clamav/clamd.ctl"
+LEGACY_CLAMD_SOCKET="/run/clamav/clamd.ctl"
+NATIVE_CLAMD_UNIT="kmj-mail-native-clamd.service"
+NATIVE_CLAMD_SOCKET="/run/kmj-mail-native-clamd/clamd.ctl"
+NATIVE_CLAMD_CONFIG="/etc/kmj-mail-engine/production-candidate/native-clamd.conf"
+SIGNATURE_DB="/var/lib/clamav"
 MILTER_MAX_BYTES=25*1024*1024
 NATIVE_MAX_MESSAGE_BYTES=20*1024*1024
 class Refused(ValueError):pass
@@ -121,6 +125,92 @@ def clamav_milter_spec():
         "dataTimeout":"60s",
         "maxResponseSize":65536,
     }
+def strict_native_clamd():
+    """Isolate stricter daemon policy; reuse the existing signature DB read-only.
+
+    The actual incumbent reports AlertExceedsMax and encrypted-content alerts
+    disabled. A shared daemon cannot provide the desired strict native
+    policy without changing incumbent behavior. This is a source-only plan:
+    actual signature path, engine/config support, capacity, AppArmor,
+    archive behavior and socket/process ownership must still be qualified.
+    """
+    cfg="\n".join((
+        "# REVIEW ONLY - dedicated native scanner, not incumbent clamd.conf",
+        "Foreground yes",
+        "LocalSocket "+NATIVE_CLAMD_SOCKET,
+        "LocalSocketMode 600",
+        "FixStaleSocket no",
+        "DatabaseDirectory "+SIGNATURE_DB,
+        "SelfCheck 600",
+        "ScanMail yes",
+        "ScanArchive yes",
+        "AlertExceedsMax yes",
+        "AlertEncryptedArchive yes",
+        "AlertEncryptedDoc yes",
+        "StreamMaxLength 25M",
+        "MaxFileSize 25M",
+        "MaxScanSize 100M",
+        "MaxRecursion 16",
+        "MaxFiles 10000",
+        "MaxScanTime 120000",
+        "ReadTimeout 180",
+        "MaxThreads 4",
+        "MaxQueue 16",
+        "",
+    ))
+    unit="\n".join((
+        "# REVIEW ONLY - no install or activation authority",
+        "[Unit]",
+        "Description=KMJ Native Mail isolated strict ClamAV scanner",
+        "[Service]",
+        "Type=exec",
+        "User=clamav",
+        "Group=clamav",
+        "RuntimeDirectory=kmj-mail-native-clamd",
+        "RuntimeDirectoryMode=0700",
+        "LoadCredential=native-clamd.conf:"+NATIVE_CLAMD_CONFIG,
+        "ExecStart=/usr/sbin/clamd --config-file=%d/native-clamd.conf",
+        "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
+        "PrivateNetwork=yes",
+        "RestrictAddressFamilies=AF_UNIX",
+        "IPAddressDeny=any",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateDevices=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+        "ReadOnlyPaths="+SIGNATURE_DB,
+        "InaccessiblePaths=/run/clamav",
+        "UMask=0077",
+        "Restart=on-failure",
+        "RestartSec=5s",
+        "",
+    ))
+    return {
+        "scope":"SOURCE_ONLY_DEDICATED_NATIVE_CLAMD",
+        "unit_name":NATIVE_CLAMD_UNIT,
+        "config_path":NATIVE_CLAMD_CONFIG,
+        "unix_socket":NATIVE_CLAMD_SOCKET,
+        "config_text":cfg,
+        "service_text":unit,
+        "signature_database":SIGNATURE_DB,
+        "signature_database_read_only":True,
+        "legacy_clamd_socket":LEGACY_CLAMD_SOCKET,
+        "legacy_clamd_unchanged":True,
+        "no_legacy_scanner_fallback":True,
+        "resource_qualification_required":True,
+        "proposed_max_threads":4,
+        "proposed_max_queue":16,
+        "host_mutation":False,
+        "public_cutover":False,
+    }
+
 def strict_native_scanner():
     """Separate native-only scanner policy, never rewrite the legacy milter.
 
@@ -129,7 +219,8 @@ def strict_native_scanner():
     An explicit Reject action is required instead. ClamAV skips messages
     larger than its Milter MaxFileSize, so the native SMTP DATA/BDAT limit
     must be strictly smaller, including headroom for protocol overhead.
-    Shared clamd limits/exclusions are separately observed, not changed here.
+    The dedicated strict clamd is required; never silently fall back to the
+    weaker incumbent scanner. Its effective behavior requires actual QA.
     """
     cfg="\n".join((
         "# REVIEW ONLY - native mail, separate from the incumbent milter",
@@ -137,7 +228,7 @@ def strict_native_scanner():
         "MilterSocketMode 600",
         "Foreground yes",
         "FixStaleSocket no",
-        "ClamdSocket unix:"+CLAMD_SOCKET,
+        "ClamdSocket unix:"+NATIVE_CLAMD_SOCKET,
         "ReadTimeout 45",
         "MaxFileSize 25M",
         "OnClean Accept",
@@ -152,8 +243,8 @@ def strict_native_scanner():
         "# REVIEW ONLY - NOT an install or activation authorization",
         "[Unit]",
         "Description=KMJ Native Mail dedicated reject-on-infection Milter",
-        "Requires=clamav-daemon.service",
-        "After=clamav-daemon.service",
+        "Requires="+NATIVE_CLAMD_UNIT,
+        "After="+NATIVE_CLAMD_UNIT,
         "[Service]",
         "Type=exec",
         "User=clamav",
@@ -177,6 +268,7 @@ def strict_native_scanner():
         "AmbientCapabilities=",
         "RestrictSUIDSGID=yes",
         "LockPersonality=yes",
+        "InaccessiblePaths=/run/clamav",
         "UMask=0077",
         "Restart=on-failure",
         "RestartSec=5s",
@@ -187,7 +279,8 @@ def strict_native_scanner():
         "config_path":NATIVE_MILTER_CONFIG,
         "unit_name":NATIVE_MILTER_UNIT,
         "unix_socket":NATIVE_MILTER_SOCKET,
-        "shared_clamd_socket":CLAMD_SOCKET,
+        "native_clamd_socket":NATIVE_CLAMD_SOCKET,
+        "dedicated_clamd":strict_native_clamd(),
         "config_text":cfg,
         "service_text":service,
         "milter_max_bytes":MILTER_MAX_BYTES,
@@ -202,11 +295,17 @@ def strict_native_scanner():
         "required_clamd_observations":{
             "StreamMaxLength_min_bytes":MILTER_MAX_BYTES,
             "AlertExceedsMax":True,
+            "AlertEncryptedArchive":True,
+            "AlertEncryptedDoc":True,
             "effective_archive_and_encrypted_content_policy_verified":True,
         },
         "required_qualification":[
             "actual_dedicated_foreground_milter_owner_socket_and_config",
             "actual_clamd_limits_and_fresh_signatures",
+            "dedicated_clamd_identity_and_no_legacy_fallback",
+            "actual_encrypted_archive_doc_and_scan_limit_rejection",
+            "native_clamd_peak_memory_reload_and_cpu_budget_verified",
+            "native_clamd_ready_and_signature_reload_verified",
             "no_local_authenticated_or_address_scan_exemptions",
             "native_smtp_max_size_and_data_bdat_boundary_readback",
             "real_clean_accept_and_eicar_5xx_with_no_mailbox_delivery",
@@ -232,9 +331,27 @@ def validate_strict_native_scanner(policy):
     need(opts["OnInfected"]=="Reject" and opts["OnFail"]=="Defer"
          and opts["OnClean"]=="Accept" and opts["MaxFileSize"]=="25M"
          and opts["MilterSocket"]=="unix:"+NATIVE_MILTER_SOCKET
-         and opts["ClamdSocket"]=="unix:"+CLAMD_SOCKET
+         and opts["ClamdSocket"]=="unix:"+NATIVE_CLAMD_SOCKET
          and not set(opts)&{"LocalNet","AllowList","SkipAuthenticated","VirusAction"},
          "NATIVE_SCANNER_FAIL_CLOSED")
+    daemon=policy["dedicated_clamd"]
+    scanner={}
+    for line in daemon["config_text"].splitlines():
+        if not line or line.startswith("#"):continue
+        key,sep,value=line.partition(" ")
+        need(sep and value and key not in scanner,"NATIVE_CLAMD_CONFIG_FIELDS")
+        scanner[key]=value
+    need(scanner["LocalSocket"]==NATIVE_CLAMD_SOCKET and
+         scanner["LocalSocket"]!=LEGACY_CLAMD_SOCKET and
+         scanner["DatabaseDirectory"]==SIGNATURE_DB and
+         scanner["StreamMaxLength"]==scanner["MaxFileSize"]=="25M" and
+         all(scanner[name]=="yes" for name in ("ScanMail","ScanArchive",
+             "AlertExceedsMax","AlertEncryptedArchive","AlertEncryptedDoc")) and
+         not set(scanner)&{"TCPSocket","TCPAddr","ExcludePath"} and
+         daemon["signature_database_read_only"] is True and
+         daemon["no_legacy_scanner_fallback"] is True and
+         daemon["resource_qualification_required"] is True,
+         "NATIVE_CLAMD_FAIL_CLOSED")
     need(0<policy["smtp_raw_message_max_bytes"]<policy["milter_max_bytes"]
          and policy["proposed_mta_stage_data_patch"]==
              {"maxMessageSize":{"else":str(policy["smtp_raw_message_max_bytes"])}},
@@ -282,6 +399,9 @@ def proof_requirements():
         "dedicated_native_milter_reject_not_header_only_quarantine",
         "native_smtp_size_bounded_below_scanner_and_stream_limits",
         "scanner_limit_and_exclusion_policy_verified",
+        "native_clamd_isolated_reuses_readonly_signatures_no_legacy_fallback",
+        "native_clamd_resource_budget_and_signature_reload_verified",
+        "native_clamd_encrypted_archive_doc_and_limit_alerts_verified",
         "reviewed_bridge_retarget_and_exact_rollback",
         "smtp_milter_unavailable_tempfail_not_accept",
         "smtp_milter_eicar_reject_and_clean_accept_actual_ingest",
