@@ -24,8 +24,8 @@ def rows(result,count=None):
 def spec():
     return {"host":"127.0.0.1","port":7357,"stages":{"data":True},
         "enable":{"else":"true"},"tempFailOnError":True,"protocolVersion":"v6",
-        "useTls":False,"allowInvalidCerts":False,"connectTimeout":"5s",
-        "commandTimeout":"15s","dataTimeout":"60s","maxResponseSize":65536}
+        "useTls":False,"allowInvalidCerts":False,"connectTimeout":5000,
+        "commandTimeout":15000,"dataTimeout":60000,"maxResponseSize":65536}
 def size_patch():return {"maxMessageSize":{"else":str(20*1024*1024)}}
 SINGLETON_ID="singleton"
 def effective_stage(call):
