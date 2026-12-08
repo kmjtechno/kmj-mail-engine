@@ -215,7 +215,7 @@ def fixed_registry(p,boot,pid,password,obj,op,args):
 def verify_recovery_config(p,acct):
     # The native recovery binary actually consumes the service-owned copy;
     # compare it to the root-pinned original configuration before launching.
-    parent=p.DATA/"data";st=parent.lstat()
+    parent=p.DATA/"data";p.parents(parent);st=parent.lstat()
     need(stat.S_ISDIR(st.st_mode) and st.st_uid==acct.pw_uid and
          st.st_gid==acct.pw_gid and stat.S_IMODE(st.st_mode)==0o700,
          "MILTER_INSTALL_RECOVERY_DATA_DIR")
@@ -301,8 +301,9 @@ def verify_live(g,p,boot,expected_pid=None):
          "MILTER_INSTALL_LIVE_BINARY")
     marker=read(p.RUNTIME.parent/g.MARKER,0o440,8192,acct.pw_gid)
     doc=p.strict(marker)
-    need(doc.get("invocation")==state["InvocationID"] and
-         doc.get("guard_sha256")==sha(read(g.SELF,0o444)),"MILTER_INSTALL_LIVE_MARKER")
+    g.validate_marker(marker,g.contract(),read(g.SELF,0o444),state["InvocationID"],int(time.time()))
+    need(doc.get("grant_sha256")==sha(read(ADMISSION/"grant.json",0o400,8192)),
+         "MILTER_INSTALL_LIVE_MARKER_GRANT")
     observed=[(a,ids) for a,_,ids in boot.socket_rows(boot.sockets()) if pid in ids]
     need(len(observed)==3 and {a for a,_ in observed}=={f"127.0.0.1:{port}" for port in p.PORTS.values()}
          and all(ids=={pid} for _,ids in observed),"MILTER_INSTALL_LIVE_LISTENERS")
@@ -357,6 +358,8 @@ def outage_test(b,p,q,accounts,alive):
     finally:
         # Only delete a table created here and matching the exact expected
         # fail-closed rule. Unknown state is retained for operator recovery.
+        if not created:
+            need(not present(),"MILTER_INSTALL_OUTAGE_AMBIGUOUS_CREATE")
         if created:
             need(outage_matches(observed(),uid),"MILTER_INSTALL_OUTAGE_UNKNOWN_DRIFT")
             b.run([b.NFT,"delete","table","inet",OUTAGE_TABLE],code="MILTER_INSTALL_OUTAGE_REMOVE")
@@ -424,6 +427,7 @@ def activate(source):
             p.account_props("placeholder",account_doc["accounts"])
             qa=q.normal(p,account_doc["accounts"],alive)
             outage=outage_test(b,p,q,account_doc["accounts"],alive)
+            qa["outage_verified"]=True
             alive();b.verify_fence(pwd.getpwnam(p.USER).pw_uid)
             need(incumbent(b,p)==baseline,"MILTER_INSTALL_INCUMBENT_DRIFT")
             result={"scope":"ACTUAL_PRIVATE_NATIVE_MILTER_START_AND_SMTP",
