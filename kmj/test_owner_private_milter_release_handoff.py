@@ -43,6 +43,30 @@ class HandoffTests(unittest.TestCase):
         self.assertIn(m.INSTALL,m.PINS)
         self.assertTrue(all("/" not in k and k.endswith(".py") for k in m.PINS))
         self.assertTrue(all(len(v)==40 and all(c in "0123456789abcdef" for c in v) for v in m.PINS.values()))
+    def test_prior_transaction_must_be_exact_and_complete(self):
+        top=set(m.PRIOR_DIR_FILES);source=set(m.PRIOR_SOURCE_NAMES)
+        self.assertNotIn(m.INSTALL,source)
+        self.assertIn("pre-milter.pgdump",top)
+        self.assertIn("grant.sig",top)
+        self.assertIsNone(m.check_previous_names(top,source))
+        for altered_top in (top-{"pre-milter.pgdump"},top|{"activation.json"},
+                            top|{"registry-snapshot.json"}):
+            with self.assertRaisesRegex(m.Refused,"PRIOR_TRANSACTION_AMBIGUOUS"):
+                m.check_previous_names(altered_top,source)
+        for altered_source in (source-{"elite-private-milter-registry-transaction.py"},
+                               source|{"foreign.py"}):
+            with self.assertRaisesRegex(m.Refused,"PRIOR_SOURCE_INVENTORY"):
+                m.check_previous_names(top,altered_source)
+    def test_service_health_requires_exact_active_response(self):
+        import subprocess
+        for output,returncode,expected in ((b"active\\n",0,True),(b"inactive\\n",0,False),
+                                            (b"active\\ninactive\\n",0,False),
+                                            (b"active \\n",0,False),
+                                            (b"active\\n",1,False)):
+            with self.subTest(output=output,returncode=returncode):
+                p=subprocess.CompletedProcess([],returncode,stdout=output,stderr=b"")
+                with patch.object(m.subprocess,"run",return_value=p):
+                    self.assertEqual(m.unit_active("postfix.service"),expected)
     def test_key_must_match_historical_public_material(self):
         with patch.object(m.os,"lseek"),patch.object(m,"openssl",return_value=b"wrong"):
             with self.assertRaisesRegex(m.Refused,"OWNER_KEY_MISMATCH"):
