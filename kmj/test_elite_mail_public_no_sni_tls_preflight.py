@@ -117,6 +117,43 @@ class Contract(unittest.TestCase):
                          ["current_leaf_handoff_compatible"])
         self.assertNotIn("sensitive",str(result))
 
+    def test_public_ca_and_private_ca_are_distinct_and_never_authorize_cutover(self):
+        from contextlib import redirect_stdout
+        import json
+        public_ctx=FakeContext()
+        private_ctx=FakeContext()
+        public={"trust_hostname_verified":True,"leaf_sha256":"a"*64,"sni_sent":False}
+        native={"trust_hostname_verified":True,"leaf_sha256":"b"*64,"sni_sent":False}
+        out=io.StringIO()
+        with patch.object(p,"context",return_value=public_ctx), \
+             patch.object(p,"private_context",return_value=private_ctx), \
+             patch.object(p,"safe_peer",side_effect=[public,native]), \
+             redirect_stdout(out):
+            p.main(["--preflight"])
+        result=json.loads(out.getvalue())
+        self.assertTrue(result["private_backend_ca_verified"])
+        self.assertFalse(result["current_leaf_handoff_compatible"])
+        self.assertFalse(result["public_native_default_certificate_verified"])
+        self.assertFalse(result["production_ready"])
+        self.assertFalse(result["public_cutover"])
+
+    def test_private_ca_failure_is_fail_closed_even_when_public_tls_valid(self):
+        from contextlib import redirect_stdout
+        import json
+        public={"trust_hostname_verified":True,"leaf_sha256":"a"*64,"sni_sent":False}
+        out=io.StringIO()
+        with patch.object(p,"context",return_value=FakeContext()), \
+             patch.object(p,"private_context",side_effect=OSError("no private CA")), \
+             patch.object(p,"safe_peer",return_value=public), \
+             redirect_stdout(out):
+            p.main(["--preflight"])
+        result=json.loads(out.getvalue())
+        self.assertFalse(result["private_backend_ca_verified"])
+        self.assertFalse(result["current_leaf_handoff_compatible"])
+        self.assertFalse(result["public_cutover"])
+        self.assertEqual(result["private_native_https"]["failure"],
+                         "TLS_PREFLIGHT_PRIVATE_CA_UNTRUSTED")
+
     def test_context_typeerror_is_categorized(self):
         with patch.object(p,"context",side_effect=TypeError("sensitive")):
             with self.assertRaisesRegex(p.Refused,"TLS_PREFLIGHT_CONTEXT_TYPE_ERROR"):
