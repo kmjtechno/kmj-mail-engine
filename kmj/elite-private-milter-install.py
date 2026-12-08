@@ -41,7 +41,7 @@ GUARD="elite-private-milter-durable-start.py"
 REGISTRY="elite-private-milter-registry-transaction.py"
 QA="elite-private-milter-smtp-data-qa.py"
 PINS={CONTRACT:"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
-      GUARD:"8b5ad920e13e3a873b97e085e0cf05297961c944",
+      GUARD:"acd30bfbf4cc88a12a5d5197bf50b6ec067f27d9",
       REGISTRY:"4347b46d2b19c19ed9ac923a2ba337dd38ef5099",
       QA:"c4815900929158f9e7304790067d00c97851a29f"}
 BRIDGE="elite-mail-clamav-loopback-bridge-install.py"
