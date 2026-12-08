@@ -15,16 +15,16 @@ class FakeRegistry:
         self.stage={"else":"40000000"};self.filters=[];self.fail_update=False
     def __call__(self,kind,op,args):
         if op=="get":
-            return {"list":copy.deepcopy(self.filters if kind=="MtaMilter" else [{"id":"stage1","maxMessageSize":self.stage}])}
+            return {"list":copy.deepcopy(self.filters if kind=="MtaMilter" else [{"id":"singleton","maxMessageSize":self.stage}])}
         if kind=="MtaMilter" and "create" in args:
             self.filters=[dict(args["create"]["kmj-native-scanner"],id="m1")]
             return {"created":{"kmj-native-scanner":{"id":"m1"}}}
         if kind=="MtaMilter" and "destroy" in args:
             assert args["destroy"]==["m1"];self.filters=[];return {"destroyed":["m1"]}
         if self.fail_update:
-            self.fail_update=False;return {"notUpdated":{"stage1":{"type":"invalidProperties"}}}
-        self.stage=copy.deepcopy(args["update"]["stage1"]["maxMessageSize"])
-        return {"updated":{"stage1":None}}
+            self.fail_update=False;return {"notUpdated":{"singleton":{"type":"invalidProperties"}}}
+        self.stage=copy.deepcopy(args["update"]["singleton"]["maxMessageSize"])
+        return {"updated":{"singleton":None}}
 class RegistryTest(unittest.TestCase):
     def test_contract_matches_admission(self):
         self.assertEqual(r.spec(),a.registry_contract()["MtaMilter"])
@@ -35,6 +35,38 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(ids,["m1"]);self.assertEqual(f.stage,r.size_patch()["maxMessageSize"])
         self.assertTrue(r.rollback(f,back[0],ids[0])["registry_rollback_verified"])
         self.assertEqual(f.stage,{"else":"40000000"});self.assertEqual(f.filters,[])
+    def test_default_singleton_is_resolved_from_native_peer(self):
+        f=FakeRegistry();back=[];ids=[];calls=[]
+        def native(k,o,a):
+            calls.append((k,o,copy.deepcopy(a)))
+            if k=="MtaStageData" and o=="get" and "ids" not in a:
+                return {"list":[]}
+            return f(k,o,a)
+        self.assertTrue(r.activate(native,back.append,ids.append)["registry_readback_verified"])
+        self.assertEqual(back[0]["stage_id"],"singleton")
+        self.assertIn(("MtaStageData","get",{"ids":["singleton"],"properties":["id","maxMessageSize"]}),calls)
+        self.assertTrue(r.rollback(native,back[0],ids[0])["registry_rollback_verified"])
+        self.assertEqual(f.stage,{"else":"40000000"})
+    def test_missing_or_foreign_singleton_refused_without_mutation(self):
+        for bad in ([],[{"id":"foreign","maxMessageSize":{"else":"1"}}],
+                    [{"id":"singleton","maxMessageSize":{"else":"1"}}]*2):
+            f=FakeRegistry()
+            def native(k,o,a):
+                if k=="MtaStageData" and o=="get":
+                    return {"list":bad if "ids" in a else []}
+                return f(k,o,a)
+            with self.assertRaises(r.Refused):
+                r.activate(native,lambda _:self.fail("snapshot written"),lambda _:self.fail("owned written"))
+            self.assertEqual(f.filters,[])
+    def test_unexpected_persisted_stage_refused(self):
+        f=FakeRegistry()
+        def native(k,o,a):
+            if k=="MtaStageData" and o=="get":
+                return {"list":[{"id":"foreign","maxMessageSize":{"else":"1"}}]}
+            return f(k,o,a)
+        with self.assertRaisesRegex(r.Refused,"STAGE_SINGLETON_DRIFT"):
+            r.activate(native,lambda _:self.fail("snapshot written"),lambda _:self.fail("owned written"))
+        self.assertEqual(f.filters,[])
     def test_update_failure_rolls_back(self):
         f=FakeRegistry();f.fail_update=True
         with self.assertRaisesRegex(r.Refused,"ACTIVATION_ROLLED_BACK"):
