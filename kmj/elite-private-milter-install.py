@@ -43,7 +43,7 @@ QA="elite-private-milter-smtp-data-qa.py"
 PINS={CONTRACT:"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
       GUARD:"acd30bfbf4cc88a12a5d5197bf50b6ec067f27d9",
       REGISTRY:"4347b46d2b19c19ed9ac923a2ba337dd38ef5099",
-      QA:"c4815900929158f9e7304790067d00c97851a29f"}
+      QA:"956d25907a60cbb982302f6555698d3b1610f279"}
 BRIDGE="elite-mail-clamav-loopback-bridge-install.py"
 class Refused(RuntimeError):pass
 def need(ok,code):
