@@ -1,0 +1,24 @@
+name: KMJ Public No-SNI TLS Readiness Contracts
+on:
+  pull_request:
+    paths:
+      - 'kmj/elite-mail-public-no-sni-tls-preflight.py'
+      - 'kmj/test_elite_mail_public_no_sni_tls_preflight.py'
+      - '.github/workflows/kmj-public-no-sni-tls-contract.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tls-no-sni-contract:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run read-only fail-closed TLS compatibility regressions
+        run: |
+          python3 -B -m py_compile kmj/elite-mail-public-no-sni-tls-preflight.py kmj/test_elite_mail_public_no_sni_tls_preflight.py
+          python3 -B -m unittest discover -s kmj -p test_elite_mail_public_no_sni_tls_preflight.py -v
+          echo 'KMJ_PUBLIC_TLS_CONTRACT=OFFLINE_TESTS_ONLY_NOT_DEPLOYED'
