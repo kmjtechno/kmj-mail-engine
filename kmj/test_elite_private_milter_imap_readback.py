@@ -65,8 +65,7 @@ class NativeImapReadback(unittest.TestCase):
     def test_exact_current_source_pins(self):
         self.assertEqual(inst.blob(Path(q.__file__).read_bytes()),inst.PINS[inst.QA])
         self.assertEqual(h.NEW_QA,inst.PINS[inst.QA])
-        self.assertEqual(h.NEW_INSTALL,h.__dict__["h_blob"] if False else
-                         inst.blob(Path(inst.__file__).read_bytes()))
+        self.assertEqual(h.NEW_INSTALL,inst.blob(Path(inst.__file__).read_bytes()))
         self.assertEqual(h.OLD_HEAD,"4fb8c4b3c4426f2a6b6e9a6a26403a631f68c2a0")
         self.assertNotEqual(h.OLD_QA,h.NEW_QA)
 if __name__=="__main__":unittest.main()
