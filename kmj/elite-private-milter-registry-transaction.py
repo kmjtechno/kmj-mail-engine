@@ -27,11 +27,24 @@ def spec():
         "useTls":False,"allowInvalidCerts":False,"connectTimeout":"5s",
         "commandTimeout":"15s","dataTimeout":"60s","maxResponseSize":65536}
 def size_patch():return {"maxMessageSize":{"else":str(20*1024*1024)}}
+SINGLETON_ID="singleton"
+def effective_stage(call):
+    # Native GET without ids enumerates persisted rows only. A missing row
+    # must be resolved by an explicit canonical ID on the same verified peer.
+    props=["id","maxMessageSize"]
+    persisted=rows(call("MtaStageData","get",{"properties":props}))
+    need(len(persisted)<=1 and all(x.get("id")==SINGLETON_ID for x in persisted),
+         "MILTER_REGISTRY_STAGE_SINGLETON_DRIFT")
+    if persisted:
+        return persisted[0]
+    effective=rows(call("MtaStageData","get",{"ids":[SINGLETON_ID],"properties":props}),1)[0]
+    need(effective.get("id")==SINGLETON_ID,"MILTER_REGISTRY_STAGE_SINGLETON_DRIFT")
+    return effective
 def snapshot(call):
     # Require no other Milter configuration: never remove third-party filters.
-    need(rows(call("MtaMilter","get",{"properties":["id",*spec()]}),0)==[],
+    need(rows(call("MtaMilter","get",{"properties":["id",*spec()]}))==[],
          "MILTER_REGISTRY_EXISTING")
-    stage=rows(call("MtaStageData","get",{"properties":["id","maxMessageSize"]}),1)[0]
+    stage=effective_stage(call)
     need(set(stage)=={"id","maxMessageSize"} and type(stage["maxMessageSize"]) is dict,
          "MILTER_REGISTRY_ORIGINAL_SIZE")
     return {"schema":"KMJ_PRIVATE_MILTER_REGISTRY_ROLLBACK_V1",
