@@ -40,9 +40,9 @@ CONTRACT="elite-private-milter-admission-contract.py"
 GUARD="elite-private-milter-durable-start.py"
 REGISTRY="elite-private-milter-registry-transaction.py"
 QA="elite-private-milter-smtp-data-qa.py"
-PINS={CONTRACT:"00ea946c14b3c11c31d96d344ca9460239affc1c",
+PINS={CONTRACT:"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
       GUARD:"8b5ad920e13e3a873b97e085e0cf05297961c944",
-      REGISTRY:"598cbec2497f1ba3bd586c8360107a61cb639502",
+      REGISTRY:"3bc3948fb6fa0084e11b809964ca2d0cf9020b2d",
       QA:"c4815900929158f9e7304790067d00c97851a29f"}
 BRIDGE="elite-mail-clamav-loopback-bridge-install.py"
 class Refused(RuntimeError):pass
