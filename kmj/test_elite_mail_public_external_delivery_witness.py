@@ -11,7 +11,7 @@ spec.loader.exec_module(m)
 
 C="0123456789abcdef0123456789abcdef"
 def eml(direction,subject="fixture secret",message_id=None,auth=True):
-    ident=message_id or "outside@external.test" if direction=="inbound" else "inside@kmjtechno.com"
+    ident=message_id or ("outside@external.test" if direction=="inbound" else "inside@kmjtechno.com")
     headers=[
         "From: fixture@example.test",
         "To: fixture@example.test",
@@ -36,7 +36,10 @@ class Contract(unittest.TestCase):
         self.assertNotIn("fixture@example.test",str(r))
         self.assertNotIn("Secret fixture",str(r))
     def test_no_authentication_proof_is_not_pass(self):
-        r=m.evaluate(eml("inbound"),eml("outbound",auth=False),C)
+        bad=eml("outbound").replace(
+            b"dkim=pass; spf=pass; dmarc=pass",
+            b"dkim=fail; spf=pass; dmarc=fail")
+        r=m.evaluate(eml("inbound"),bad,C)
         self.assertFalse(r["reported_dkim_spf_dmarc_all_pass"])
     def test_wrong_nonce_or_direction_rejected(self):
         for wrong in (C[::-1],"a"*32):
