@@ -21,6 +21,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import types
 from urllib.request import Request, urlopen
 
 REPO="kmjtechno/kmj-mail-engine"
@@ -168,6 +169,10 @@ def matching_key(fd,pub):
     actual=openssl(["pkey","-in",f"/proc/self/fd/{fd}","-pubout","-outform","DER"],(fd,))
     need(actual==pub,"HANDOFF_OWNER_KEY_MISMATCH")
 PRIOR_REGISTRY_BLOB="d9b59de146fa113f6ffd05c3ea25eee6beadf520"
+SNAPSHOT_PR=64
+SNAPSHOT_HEAD="a53fa21849b99ff141d9d5802e98d32ac674e2d5"
+SNAPSHOT_REGISTRY_BLOB="d8db24124620aa43bfc44b32560dcaf8898b98d2"
+SNAPSHOT_NAME="registry-snapshot.json"
 # Historical transaction validation must never inherit a new installer pin.
 PRIOR_PIN_OVERRIDES={
     "elite-private-milter-admission-contract.py":"00ea946c14b3c11c31d96d344ca9460239affc1c",
@@ -176,17 +181,55 @@ PRIOR_PIN_OVERRIDES={
 PRIOR_DIR_FILES=frozenset({"request.json","grant.json","grant.sig",
                            "pre-milter.pgdump","fresh-restore.json","sources"})
 PRIOR_SOURCE_NAMES=frozenset(PINS)-{INSTALL}
-def check_previous_names(top,source):
+def check_previous_names(top,source,allow_snapshot=False):
     # Require the exact unsigned preparation, valid signature and fresh
     # verified backup, with zero evidence of any registry mutation.
-    need(set(top)==PRIOR_DIR_FILES,"HANDOFF_PRIOR_TRANSACTION_AMBIGUOUS")
+    need(set(top)==(PRIOR_DIR_FILES|{SNAPSHOT_NAME} if allow_snapshot else PRIOR_DIR_FILES),
+         "HANDOFF_PRIOR_TRANSACTION_AMBIGUOUS")
     need(set(source)==PRIOR_SOURCE_NAMES,"HANDOFF_PRIOR_SOURCE_INVENTORY")
 def unit_active(name):
     result=subprocess.run(["/usr/bin/systemctl","is-active",name],
         env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,timeout=15)
     return result.returncode==0 and result.stdout.splitlines()==[b"active"]
-def archive_previous_for_fresh_signed_request():
+def assert_registry_restored(registry,call,record):
+    # GET only. Never attempt to remove an unknown object or repair size.
+    registry.valid_record(record)
+    def readonly(obj,op,args):
+        need(op=="get" and obj in ("MtaMilter","MtaStageData"),
+             "HANDOFF_PRIOR_REGISTRY_READ_ONLY")
+        return call(obj,op,args)
+    need(registry.snapshot(readonly)==record,"HANDOFF_PRIOR_REGISTRY_NOT_RESTORED")
+
+def verify_prior_snapshot(stage_path,record):
+    # The existing lock on ADMISSION.parent is held by the caller. Reuse the
+    # exact reviewed installer recovery peer checks, with no registry writes.
+    raw=read(stage_path/INSTALL,(0o600,),262144)
+    need(blob(raw)==PINS[INSTALL],"HANDOFF_REVIEWED_INSTALLER_PIN")
+    installer=types.ModuleType("kmj_reviewed_installer")
+    installer.__file__=str(stage_path/INSTALL)
+    exec(compile(raw,installer.__file__,"exec"),installer.__dict__)
+    mods,_=installer.package(stage_path)
+    a=mods[installer.CONTRACT][0]
+    r=mods[installer.REGISTRY][0]
+    r.valid_record(record)
+    d,p,boot,_,_=a.original_authority()
+    d.verify_active_durable_candidate(p,boot)
+    b,_=installer.load(stage_path/installer.BRIDGE,PINS[installer.BRIDGE])
+    baseline=installer.incumbent(b,p)
+    try:
+        p.checked([p.SC,"stop",p.STEADY_UNIT],"HANDOFF_PRIOR_STOP_PRIVATE",timeout=45)
+        need(d.read_loaded_configuration(p)["ActiveState"]=="inactive",
+             "HANDOFF_PRIOR_STOP_READBACK")
+        with installer.Recovery(p,boot) as call:
+            assert_registry_restored(r,call,record)
+    finally:
+        p.checked([p.SC,"start",p.STEADY_UNIT],"HANDOFF_PRIOR_RESTART_PRIVATE",timeout=210)
+        d.verify_active_durable_candidate(p,boot)
+        need(installer.incumbent(b,p)==baseline,"HANDOFF_PRIOR_INCUMBENT_DRIFT")
+    print("KMJ_PRIOR_REGISTRY_READ_ONLY_RESTORED=PASS",flush=True)
+
+def archive_previous_for_fresh_signed_request(stage_path=None):
     # Exact reviewed rollback-only shape. Never delete, overwrite, renew or
     # reuse a former signature; keep the ENTIRE transaction in its parent.
     trusted_parents(ADMISSION)
@@ -202,9 +245,15 @@ def archive_previous_for_fresh_signed_request():
         need(stat.S_ISDIR(sd.st_mode) and sd.st_uid==sd.st_gid==0
              and stat.S_IMODE(sd.st_mode)==0o700,
              "HANDOFF_PRIOR_SOURCES_IDENTITY")
-        check_previous_names(os.listdir(ADMISSION),os.listdir(sources))
+        top=set(os.listdir(ADMISSION))
+        has_snapshot=SNAPSHOT_NAME in top and stage_path is not None
+        check_previous_names(top,os.listdir(sources),has_snapshot)
+        if has_snapshot:
+            reviewed_admission(SNAPSHOT_PR,SNAPSHOT_HEAD)
         for name in PRIOR_SOURCE_NAMES:
             expected=PRIOR_PIN_OVERRIDES.get(name,PINS[name])
+            if has_snapshot and name=="elite-private-milter-registry-transaction.py":
+                expected=SNAPSHOT_REGISTRY_BLOB
             need(blob(read(sources/name,(0o600,),262144))==expected,
                  "HANDOFF_PRIOR_SOURCE_PIN_DRIFT")
         request=read(ADMISSION/"request.json",(0o400,),8192)
@@ -241,6 +290,16 @@ def archive_previous_for_fresh_signed_request():
                      Path("/etc/systemd/system/kmj-mail-engine-production-candidate.service.d/95-kmj-native-milter-start.conf"),
                      Path("/etc/kmj-mail-engine/production-candidate/recovery-admin")):
             need(not os.path.lexists(path),"HANDOFF_PRIOR_PARTIAL_INSTALL")
+        if has_snapshot:
+            snapshot_raw=read(ADMISSION/SNAPSHOT_NAME,(0o400,),8192)
+            verify_prior_snapshot(stage_path,strict(snapshot_raw))
+            need(set(os.listdir(ADMISSION))==top and
+                 read(ADMISSION/SNAPSHOT_NAME,(0o400,),8192)==snapshot_raw,
+                 "HANDOFF_PRIOR_SNAPSHOT_DRIFT")
+            need(unit_active("kmj-mail-engine-production-candidate.service") and
+                 not unit_active("kmj-mail-engine-production-candidate-recovery.service") and
+                 unit_active("postfix.service") and unit_active("opendkim.service"),
+                 "HANDOFF_PRIOR_SERVICE_STATE")
         previous=ADMISSION.with_name(ADMISSION.name+"-preserved-"+str(int(time.time()))+"-"+secrets.token_hex(5))
         need(not os.path.lexists(previous),"HANDOFF_PRIOR_ARCHIVE_COLLISION")
         os.rename(ADMISSION,previous)
@@ -273,7 +332,7 @@ def install(key_path,recover_prior=False):
         path=stage();script=path/INSTALL
         if recover_prior:
             prearchive_preflight(path)
-            archive_previous_for_fresh_signed_request()
+            archive_previous_for_fresh_signed_request(path)
         else:
             need(not os.path.lexists(ADMISSION),"HANDOFF_EXISTING_TRANSACTION_REVIEW_REQUIRED")
         def invoke(args):
