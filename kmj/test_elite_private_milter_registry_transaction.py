@@ -29,6 +29,15 @@ class RegistryTest(unittest.TestCase):
     def test_contract_matches_admission(self):
         self.assertEqual(r.spec(),a.registry_contract()["MtaMilter"])
         self.assertEqual(r.size_patch(),a.registry_contract()["MtaStageData"])
+    def test_duration_values_are_native_jmap_numeric_milliseconds(self):
+        # crates/registry/src/types/duration.rs RegistryJsonPatch accepts
+        # Value::Number milliseconds, not human-formatted strings like "5s".
+        expected={"connectTimeout":5000,"commandTimeout":15000,
+                  "dataTimeout":60000}
+        for name,value in expected.items():
+            self.assertIs(type(r.spec()[name]),int)
+            self.assertEqual(r.spec()[name],value)
+            self.assertEqual(a.registry_contract()["MtaMilter"][name],value)
     def test_success_and_exact_rollback(self):
         f=FakeRegistry();back=[];ids=[]
         self.assertTrue(r.activate(f,back.append,ids.append)["registry_readback_verified"])
