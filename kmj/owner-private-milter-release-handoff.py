@@ -244,8 +244,11 @@ def prearchive_preflight(path):
     # BEFORE evidence is archived: otherwise a full 4/4 SCRAM connection
     # pool can strand the owner with no active admission directory.
     script=path/"elite-private-milter-admission-contract.py"
-    result=subprocess.run(["/usr/bin/python3","-I","-B",str(script),"--preflight"],
-        env=ENV,check=False,stdin=subprocess.DEVNULL)
+    try:
+        result=subprocess.run(["/usr/bin/python3","-I","-B",str(script),"--preflight"],
+            env=ENV,check=False,stdin=subprocess.DEVNULL,timeout=120)
+    except subprocess.TimeoutExpired:
+        raise Refused("HANDOFF_PREARCHIVE_PREFLIGHT_TIMEOUT") from None
     need(result.returncode==0,"HANDOFF_PREARCHIVE_PREFLIGHT_REFUSED")
 
 def install(key_path,recover_prior=False):
