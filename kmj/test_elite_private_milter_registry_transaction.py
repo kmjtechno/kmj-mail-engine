@@ -55,6 +55,30 @@ class RegistryTest(unittest.TestCase):
         self.assertTrue(r.activate(native,back.append,ids.append)["registry_readback_verified"])
         self.assertTrue(r.rollback(native,back[0],ids[0])["registry_rollback_verified"])
         self.assertEqual(f.filters,[])
+    def test_native_both_expressions_canonical_activation_and_exact_rollback(self):
+        f=FakeRegistry();f.stage={"else":"104857600","match":{}};back=[];ids=[]
+        def native(k,o,a):
+            result=f(k,o,a)
+            if o=="get":
+                for row in result["list"]:
+                    field="enable" if k=="MtaMilter" else "maxMessageSize"
+                    row[field]=dict(row[field],match={})
+            return result
+        self.assertTrue(r.activate(native,back.append,ids.append)["registry_readback_verified"])
+        self.assertEqual(r.read_stage(native,back[0]),{"else":"20971520","match":{}})
+        self.assertTrue(r.rollback(native,back[0],ids[0])["registry_rollback_verified"])
+        self.assertEqual(f.stage,back[0]["old_size"])
+        self.assertEqual(f.filters,[])
+    def test_size_target_rejects_any_other_expression(self):
+        for value in ({"else":"20971520","match":{"0":"foreign"}},
+                      {"else":"20971520","match":[]},{"else":20971520},
+                      {"else":"20971521","match":{}},{"else":"20971520","extra":1}):
+            with self.subTest(value=value):
+                self.assertFalse(r.target_size_matches(value))
+                f=FakeRegistry();rec=r.snapshot(f);f.stage=value
+                with self.assertRaisesRegex(r.Refused,"ROLLBACK_SIZE_DRIFT"):
+                    r.rollback(f,rec,None)
+                self.assertEqual(f.stage,value)
     def test_enable_normalization_refuses_every_other_drift(self):
         for value in ({"match":{"0":{"if":"true","then":"false"}},"else":"true"},
                       {"match":[],"else":"true"},{"match":{},"else":True},
