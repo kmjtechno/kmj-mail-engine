@@ -107,6 +107,21 @@ class Contract(unittest.TestCase):
             raise ssl.SSLError("certificate verify failed")
         self.assertEqual(p.safe_peer(fail,None),
                          {"trust_hostname_verified":False,"sni_sent":False})
+    def test_unexpected_tls_typeerror_is_bounded_and_fail_closed(self):
+        def unsupported_runtime(_):
+            raise TypeError("sensitive exception data must never be printed")
+        result=p.safe_peer(unsupported_runtime,None)
+        self.assertEqual(result,{"trust_hostname_verified":False,"sni_sent":False,
+            "failure":"TLS_PREFLIGHT_TYPE_ERROR","source_line":0})
+        self.assertFalse(p.report(p.checked_peer(FakeTLS()),result)
+                         ["current_leaf_handoff_compatible"])
+        self.assertNotIn("sensitive",str(result))
+
+    def test_context_typeerror_is_categorized(self):
+        with patch.object(p,"context",side_effect=TypeError("sensitive")):
+            with self.assertRaisesRegex(p.Refused,"TLS_PREFLIGHT_CONTEXT_TYPE_ERROR"):
+                p.main(["--preflight"])
+
     def test_starttls_missing_denied_before_tls(self):
         sock=FakeConnection(b"220 ready\r\n250 SMTP AUTH\r\n")
         ctx=FakeContext()
