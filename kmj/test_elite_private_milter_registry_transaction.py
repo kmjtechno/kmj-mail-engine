@@ -29,6 +29,15 @@ class RegistryTest(unittest.TestCase):
     def test_contract_matches_admission(self):
         self.assertEqual(r.spec(),a.registry_contract()["MtaMilter"])
         self.assertEqual(r.size_patch(),a.registry_contract()["MtaStageData"])
+    def test_duration_values_are_native_jmap_numeric_milliseconds(self):
+        # crates/registry/src/types/duration.rs RegistryJsonPatch accepts
+        # Value::Number milliseconds, not human-formatted strings like "5s".
+        expected={"connectTimeout":5000,"commandTimeout":15000,
+                  "dataTimeout":60000}
+        for name,value in expected.items():
+            self.assertIs(type(r.spec()[name]),int)
+            self.assertEqual(r.spec()[name],value)
+            self.assertEqual(a.registry_contract()["MtaMilter"][name],value)
     def test_success_and_exact_rollback(self):
         f=FakeRegistry();back=[];ids=[]
         self.assertTrue(r.activate(f,back.append,ids.append)["registry_readback_verified"])
@@ -72,6 +81,51 @@ class RegistryTest(unittest.TestCase):
         with self.assertRaisesRegex(r.Refused,"ACTIVATION_ROLLED_BACK"):
             r.activate(f,lambda _:None,lambda _:None)
         self.assertEqual(f.filters,[]);self.assertEqual(f.stage,{"else":"40000000"})
+    def test_create_rejection_reports_only_bounded_fields_after_rollback(self):
+        for error,expected in (
+            ({"type":"invalidProperties","properties":["host"],
+              "description":"SECRET_DO_NOT_LOG"},
+             "ACTIVATION_ROLLED_BACK__REJECTED_CREATE_INVALID_PROPERTIES_HOST"),
+            ({"type":"forbidden","description":"SECRET_DO_NOT_LOG"},
+             "ACTIVATION_ROLLED_BACK__REJECTED_CREATE_FORBIDDEN"),
+            ({"type":"invalidProperties","properties":["secret.invalid"],
+              "description":"SECRET_DO_NOT_LOG"},
+             "ACTIVATION_ROLLED_BACK__REJECTED_CREATE_INVALID_PROPERTIES"),
+        ):
+            f=FakeRegistry();back=[];owned=[]
+            def native(k,o,a):
+                if k=="MtaMilter" and o=="set" and "create" in a:
+                    return {"notCreated":{"kmj-native-scanner":error}}
+                return f(k,o,a)
+            with self.subTest(error_type=error["type"]):
+                with self.assertRaises(r.Refused) as ctx:
+                    r.activate(native,back.append,owned.append)
+                self.assertIn(expected,str(ctx.exception))
+                self.assertNotIn("SECRET_DO_NOT_LOG",str(ctx.exception))
+                self.assertEqual(owned,[])
+                self.assertEqual(len(back),1)
+                self.assertEqual(f.filters,[])
+    def test_create_rejection_never_emits_untrusted_type(self):
+        f=FakeRegistry()
+        def native(k,o,a):
+            if k=="MtaMilter" and o=="set" and "create" in a:
+                return {"notCreated":{"kmj-native-scanner":
+                    {"type":"token=PRIVATE_SECRET","description":"PRIVATE_SECRET"}}}
+            return f(k,o,a)
+        with self.assertRaises(r.Refused) as ctx:
+            r.activate(native,lambda _:None,lambda _:None)
+        self.assertNotIn("PRIVATE_SECRET",str(ctx.exception))
+        self.assertIn("ACTIVATION_ROLLED_BACK__REJECTED",str(ctx.exception))
+    def test_transport_error_is_not_rendered_or_accepted(self):
+        f=FakeRegistry()
+        def native(k,o,a):
+            if k=="MtaMilter" and o=="set" and "create" in a:
+                raise OSError("PRIVATE_SECRET")
+            return f(k,o,a)
+        with self.assertRaises(r.Refused) as ctx:
+            r.activate(native,lambda _:None,lambda _:None)
+        self.assertEqual(str(ctx.exception),
+                         "MILTER_REGISTRY_ACTIVATION_ROLLED_BACK_UNKNOWN")
     def test_never_destroy_preexisting_or_unowned_filter(self):
         f=FakeRegistry();back=r.snapshot(f)
         f.filters=[dict(r.spec(),id="other")]

@@ -23,7 +23,18 @@ class MilterAdmissionTests(unittest.TestCase):
         return key,expected,grant
     def test_registry_matches_reviewed_frontdoor_and_strict_size(self):
         c=m.registry_contract()
-        self.assertEqual(c["MtaMilter"],front.clamav_milter_spec())
+        # Preserve the historically reviewed public-frontdoor proposal as
+        # immutable evidence, but convert its human-readable duration values
+        # to the native JMAP registry's required numeric milliseconds.
+        legacy=front.clamav_milter_spec()
+        numeric=dict(legacy,connectTimeout=5000,commandTimeout=15000,
+                     dataTimeout=60000)
+        self.assertEqual(c["MtaMilter"],numeric)
+        for field in ("connectTimeout","commandTimeout","dataTimeout"):
+            self.assertIs(type(c["MtaMilter"][field]),int)
+            self.assertGreater(c["MtaMilter"][field],0)
+        self.assertEqual([legacy[k] for k in
+            ("connectTimeout","commandTimeout","dataTimeout")],["5s","15s","60s"])
         self.assertEqual(c["MtaStageData"],front.strict_native_scanner()["proposed_mta_stage_data_patch"])
         self.assertTrue(c["MtaMilter"]["tempFailOnError"])
         self.assertLess(int(c["MtaStageData"]["maxMessageSize"]["else"]),25*1024*1024)

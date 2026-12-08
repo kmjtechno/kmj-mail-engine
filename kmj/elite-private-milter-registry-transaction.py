@@ -24,8 +24,8 @@ def rows(result,count=None):
 def spec():
     return {"host":"127.0.0.1","port":7357,"stages":{"data":True},
         "enable":{"else":"true"},"tempFailOnError":True,"protocolVersion":"v6",
-        "useTls":False,"allowInvalidCerts":False,"connectTimeout":"5s",
-        "commandTimeout":"15s","dataTimeout":"60s","maxResponseSize":65536}
+        "useTls":False,"allowInvalidCerts":False,"connectTimeout":5000,
+        "commandTimeout":15000,"dataTimeout":60000,"maxResponseSize":65536}
 def size_patch():return {"maxMessageSize":{"else":str(20*1024*1024)}}
 SINGLETON_ID="singleton"
 def effective_stage(call):
@@ -70,9 +70,32 @@ def valid_record(record):
          record["milters"]==[] and record["public_cutover"] is False and
          type(record["old_size"]) is dict,"MILTER_REGISTRY_SNAPSHOT")
     oid(record["stage_id"])
-def no_errors(r):
-    need(type(r) is dict and not any(r.get(k) for k in
-        ("notCreated","notUpdated","notDestroyed","notFound")),"MILTER_REGISTRY_REJECTED")
+def no_errors(r,phase="GENERAL"):
+    need(type(r) is dict,"MILTER_REGISTRY_REJECTED")
+    if not any(r.get(k) for k in
+            ("notCreated","notUpdated","notDestroyed","notFound")):
+        return
+    # Never emit arbitrary API error descriptions, values or credential data.
+    # Surface ONLY a source-owned type and field name after exact rollback.
+    errors=r.get("notCreated")
+    if phase=="CREATE" and type(errors) is dict and \
+            set(errors)=={"kmj-native-scanner"}:
+        item=errors["kmj-native-scanner"]
+        if type(item) is dict:
+            kinds={"invalidProperties":"INVALID_PROPERTIES",
+                   "invalidArguments":"INVALID_ARGUMENTS",
+                   "forbidden":"FORBIDDEN",
+                   "serverFail":"SERVER_FAIL",
+                   "notFound":"NOT_FOUND","overQuota":"OVER_QUOTA"}
+            raw_type=item.get("type")
+            kind=kinds.get(raw_type) if type(raw_type) is str else None
+            if kind:
+                props=item.get("properties")
+                fields=sorted({v for v in props if type(v) is str and v in spec()}) \
+                    if type(props) is list and len(props)<=32 else []
+                suffix="_"+fields[0].upper() if len(fields)==1 else ""
+                raise Refused("MILTER_REGISTRY_REJECTED_CREATE_"+kind+suffix)
+    raise Refused("MILTER_REGISTRY_REJECTED")
 def rollback(call,record,owned_id):
     """Only undo an exactly identified filter created by this invocation."""
     valid_record(record)
@@ -104,7 +127,7 @@ def activate(call,write_snapshot,write_owned_id):
     owned_id=None
     try:
         reply=call("MtaMilter","set",{"create":{"kmj-native-scanner":spec()}})
-        no_errors(reply)
+        no_errors(reply,"CREATE")
         created=reply.get("created")
         need(type(created) is dict and set(created)=={"kmj-native-scanner"} and
              type(created["kmj-native-scanner"]) is dict,"MILTER_REGISTRY_CREATE_ACK")
@@ -126,4 +149,9 @@ def activate(call,write_snapshot,write_owned_id):
     except BaseException as original:
         try:rollback(call,record,owned_id)
         except BaseException:raise Refused("MILTER_REGISTRY_ROLLBACK_REVIEW_REQUIRED") from None
-        raise Refused("MILTER_REGISTRY_ACTIVATION_ROLLED_BACK") from original
+        # Only source-owned machine-readable codes survive a verified rollback.
+        code=str(original) if type(original) is Refused else ""
+        if re.fullmatch("MILTER_REGISTRY_[A-Z0-9_]{1,85}",code):
+            raise Refused("MILTER_REGISTRY_ACTIVATION_ROLLED_BACK__"+
+                          code.removeprefix("MILTER_REGISTRY_")) from None
+        raise Refused("MILTER_REGISTRY_ACTIVATION_ROLLED_BACK_UNKNOWN") from None

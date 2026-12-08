@@ -65,8 +65,8 @@ def registry_contract():
     return {"MtaMilter":{"host":"127.0.0.1","port":7357,
         "stages":{"data":True},"enable":{"else":"true"},
         "tempFailOnError":True,"protocolVersion":"v6","useTls":False,
-        "allowInvalidCerts":False,"connectTimeout":"5s","commandTimeout":"15s",
-        "dataTimeout":"60s","maxResponseSize":65536},
+        "allowInvalidCerts":False,"connectTimeout":5000,"commandTimeout":15000,
+        "dataTimeout":60000,"maxResponseSize":65536},
         "MtaStageData":{"maxMessageSize":{"else":str(20*1024*1024)}}}
 def expected_grant(hashes):
     need(type(hashes) is dict and set(hashes)==HASH_FIELDS,"MILTER_ADMISSION_PIN_SET")
