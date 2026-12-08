@@ -135,7 +135,7 @@ def safe_peer(probe,ctx):
         # printing exception text, peer certificates, addresses or secrets.
         # Never promote an API failure into an approved TLS handoff.
         frames=traceback.extract_tb(error.__traceback__)
-        source_lines=[f.lineno for f in frames if f.filename==__file__]
+        source_lines=[f.lineno for f in frames if f.filename==__file__ and f.name!="safe_peer"]
         return {"trust_hostname_verified":False,"sni_sent":False,
                 "failure":"TLS_PREFLIGHT_TYPE_ERROR",
                 "source_line":source_lines[-1] if source_lines else 0}
