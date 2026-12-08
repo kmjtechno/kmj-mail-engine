@@ -31,7 +31,8 @@ def snapshot(call):
     # Require no other Milter configuration: never remove third-party filters.
     need(rows(call("MtaMilter","get",{"properties":["id",*spec()]}),0)==[],
          "MILTER_REGISTRY_EXISTING")
-    stage=rows(call("MtaStageData","get",{"properties":["id","maxMessageSize"]}),1)[0]
+    stage=rows(call("MtaStageData","get",{"ids":["singleton"],"properties":["id","maxMessageSize"]}),1)[0]
+    need(stage.get("id")=="singleton","MILTER_REGISTRY_STAGE_ID")
     need(set(stage)=={"id","maxMessageSize"} and type(stage["maxMessageSize"]) is dict,
          "MILTER_REGISTRY_ORIGINAL_SIZE")
     return {"schema":"KMJ_PRIVATE_MILTER_REGISTRY_ROLLBACK_V1",
