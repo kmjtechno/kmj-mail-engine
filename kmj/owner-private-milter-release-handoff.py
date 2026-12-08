@@ -238,6 +238,16 @@ def archive_previous_for_fresh_signed_request():
         print("KMJ_PREVIOUS_SIGNED_TRANSACTION_PRESERVED="+str(previous),flush=True)
     finally:os.close(lock)
 
+def prearchive_preflight(path):
+    # Admission's already signed, read-only host contract can be checked
+    # while the previous transaction is still intact. This must pass
+    # BEFORE evidence is archived: otherwise a full 4/4 SCRAM connection
+    # pool can strand the owner with no active admission directory.
+    script=path/"elite-private-milter-admission-contract.py"
+    result=subprocess.run(["/usr/bin/python3","-I","-B",str(script),"--preflight"],
+        env=ENV,check=False,stdin=subprocess.DEVNULL)
+    need(result.returncode==0,"HANDOFF_PREARCHIVE_PREFLIGHT_REFUSED")
+
 def install(key_path,recover_prior=False):
     receipt=admission()
     print(json.dumps(dict(receipt,scope="EXACT_REVIEWED_PRIVATE_INSTALLER"),sort_keys=True),flush=True)
@@ -247,6 +257,7 @@ def install(key_path,recover_prior=False):
         matching_key(key_fd,pub)
         path=stage();script=path/INSTALL
         if recover_prior:
+            prearchive_preflight(path)
             archive_previous_for_fresh_signed_request()
         else:
             need(not os.path.lexists(ADMISSION),"HANDOFF_EXISTING_TRANSACTION_REVIEW_REQUIRED")
