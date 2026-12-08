@@ -146,7 +146,7 @@ def report(incumbent,native):
         incumbent["leaf_sha256"]==native.get("leaf_sha256"))
     return {"scope":"READ_ONLY_ELITE_NO_SNI_TLS_PREFLIGHT",
         "incumbent_smtp":incumbent,"private_native_https":native,
-        "private_backend_ca_verified":native.get("trust_hostname_verified") is True,
+        "private_backend_ca_verified":type(native) is dict and native.get("trust_hostname_verified") is True,
         "public_native_default_certificate_verified":False,
         "current_leaf_handoff_compatible":bool(compatible),
         "no_sni_qualified_for_current_leaf":bool(compatible),
