@@ -43,7 +43,7 @@ QA="elite-private-milter-smtp-data-qa.py"
 PINS={CONTRACT:"00ea946c14b3c11c31d96d344ca9460239affc1c",
       GUARD:"8b5ad920e13e3a873b97e085e0cf05297961c944",
       REGISTRY:"d9b59de146fa113f6ffd05c3ea25eee6beadf520",
-      QA:"7bbb9fcf5653eb772ebaeba58088b54591161ae0"}
+      QA:"c4815900929158f9e7304790067d00c97851a29f"}
 BRIDGE="elite-mail-clamav-loopback-bridge-install.py"
 class Refused(RuntimeError):pass
 def need(ok,code):
@@ -212,10 +212,34 @@ def fixed_registry(p,boot,pid,password,obj,op,args):
              type(rows[0][1]) is dict,"MILTER_INSTALL_REGISTRY_RESPONSE")
         return rows[0][1]
     finally:conn.close()
+def verify_recovery_config(p,acct):
+    # The native recovery binary actually consumes the service-owned copy;
+    # compare it to the root-pinned original configuration before launching.
+    parent=p.DATA/"data";st=parent.lstat()
+    need(stat.S_ISDIR(st.st_mode) and st.st_uid==acct.pw_uid and
+         st.st_gid==acct.pw_gid and stat.S_IMODE(st.st_mode)==0o700,
+         "MILTER_INSTALL_RECOVERY_DATA_DIR")
+    dfd=os.open(parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        fd=os.open("recovery-config.json",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=dfd)
+        with os.fdopen(fd,"rb") as f:
+            st=os.fstat(f.fileno())
+            need(stat.S_ISREG(st.st_mode) and st.st_uid==acct.pw_uid and
+                 st.st_gid==acct.pw_gid and st.st_nlink==1 and
+                 stat.S_IMODE(st.st_mode)==0o600 and 0<st.st_size<=8192,
+                 "MILTER_INSTALL_RECOVERY_CONFIG_FILE")
+            raw=f.read(8193)
+            need(len(raw)==st.st_size,"MILTER_INSTALL_RECOVERY_CONFIG_BOUND")
+    finally:os.close(dfd)
+    cfg=p.strict(p.read(p.ETC/"config.json",8192,0o600))
+    need(p.strict(raw)==dict(cfg,connectTimeout=15000,responseTimeout=120000,
+         poolRecyclingMethod="fast",options=None),"MILTER_INSTALL_RECOVERY_CONFIG_DRIFT")
+
 class Recovery:
     def __init__(self,p,boot):
         self.p=p;self.boot=boot
         self.acct=pwd.getpwnam(p.USER)
+        verify_recovery_config(p,self.acct)
         self.path=p.RUNTIME.parent/"recovery-policy.json"
         self.secret=p.ETC/"recovery-admin"
         self.old=read(self.path,0o440,16384,self.acct.pw_gid) if os.path.lexists(self.path) else None
@@ -283,6 +307,71 @@ def verify_live(g,p,boot,expected_pid=None):
     need(len(observed)==3 and {a for a,_ in observed}=={f"127.0.0.1:{port}" for port in p.PORTS.values()}
          and all(ids=={pid} for _,ids in observed),"MILTER_INSTALL_LIVE_LISTENERS")
     return pid
+OUTAGE_TABLE="kmj_mail_native_milter_outage_qa"
+OUTAGE_CHAIN="local_output"
+def outage_rules(uid):
+    need(type(uid) is int and 0<uid<2**32-1,"MILTER_INSTALL_OUTAGE_UID")
+    return ("create table inet "+OUTAGE_TABLE+"\n"
+            "add chain inet "+OUTAGE_TABLE+" "+OUTAGE_CHAIN+
+            " { type filter hook output priority -151; policy accept; }\n"
+            "add rule inet "+OUTAGE_TABLE+" "+OUTAGE_CHAIN+
+            " ip daddr 127.0.0.1 tcp dport 7357 meta skuid "+str(uid)+
+            " reject with tcp reset\n").encode("ascii")
+def outage_matches(raw,uid):
+    try:
+        rows=json.loads(raw)["nftables"]
+        if type(rows) is not list or not 3<=len(rows)<=4 or any(
+                type(x) is not dict or len(x)!=1 or
+                next(iter(x)) not in ("metainfo","table","chain","rule") for x in rows):return False
+        groups={k:[x[k] for x in rows if k in x] for k in ("table","chain","rule")}
+        if any(len(v)!=1 for v in groups.values()):return False
+        t,c,r=(groups[k][0] for k in ("table","chain","rule"))
+        if any(x.get("family")!="inet" for x in (t,c,r)):return False
+        if t.get("name")!=OUTAGE_TABLE or c.get("table")!=OUTAGE_TABLE or r.get("table")!=OUTAGE_TABLE:return False
+        if (c.get("name"),c.get("type"),c.get("hook"),c.get("prio"),c.get("policy"),r.get("chain"))!=(
+                OUTAGE_CHAIN,"filter","output",-151,"accept",OUTAGE_CHAIN):return False
+        return r.get("expr")==[
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"127.0.0.1"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":7357}},
+            {"match":{"op":"==","left":{"meta":{"key":"skuid"}},"right":uid}},
+            {"reject":{"type":"tcp reset"}}]
+    except (ValueError,KeyError,TypeError,AttributeError):return False
+def outage_test(b,p,q,accounts,alive):
+    # Temporarily DENY only the private candidate UID -> scanner TCP path.
+    # Never stop shared or native scanners or relax the existing UID fence.
+    uid=pwd.getpwnam(p.USER).pw_uid
+    def present():
+        return ("table inet "+OUTAGE_TABLE) in b.run([b.NFT,"list","tables"]).decode("ascii").splitlines()
+    def observed():
+        return b.run([b.NFT,"-j","-n","list","table","inet",OUTAGE_TABLE])
+    b.verify_fence(uid);alive()
+    need(not present(),"MILTER_INSTALL_OUTAGE_COLLISION")
+    rules=outage_rules(uid)
+    b.run([b.NFT,"-c","-f","-"],data=rules,code="MILTER_INSTALL_OUTAGE_SYNTAX")
+    created=False
+    try:
+        b.run([b.NFT,"-f","-"],data=rules,code="MILTER_INSTALL_OUTAGE_APPLY")
+        created=True
+        need(outage_matches(observed(),uid),"MILTER_INSTALL_OUTAGE_READBACK")
+        result=q.outage(p,accounts,alive)
+    finally:
+        # Only delete a table created here and matching the exact expected
+        # fail-closed rule. Unknown state is retained for operator recovery.
+        if created:
+            need(outage_matches(observed(),uid),"MILTER_INSTALL_OUTAGE_UNKNOWN_DRIFT")
+            b.run([b.NFT,"delete","table","inet",OUTAGE_TABLE],code="MILTER_INSTALL_OUTAGE_REMOVE")
+            need(not present(),"MILTER_INSTALL_OUTAGE_REMOVE_READBACK")
+        b.verify_fence(uid)
+    alive();b.uid_probe(p.USER,"allowed");b.uid_probe("nobody","denied")
+    # An actual clean SMTP transaction proves recovery, not merely negotiation.
+    import ssl
+    ctx=ssl.create_default_context(cafile=str(p.CA))
+    ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+    clean,code=q.smtp(p,ctx,accounts,alive,"clean")
+    q.imap_witness(p,ctx,accounts,clean,[],alive)
+    q.jmap_witness(p,ctx,accounts,clean,[],alive)
+    return dict(result,post_outage_clean_data_code=code,post_outage_mailbox_verified=True)
+
 def activate(source):
     directory(ADMISSION);directory(SOURCES)
     outer,outer_files=package(source)
@@ -334,12 +423,13 @@ def activate(source):
                  "MILTER_INSTALL_QA_ACCOUNTS")
             p.account_props("placeholder",account_doc["accounts"])
             qa=q.normal(p,account_doc["accounts"],alive)
+            outage=outage_test(b,p,q,account_doc["accounts"],alive)
             alive();b.verify_fence(pwd.getpwnam(p.USER).pw_uid)
             need(incumbent(b,p)==baseline,"MILTER_INSTALL_INCUMBENT_DRIFT")
             result={"scope":"ACTUAL_PRIVATE_NATIVE_MILTER_START_AND_SMTP",
                 "candidate_pid":pid,"durable_signed_restart_verified":True,
                 "registry_readback_verified":True,"fresh_backup_restore_verified":True,
-                "smtp":qa,"public_cutover":False}
+                "smtp":qa,"scanner_outage":outage,"public_cutover":False}
             p.write(ADMISSION/"activation.json",canonical(result),0o400)
             return result
         except BaseException:
