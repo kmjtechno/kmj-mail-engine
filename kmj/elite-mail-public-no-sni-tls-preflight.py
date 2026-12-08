@@ -51,12 +51,33 @@ def context():
     ctx.minimum_version=ssl.TLSVersion.TLSv1_2
     return ctx
 
+def certificate_hostname_matches(cert):
+    # ssl.match_hostname was removed in current Python. With no SNI we
+    # intentionally perform conservative DNS SAN validation ourselves:
+    # exact public host or a single leftmost one-label wildcard only.
+    san=cert.get("subjectAltName")
+    need(type(san) in (tuple,list) and 0<len(san)<=128,"TLS_PREFLIGHT_SAN_MISSING")
+    host=HOST.lower()
+    for pair in san:
+        if type(pair) not in (tuple,list) or len(pair)!=2 or pair[0]!="DNS":
+            continue
+        raw=pair[1]
+        if type(raw) is not str or not re.fullmatch(r"[A-Za-z0-9*.-]{1,253}",raw):
+            continue
+        name=raw.lower()
+        if name==host:return True
+        if name.startswith("*.") and name.count("*")==1:
+            suffix=name[2:]
+            if host.endswith("."+suffix) and host.count(".")==suffix.count(".")+1:
+                return True
+    raise Refused("TLS_PREFLIGHT_HOSTNAME")
+
 def checked_peer(tls):
     cert=tls.getpeercert()
     der=tls.getpeercert(binary_form=True)
     need(type(cert) is dict and bool(cert) and type(der) is bytes and len(der)>0,
          "TLS_PREFLIGHT_CERT_MISSING")
-    ssl.match_hostname(cert,HOST)
+    certificate_hostname_matches(cert)
     need(tls.version() in ("TLSv1.2","TLSv1.3"),"TLS_PREFLIGHT_VERSION")
     return {"trust_hostname_verified":True,"leaf_sha256":hashlib.sha256(der).hexdigest(),
             "protocol":tls.version(),"sni_sent":False}
