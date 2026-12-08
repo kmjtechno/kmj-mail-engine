@@ -3,6 +3,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 import subprocess
+import tempfile
 spec = importlib.util.spec_from_file_location("planner", Path(__file__).with_name("smart_ci_plan.py"))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
@@ -30,5 +31,41 @@ class Planner(unittest.TestCase):
         with patch.object(m,"git",side_effect=[b"b"*40+b"\n",b"",record()]) as g:
             self.assertEqual(m.plan("pull_request","a"*40,"b"*40),"fast-pr")
             self.assertEqual(g.call_args_list[1].args,("fetch","--no-tags","--depth=1","origin","a"*40))
+    def test_real_git_exact_diff_and_unknown_change(self):
+        # Use disposable repositories and actual Git objects, not only mocks
+        # of the raw format. No network, owner checkout or service access.
+        with tempfile.TemporaryDirectory(prefix="kmj-smart-ci-") as d:
+            root=Path(d)
+            source=root/"source"
+            work=root/"work"
+            source.mkdir()
+            def run(cwd,*args):
+                return subprocess.run(["git",*args],cwd=cwd,check=True,
+                    capture_output=True,timeout=30).stdout
+            def commit(cwd,message):
+                run(cwd,"add","--all")
+                run(cwd,"-c","user.name=KMJ Test","-c","user.email=ci@example.invalid",
+                    "-c","commit.gpgsign=false","commit","-m",message)
+                return run(cwd,"rev-parse","HEAD").decode().strip()
+            run(source,"init","-b","main")
+            (source/"kmj").mkdir()
+            script=source/"kmj"/"test_example.py"
+            script.write_text("VALUE = 1\n",encoding="utf-8")
+            lock=source/"Cargo.lock"
+            lock.write_text("# original\n",encoding="utf-8")
+            base=commit(source,"base")
+            script.write_text("VALUE = 2\n",encoding="utf-8")
+            head=commit(source,"python only")
+            run(root,"clone","--depth=1",source.as_uri(),str(work))
+            with patch.object(m,"git",side_effect=lambda *a:run(work,*a)):
+                self.assertEqual(m.plan("pull_request",base,head),"fast-pr")
+                self.assertEqual(m.plan("push",base,head),"full")
+                self.assertEqual(m.plan("pull_request",base,base),"full")
+            lock.write_text("# changed\n",encoding="utf-8")
+            mixed=commit(source,"mixed lockfile")
+            run(work,"fetch","--depth=1","origin",mixed)
+            run(work,"checkout","--detach",mixed)
+            with patch.object(m,"git",side_effect=lambda *a:run(work,*a)):
+                self.assertEqual(m.plan("pull_request",base,mixed),"full")
 if __name__=="__main__":
     unittest.main()
