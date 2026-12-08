@@ -104,23 +104,46 @@ def oversize_body(p,ctx,accounts,alive):
 
 def imap_witness(p,ctx,accounts,clean_id,rejected_ids,alive,deadline_seconds=60):
     import imaplib
+    # Stalwart may not index Message-ID HEADER SEARCH at the same point the
+    # message becomes visible via UID ALL. Trust neither a zero SEARCH hit nor
+    # an SMTP 250 by itself. Fetch bounded messages and prove the exact
+    # synthetic ID, headers and body, without exposing mailbox contents.
+    need(clean_id is None or re.fullmatch(r"<[0-9a-f]{32}@kmjtechno[.]com>",clean_id) is not None,
+         "NATIVE_SMTP_CLEAN_WITNESS_SCOPE")
+    need(all(re.fullmatch(r"<[0-9a-f]{32}@kmjtechno[.]com>",x) is not None for x in rejected_ids),
+         "NATIVE_SMTP_REJECTED_WITNESS_SCOPE")
+    observed_ids={}
     deadline=time.monotonic()+deadline_seconds
     while True:
         alive()
         with imaplib.IMAP4_SSL("127.0.0.1",p.PORTS["imap"],ssl_context=ctx,timeout=12) as c:
             need(c.login(RECIPIENT,accounts["qa-private"])[0]=="OK","NATIVE_SMTP_IMAP_LOGIN")
             need(c.select("INBOX",readonly=True)[0]=="OK","NATIVE_SMTP_IMAP_INBOX")
-            counts={}
-            for witness in (clean_id,*rejected_ids):
-                if witness is None:continue
-                typ,data=c.uid("SEARCH",None,"HEADER","Message-ID",'"'+witness+'"')
-                need(typ=="OK" and type(data) is list and len(data)==1 and type(data[0]) is bytes,
-                     "NATIVE_SMTP_IMAP_SEARCH")
-                counts[witness]=len(data[0].split())
-        need(all(counts[x]==0 for x in rejected_ids if x is not None),
+            # Reuse the original reviewed candidate's bounded IMAP UID/NOOP
+            # and RFC822.SIZE + BODY.PEEK[] readers (<=128, <=64KiB each).
+            uids=p.imap_ids(c)
+            for uid in uids:
+                if uid not in observed_ids:
+                    observed_ids[uid]=p.imap_message(c,uid)
+            visible=[observed_ids[uid] for uid in uids]
+        matched=[x for x in visible if clean_id is not None and str(x["Message-ID"])==clean_id]
+        need(not any(str(x["Message-ID"]) in rejected_ids for x in visible),
              "NATIVE_SMTP_REJECTED_MESSAGE_VISIBLE")
-        if clean_id is None or counts[clean_id]==1:return
-        need(counts[clean_id]==0 and time.monotonic()<deadline,"NATIVE_SMTP_CLEAN_MAILBOX_WITNESS")
+        need(len(matched)<=1,"NATIVE_SMTP_IMAP_DUPLICATE_WITNESS")
+        if clean_id is None:return
+        if matched:
+            msg=matched[0]
+            body=msg.get_body(preferencelist=("plain",))
+            nonce=clean_id[1:33]
+            need(str(msg["From"])==SENDER and str(msg["To"])==RECIPIENT
+                 and str(msg["Subject"])=="KMJ private scanner clean "+nonce
+                 and body is not None
+                 and body.get_content().strip()=="KMJ synthetic private scanner clean "+nonce,
+                 "NATIVE_SMTP_IMAP_CLEAN_CONTENT_DRIFT")
+            return
+        if time.monotonic()>=deadline:
+            raise Refused("NATIVE_SMTP_IMAP_INBOX_EMPTY_AFTER_ACCEPT" if not uids
+                          else "NATIVE_SMTP_IMAP_CLEAN_NOT_IN_INBOX")
         time.sleep(1)
 def jmap_witness(p,ctx,accounts,clean_id,rejected_ids,alive,deadline_seconds=60):
     session=p.jmap_http(ctx,RECIPIENT,accounts["qa-private"],"/jmap/session")
