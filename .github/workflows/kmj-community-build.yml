@@ -30,6 +30,16 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Classify exact changed paths and select build profile
+        id: smart-ci
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 -B kmj/smart_ci_plan.py --event "$EVENT_NAME" --base "$BASE_SHA" --head "$HEAD_SHA"
+      - name: Verify deterministic Smart CI planner
+        run: python3 -B -m unittest discover -s kmj -p test_smart_ci_plan.py -v
       - name: Prepare disposable build runner
         run: |
           sudo apt-get update
@@ -39,9 +49,21 @@ jobs:
           rustc -Vv
           cargo -V
       - name: Build and verify actual KMJ Community executable
+        env:
+          SMART_CI_PROFILE: ${{ steps.smart-ci.outputs.profile }}
         run: |
           test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
-          bash kmj/build-community.sh
+          case "$SMART_CI_PROFILE" in
+            fast-pr)
+              export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+              echo KMJ_BUILD_PROFILE=PR_FAST_NOT_RELEASE_ARTIFACT
+              ;;
+            full)
+              echo KMJ_BUILD_PROFILE=FULL_RELEASE_PROFILE
+              ;;
+            *) echo KMJ_BUILD_PROFILE=INVALID; exit 2 ;;
+          esac
+          time bash kmj/build-community.sh
           test "$(target/kmj-community/kmj-mail-engine --version)" = "KMJ Mail Engine 1.2.0"
           test "$(target/kmj-community/kmj-mail-engine --kmj-version)" = "KMJ Mail Engine 1.2.0"
           sha256sum target/kmj-community/kmj-mail-engine
