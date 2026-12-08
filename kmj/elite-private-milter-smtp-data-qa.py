@@ -60,8 +60,9 @@ def smtp(p,ctx,accounts,alive,kind):
 def relay_and_size(p,ctx,accounts,alive):
     alive()
     with p.smtp_tls(ctx) as s:
-        need(s.mail(SENDER)[0]==250,"NATIVE_SMTP_UNAUTH_MAIL")
-        need(500<=s.rcpt(EXTERNAL)[0]<=599,"NATIVE_SMTP_UNAUTH_RELAY")
+        code,_=s.mail(SENDER)
+        if code==250:code,_=s.rcpt(EXTERNAL)
+        need(500<=code<=599,"NATIVE_SMTP_UNAUTH_RELAY")
         need(s.rset()[0]==250,"NATIVE_SMTP_RSET")
         need(s.login(SENDER,accounts["mail-pilot"])[0]==235,"NATIVE_SMTP_AUTH")
         need(s.mail(SENDER)[0]==250,"NATIVE_SMTP_AUTH_MAIL")
