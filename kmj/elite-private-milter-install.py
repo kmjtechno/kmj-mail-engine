@@ -42,7 +42,7 @@ REGISTRY="elite-private-milter-registry-transaction.py"
 QA="elite-private-milter-smtp-data-qa.py"
 PINS={CONTRACT:"00ea946c14b3c11c31d96d344ca9460239affc1c",
       GUARD:"8b5ad920e13e3a873b97e085e0cf05297961c944",
-      REGISTRY:"d9b59de146fa113f6ffd05c3ea25eee6beadf520",
+      REGISTRY:"d8db24124620aa43bfc44b32560dcaf8898b98d2",
       QA:"c4815900929158f9e7304790067d00c97851a29f"}
 BRIDGE="elite-mail-clamav-loopback-bridge-install.py"
 class Refused(RuntimeError):pass
