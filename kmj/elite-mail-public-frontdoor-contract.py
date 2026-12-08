@@ -368,7 +368,7 @@ def nginx_jmap_location():
     return "\n".join([
         "# REVIEW-ONLY location. To be integrated with an existing HTTPS vhost",
         "# that has a public certificate for "+MAIL_HOST+".",
-        "# Nginx backend CA must be copied from candidate's public CA cert,",
+        "# Nginx backend CA is the candidate PRIVATE CA (public cert, never private key).",
         "# never a private key, to an owner-approved readable nginx path.",
         "location ^~ /jmap/ {",
         "    client_max_body_size 32m;",
@@ -386,6 +386,36 @@ def nginx_jmap_location():
         "}",
         "",
     ])
+def public_certificate_handoff_plan():
+    # Host-local, owner-signed future handoff only. The private candidate
+    # keeps its pinned internal CA on 38443 until separately authorized.
+    # Public mail listeners must get a publicly trusted certificate whose
+    # full chain and matched key are mounted into Stalwart's allowed scope.
+    # No certificate bytes or key material are part of this source plan.
+    cert_dir="/etc/kmj-mail-engine/production-candidate/public-tls"
+    cert={
+        "certificate":{"@type":"File","filePath":cert_dir+"/fullchain.pem"},
+        "privateKey":{"@type":"File","filePath":cert_dir+"/privkey.pem"},
+    }
+    return {
+        "scope":"OWNER_SIGNED_PUBLIC_CERT_HANDOFF_PROPOSAL_NOT_ACTIVE",
+        "hostname":MAIL_HOST,
+        "certificate_object":cert,
+        "default_selection_field":"SystemSettings.defaultCertificateId",
+        "default_selection_requires_created_certificate_id":True,
+        "source_is_existing_elite_letsencrypt_after_verified_owner_handoff":True,
+        "private_backend_tls_ca_unchanged":True,
+        "private_backend_ca_copy_public_only_for_nginx":True,
+        "require_effective_service_file_access_and_landlock_readback":True,
+        "require_pinned_cert_and_key_match":True,
+        "require_public_no_sni_and_sni_name_handshake":True,
+        "require_unambiguous_default_and_no_stale_private_cert_selection":True,
+        "require_cert_renewal_hook_and_reload_readback":True,
+        "require_independent_review_and_exact_owner_signature":True,
+        "public_cutover":False,
+        "host_mutation":False,
+    }
+
 def proof_requirements():
     return [
         "dedicated_registry_listeners_exact_readback",
@@ -443,6 +473,7 @@ def plan():
         "proposed_native_scanner_policy":scanner,
         "haproxy_example":cfg,
         "nginx_jmap_location_example":ng,
+        "public_certificate_handoff_proposal":public_certificate_handoff_plan(),
         "required_public_url":"https://"+MAIL_HOST,
         "proof_requirements":proof_requirements(),
         "status":"NO_DEPLOYMENT_PERMISSION",
