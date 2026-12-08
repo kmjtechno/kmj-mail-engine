@@ -25,8 +25,8 @@ import types
 from urllib.request import Request, urlopen
 
 REPO="kmjtechno/kmj-mail-engine"
-PR=68
-HEAD="f601148b44163a2f322d6ebb0132174efe307db4"
+PR=74
+HEAD="76b37e6d3a1ddf8c8db78f4c6a0b25be12401046"
 PREFLIGHT_PR=67
 PREFLIGHT_HEAD="bcc8a91cdd40526c90ed573d4d80313fcd5e8ce3"
 OLD="95ac716efb795469a75021ea03b126a73979588f"
@@ -36,10 +36,10 @@ KEY_HASH="187d0e53e2eac18d48c2e85df5225bb97a57bd114646a7809885222bc30d2382"
 ADMISSION=Path("/etc/kmj-mail-engine/production-candidate/native-milter-admission")
 INSTALL="elite-private-milter-install.py"
 PINS={
-    INSTALL:"3cf891ad1739adf964ad65b788fd94eff5f45072",
+    INSTALL:"9e10d77b8653e232eaf36ba6797b6b350fa77015",
     "elite-private-milter-durable-start.py":"8b5ad920e13e3a873b97e085e0cf05297961c944",
     "elite-private-milter-admission-contract.py":"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
-    "elite-private-milter-registry-transaction.py":"3bc3948fb6fa0084e11b809964ca2d0cf9020b2d",
+    "elite-private-milter-registry-transaction.py":"218e5ec2718d94099c38f02ee15db2de5f4a3bb7",
     "elite-private-milter-smtp-data-qa.py":"c4815900929158f9e7304790067d00c97851a29f",
     "elite-mail-native-instream-repair.py":"e837e5edca8744022a4706be179752c3c85814f3",
     "elite-mail-native-milter-shared-temp-repair.py":"3fe93d2e1734235079b6fc4d7f6636b2d3f54a04",
