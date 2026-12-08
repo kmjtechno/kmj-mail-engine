@@ -14,12 +14,14 @@ import stat
 import time
 import types
 
-PR=77
-OLD_HEAD="6db9833626b77f209b32e3fa2ddce06b157b2f98"
-OLD_INSTALL="baf2e54194151f9647aa04e3e990a031278fde8e"
-NEW_INSTALL="67c296b71d96bec62c78c6b81f87b46a411eee75"
-OLD_GUARD="8b5ad920e13e3a873b97e085e0cf05297961c944"
+PR=78
+OLD_HEAD="4fb8c4b3c4426f2a6b6e9a6a26403a631f68c2a0"
+OLD_INSTALL="67c296b71d96bec62c78c6b81f87b46a411eee75"
+NEW_INSTALL="3d3ab5029d5e07fe11bb94cdca542595bf72acb1"
+OLD_GUARD="acd30bfbf4cc88a12a5d5197bf50b6ec067f27d9"
 NEW_GUARD="acd30bfbf4cc88a12a5d5197bf50b6ec067f27d9"
+OLD_QA="c4815900929158f9e7304790067d00c97851a29f"
+NEW_QA="956d25907a60cbb982302f6555698d3b1610f279"
 HANDOFF="owner-private-milter-release-handoff.py"
 HANDOFF_PIN="478a283d076916d8e0d8dfdcae2ef133e71f7820"
 GUARD="elite-private-milter-durable-start.py"
@@ -47,21 +49,21 @@ def load(path,pin):
 def bind_review(h,root,head):
     h.need(re.fullmatch("[a-f0-9]{40}",head) is not None,"START_RELEASE_HEAD")
     h.reviewed_admission(PR,head)
-    h.reviewed_admission(76,OLD_HEAD)
+    h.reviewed_admission(77,OLD_HEAD)
     h.reviewed_admission(h.PREFLIGHT_PR,h.PREFLIGHT_HEAD)
     for n in (Path(__file__).name,HANDOFF):
         raw=h.read(root/n,(0o600,),262144)
         h.need(h.fetch("https://raw.githubusercontent.com/"+h.REPO+"/"+head+"/kmj/"+n,262144)==raw,
                "START_RELEASE_REVIEWED_SOURCE")
     h.PR=PR;h.HEAD=head
-    h.PINS=dict(h.PINS,**{h.INSTALL:NEW_INSTALL,GUARD:NEW_GUARD,REGISTRY:REGISTRY_PIN})
+    h.PINS=dict(h.PINS,**{h.INSTALL:NEW_INSTALL,GUARD:NEW_GUARD,REGISTRY:REGISTRY_PIN,"elite-private-milter-smtp-data-qa.py":NEW_QA})
     # Pin all fresh source bytes before touching previous transaction.
     for n,pin in h.PINS.items():
         ref=h.OLD if n.startswith("original-") else head
         raw=h.fetch("https://raw.githubusercontent.com/"+h.REPO+"/"+ref+"/kmj/"+n.removeprefix("original-"),262144)
         h.need(h.blob(raw)==pin,"START_RELEASE_FRESH_SOURCE_PIN")
 def old_stage(h):
-    oldpins=dict(h.PINS,**{h.INSTALL:OLD_INSTALL,GUARD:OLD_GUARD})
+    oldpins=dict(h.PINS,**{h.INSTALL:OLD_INSTALL,GUARD:OLD_GUARD,"elite-private-milter-smtp-data-qa.py":OLD_QA})
     import tempfile
     stage=Path(tempfile.mkdtemp(prefix="kmj-reviewed-start-rollback-",dir="/root"))
     for n,pin in oldpins.items():
