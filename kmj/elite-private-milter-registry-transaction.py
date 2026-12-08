@@ -27,6 +27,11 @@ def spec():
         "useTls":False,"allowInvalidCerts":False,"connectTimeout":5000,
         "commandTimeout":15000,"dataTimeout":60000,"maxResponseSize":65536}
 def size_patch():return {"maxMessageSize":{"else":str(20*1024*1024)}}
+def target_size_matches(observed):
+    # Actual native GET adds an empty match map to the signed 20 MiB expression.
+    # Never normalize a conditional expression or a different value/type.
+    target=size_patch()["maxMessageSize"]
+    return type(observed) is dict and observed in (target,dict(target,match={}))
 SINGLETON_ID="singleton"
 def effective_stage(call):
     # Native GET without ids enumerates persisted rows only. A missing row
@@ -115,7 +120,7 @@ def rollback(call,record,owned_id):
         need(reply.get("destroyed")==[owned_id],"MILTER_REGISTRY_DESTROY_ACK")
     current_size=read_stage(call,record)
     if current_size!=record["old_size"]:
-        need(current_size==size_patch()["maxMessageSize"],"MILTER_REGISTRY_ROLLBACK_SIZE_DRIFT")
+        need(target_size_matches(current_size),"MILTER_REGISTRY_ROLLBACK_SIZE_DRIFT")
         reply=call("MtaStageData","set",{"update":{record["stage_id"]:
                    {"maxMessageSize":record["old_size"]}}})
         no_errors(reply)
@@ -150,7 +155,7 @@ def activate(call,write_snapshot,write_owned_id):
              "MILTER_REGISTRY_UPDATE_ACK")
         current=all_filters(call)
         need(len(current)==1 and exact_filter(current[0])==owned_id and
-             read_stage(call,record)==size_patch()["maxMessageSize"],"MILTER_REGISTRY_FINAL_READBACK")
+             target_size_matches(read_stage(call,record)),"MILTER_REGISTRY_FINAL_READBACK")
         return {"registry_readback_verified":True,"milter_id":owned_id,
                 "native_smtp_data_verified":False,"public_cutover":False}
     except BaseException as original:
