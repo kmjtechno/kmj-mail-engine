@@ -15,6 +15,7 @@ import re
 import socket
 import ssl
 import sys
+import traceback
 
 HOST="mail.kmjtechno.com"
 INCUMBENT=("150.242.200.81",25)
@@ -129,10 +130,21 @@ def safe_peer(probe,ctx):
     except (OSError,ssl.SSLError,ssl.CertificateError,Refused,ValueError,
             socket.timeout):
         return {"trust_hostname_verified":False,"sni_sent":False}
+    except TypeError as error:
+        # Diagnose unexpected Python/OpenSSL socket API errors without
+        # printing exception text, peer certificates, addresses or secrets.
+        # Never promote an API failure into an approved TLS handoff.
+        frames=traceback.extract_tb(error.__traceback__)
+        source_lines=[f.lineno for f in frames if f.filename==__file__]
+        return {"trust_hostname_verified":False,"sni_sent":False,
+                "failure":"TLS_PREFLIGHT_TYPE_ERROR",
+                "source_line":source_lines[-1] if source_lines else 0}
 
 def main(argv):
     need(argv==["--preflight"],"TLS_PREFLIGHT_READ_ONLY_COMMAND")
-    ctx=context()
+    try:ctx=context()
+    except TypeError:
+        raise Refused("TLS_PREFLIGHT_CONTEXT_TYPE_ERROR") from None
     print(json.dumps(report(safe_peer(incumbent_starttls,ctx),
                             safe_peer(private_https,ctx)),sort_keys=True,flush=True))
 if __name__=="__main__":
