@@ -59,10 +59,11 @@ class HandoffTests(unittest.TestCase):
                 m.check_previous_names(top,altered_source)
     def test_service_health_requires_exact_active_response(self):
         import subprocess
-        for output,returncode,expected in ((b"active\\n",0,True),(b"inactive\\n",0,False),
-                                            (b"active\\ninactive\\n",0,False),
-                                            (b"active \\n",0,False),
-                                            (b"active\\n",1,False)):
+        nl=bytes([10])
+        for output,returncode,expected in ((b"active"+nl,0,True),(b"inactive"+nl,0,False),
+                                            (b"active"+nl+b"inactive"+nl,0,False),
+                                            (b"active "+nl,0,False),
+                                            (b"active"+nl,1,False)):
             with self.subTest(output=output,returncode=returncode):
                 p=subprocess.CompletedProcess([],returncode,stdout=output,stderr=b"")
                 with patch.object(m.subprocess,"run",return_value=p):
