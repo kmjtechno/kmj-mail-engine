@@ -65,8 +65,18 @@ class Contract(unittest.TestCase):
         self.assertTrue(p.report(a,b)["current_leaf_handoff_compatible"])
     def test_wrong_certificate_hostname_is_rejected(self):
         bad=FakeTLS(cert={"subjectAltName":(("DNS","other.invalid"),)})
-        with self.assertRaises(ssl.CertificateError):
+        with self.assertRaisesRegex(p.Refused,"TLS_PREFLIGHT_HOSTNAME"):
             p.checked_peer(bad)
+    def test_san_wildcard_is_one_label_only(self):
+        wild={"subjectAltName":(("DNS","*.kmjtechno.com"),)}
+        self.assertTrue(p.certificate_hostname_matches(wild))
+        for bad in ({"subjectAltName":(("DNS","*.com"),)},
+                    {"subject":((("commonName",p.HOST),),)},
+                    {"subjectAltName":(("DNS","other.kmjtechno.com"),)},
+                    {"subjectAltName":(("DNS","*mail.kmjtechno.com"),)}):
+            with self.subTest(cert=bad):
+                with self.assertRaises(p.Refused):
+                    p.certificate_hostname_matches(bad)
     def test_unsupported_tls_protocol_is_rejected(self):
         with self.assertRaisesRegex(p.Refused,"TLS_PREFLIGHT_VERSION"):
             p.checked_peer(FakeTLS(protocol="TLSv1.1"))
