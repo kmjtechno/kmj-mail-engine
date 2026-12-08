@@ -1,0 +1,50 @@
+"""Local owner handoff contract tests; no key, network or root mutation."""
+import importlib.util
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+def load(name):
+    spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
+    m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
+m=load("owner-private-milter-release-handoff")
+class HandoffTests(unittest.TestCase):
+    def reviews(self):
+        pr={"merged":True,"head":{"sha":m.HEAD},"base":{"ref":"main"},
+            "merge_commit_sha":"a"*40,"user":{"login":"author"}}
+        reviews=[{"state":"APPROVED","commit_id":m.HEAD,
+                  "user":{"login":m.REVIEWER},"id":1}]
+        return pr,reviews
+    def test_exact_independent_approval(self):
+        pr,rev=self.reviews()
+        self.assertEqual(m.verify_review(pr,rev),1)
+        for bad in (dict(pr,merged=False),dict(pr,head={"sha":"b"*40}),
+                    dict(pr,user={"login":m.REVIEWER}),dict(pr,base={"ref":"other"})):
+            with self.assertRaises(m.Refused):m.verify_review(bad,rev)
+        for bad in ([],[dict(rev[0],commit_id="b"*40)],
+                    rev+[{"state":"CHANGES_REQUESTED","id":2}]):
+            with self.assertRaises(m.Refused):m.verify_review(pr,bad)
+    def checks(self):
+        rows=[{"name":n,"head_sha":m.HEAD,"status":"completed","conclusion":"success",
+               "app":{"slug":"github-actions"}} for n in sorted(m.REQUIRED)]
+        rows.append({"name":"Trivy","head_sha":m.HEAD,"status":"completed",
+                     "conclusion":"success","app":{"slug":"github-advanced-security"}})
+        return {"check_runs":rows,"total_count":len(rows)}
+    def test_every_exact_check_must_pass(self):
+        doc=self.checks()
+        self.assertEqual(set(m.verify_checks(doc)),m.REQUIRED|{"Trivy"})
+        for changes in ({"status":"in_progress"},{"head_sha":"b"*40},
+                        {"conclusion":"failure"},{"app":{"slug":"unknown"}}):
+            x=self.checks();x["check_runs"][0].update(changes)
+            with self.assertRaises(m.Refused):m.verify_checks(x)
+        x=self.checks();x["check_runs"].pop()
+        with self.assertRaises(m.Refused):m.verify_checks(x)
+    def test_source_package_cannot_accept_public_or_foreign_file(self):
+        self.assertEqual(len(m.PINS),13)
+        self.assertIn(m.INSTALL,m.PINS)
+        self.assertTrue(all("/" not in k and k.endswith(".py") for k in m.PINS))
+        self.assertTrue(all(len(v)==40 and all(c in "0123456789abcdef" for c in v) for v in m.PINS.values()))
+    def test_key_must_match_historical_public_material(self):
+        with patch.object(m.os,"lseek"),patch.object(m,"openssl",return_value=b"wrong"):
+            with self.assertRaisesRegex(m.Refused,"OWNER_KEY_MISMATCH"):
+                m.matching_key(3,b"expected")
+if __name__=="__main__":unittest.main()
