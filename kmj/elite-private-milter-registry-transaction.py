@@ -61,8 +61,15 @@ def all_filters(call):
 def exact_filter(row):
     need(type(row) is dict and set(row)=={"id",*spec()},"MILTER_REGISTRY_FIELDS")
     oid(row["id"])
-    need(all(type(row[k]) is type(v) and row[k]==v for k,v in spec().items()),
-         "MILTER_REGISTRY_FILTER_DRIFT")
+    # Actual Elite native JMAP GET canonicalizes an unconditional expression
+    # by adding an empty match object. Only this exact extra field is allowed.
+    # Keep the signed create contract unchanged and reject any nonempty match,
+    # extra field, changed type, or changed value.
+    for k,v in spec().items():
+        observed=row[k]
+        if k=="enable" and type(observed) is dict and observed=={"match":{},"else":"true"}:
+            observed={"else":"true"}
+        need(type(observed) is type(v) and observed==v,"MILTER_REGISTRY_FILTER_DRIFT")
     return row["id"]
 def valid_record(record):
     need(type(record) is dict and set(record)=={"schema","stage_id","old_size","milters","public_cutover"}

@@ -44,6 +44,27 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(ids,["m1"]);self.assertEqual(f.stage,r.size_patch()["maxMessageSize"])
         self.assertTrue(r.rollback(f,back[0],ids[0])["registry_rollback_verified"])
         self.assertEqual(f.stage,{"else":"40000000"});self.assertEqual(f.filters,[])
+    def test_native_empty_match_normalization_activation_and_rollback(self):
+        f=FakeRegistry();back=[];ids=[]
+        def native(k,o,a):
+            result=f(k,o,a)
+            if k=="MtaMilter" and o=="get":
+                for row in result["list"]:
+                    row["enable"]={"match":{},"else":"true"}
+            return result
+        self.assertTrue(r.activate(native,back.append,ids.append)["registry_readback_verified"])
+        self.assertTrue(r.rollback(native,back[0],ids[0])["registry_rollback_verified"])
+        self.assertEqual(f.filters,[])
+    def test_enable_normalization_refuses_every_other_drift(self):
+        for value in ({"match":{"0":{"if":"true","then":"false"}},"else":"true"},
+                      {"match":[],"else":"true"},{"match":{},"else":True},
+                      {"match":{},"else":"false"},{"match":{},"else":"true","extra":1}):
+            with self.subTest(value=value):
+                f=FakeRegistry();rec=r.snapshot(f)
+                f.filters=[dict(r.spec(),id="m1",enable=value)]
+                with self.assertRaisesRegex(r.Refused,"FILTER_DRIFT"):
+                    r.rollback(f,rec,"m1")
+                self.assertEqual(len(f.filters),1)
     def test_default_singleton_is_resolved_from_native_peer(self):
         f=FakeRegistry();back=[];ids=[];calls=[]
         def native(k,o,a):
