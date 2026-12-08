@@ -182,7 +182,7 @@ def main(argv):
             UnicodeError):
         native={"trust_hostname_verified":False,"sni_sent":False,
                 "failure":"TLS_PREFLIGHT_PRIVATE_CA_UNTRUSTED"}
-    print(json.dumps(report(incumbent,native),sort_keys=True,flush=True))
+    print(json.dumps(report(incumbent,native),sort_keys=True),flush=True)
 if __name__=="__main__":
     try:main(sys.argv[1:])
     except Exception as e:
