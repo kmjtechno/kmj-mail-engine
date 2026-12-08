@@ -173,7 +173,7 @@ def unit_active(name):
     result=subprocess.run(["/usr/bin/systemctl","is-active",name],
         env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,timeout=15)
-    return result.returncode==0 and result.stdout==b"active\\n"
+    return result.returncode==0 and result.stdout.strip()==b"active"
 def archive_previous_for_fresh_signed_request():
     # Exact reviewed rollback-only shape. Never delete, overwrite, renew or
     # reuse a former signature; keep the ENTIRE transaction in its parent.
