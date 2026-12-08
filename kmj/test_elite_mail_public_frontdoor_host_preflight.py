@@ -1,0 +1,72 @@
+"""Offline public-frontdoor inventory tests. No real mail/host calls."""
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+def load(name):
+    spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
+    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
+m=load("elite-mail-public-frontdoor-host-preflight")
+
+class PublicPreflightTests(unittest.TestCase):
+    def test_unit_identity_handles_socket_and_missing_haproxy(self):
+        base="LoadState=loaded\nActiveState=active\nSubState=listening\n"
+        self.assertEqual(m.parse_unit(base,"kmj-mail-clamav-bridge.socket")["MainPID"],"0")
+        missing="LoadState=not-found\nActiveState=inactive\nSubState=dead\n"
+        self.assertEqual(m.parse_unit(missing,"haproxy.service")["MainPID"],"0")
+        with self.assertRaises(m.Refused):
+            m.parse_unit(base,"postfix.service")
+        with self.assertRaises(m.Refused):
+            m.parse_unit(base+"LoadState=loaded\n","kmj-mail-clamav-bridge.socket")
+    def test_incumbent_pid_never_guesses(self):
+        state=lambda pid:{"LoadState":"loaded","ActiveState":"active","MainPID":str(pid)}
+        self.assertEqual(m.incumbent_pid({"postfix.service":state(0),"postfix@-.service":state(42)}),42)
+        self.assertEqual(m.incumbent_pid({"postfix.service":state(41),"postfix@-.service":state(42)}),0)
+    def test_listener_inventory_detects_extra_or_occupied_backends(self):
+        lines=['LISTEN 0 128 127.0.0.1:%d 0.0.0.0:* users:(("mail",pid=123,fd=4))'%p for p in m.PRIVATE]
+        lines+=['LISTEN 0 100 0.0.0.0:25 0.0.0.0:* users:(("master",pid=42,fd=8))']
+        rows=m.listeners("\n".join(lines))
+        r=m.listener_report(rows,123,42)
+        self.assertTrue(r["private_candidate_listeners_exact"])
+        self.assertTrue(r["public_port25_postfix_pid_verified"])
+        self.assertEqual(r["occupied_proxy_backend_ports"],[])
+        r=m.listener_report(rows+(("127.0.0.1",3528,frozenset({123})),),123,42)
+        self.assertFalse(r["private_candidate_listeners_exact"])
+        self.assertEqual(r["occupied_proxy_backend_ports"],[3528])
+        self.assertFalse(m.listener_report(rows,123,0)["public_port25_postfix_pid_verified"])
+    def test_dns_requires_exact_a_and_actual_positive_ip4(self):
+        r=m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+            '"v=spf1 ip4:' + m.IP + ' " "-all"\n','"v=DMARC1; p=reject"\n')
+        self.assertTrue(all(r[k] for k in ("mail_a_exact","mx_only_native_hostname",
+            "ptr_matches_mail_hostname","spf_explicit_elite_ip","dmarc_record_present")))
+        self.assertFalse(r["external_delivery_verified"])
+        r=m.dns_report(m.IP+"\n192.0.2.1\n","10 "+m.HOST+".\n20 other.example.\n",
+             "other.example.\n",'"v=spf1 -ip4:'+m.IP+' -all"\n',"")
+        self.assertFalse(any(r.values()))
+    def test_queue_reports_counts_not_mail_addresses(self):
+        raw=json.dumps({"queue_id":"TEST123","sender":"sender@example.test",
+                        "recipients":[{"address":"recipient@example.test"}]})
+        r=m.queue_counts(raw)
+        self.assertEqual(r,{"messages":1,"recipients":1,"empty":False,"retry_window_reconciled":False})
+        self.assertTrue(m.queue_counts("")["empty"])
+        self.assertFalse(m.queue_counts("")["retry_window_reconciled"])
+    def test_private_receipt_not_equivalent_to_public_readiness(self):
+        smtp={k:True for k in ("clean_mailbox_witness","rejected_mail_absent","jmap_clean_witness",
+            "jmap_rejected_mail_absent","actual_oversize_body_verified","oversize_declared_size_denied",
+            "unauthenticated_relay_denied","authenticated_relay_denied","unknown_recipient_denied",
+            "outage_verified")}
+        smtp.update(clean_data_code=250,eicar_data_code=550,oversize_data_code=552,public_cutover=False)
+        doc={"scope":"ACTUAL_PRIVATE_NATIVE_MILTER_START_AND_SMTP","candidate_pid":123,
+             "durable_signed_restart_verified":True,"registry_readback_verified":True,
+             "fresh_backup_restore_verified":True,"smtp":smtp,"public_cutover":False,
+             "scanner_outage":{"outage_data_code":451,"deferred_message_not_delivered":True,
+                "post_outage_clean_data_code":250,"post_outage_mailbox_verified":True,
+                "public_cutover":False}}
+        self.assertTrue(m.valid_private_receipt(doc,123))
+        self.assertFalse(m.valid_private_receipt(doc,124))
+        self.assertFalse(m.valid_private_receipt(dict(doc,public_cutover=True),123))
+        self.assertFalse(m.valid_private_receipt(dict(doc,smtp=dict(smtp,eicar_data_code=250)),123))
+        self.assertFalse(m.valid_private_receipt(dict(doc,smtp=dict(smtp,actual_oversize_body_verified=False)),123))
+        self.assertFalse(m.valid_private_receipt(dict(doc,scanner_outage=dict(doc["scanner_outage"],
+            outage_data_code=250)),123))
+if __name__=="__main__":unittest.main()
