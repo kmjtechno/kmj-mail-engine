@@ -6,7 +6,8 @@ on:
       - 'kmj/elite-private-*.py'
       - 'kmj/elite-private-*.service.example'
       - 'kmj/test_elite_private*.py'
-      - 'kmj/test_owner_private_milter_release_handoff.py'
+      - 'kmj/test_owner_private_milter*.py'
+      - 'kmj/owner-private-milter-start-release.py'
       - '.github/workflows/kmj-elite-private-staging-runtime.yml'
   workflow_dispatch:
 
@@ -28,8 +29,8 @@ jobs:
         run: |
           python3 -B -m unittest discover -s kmj -p 'test_elite_private*.py' -v
       - name: Reviewed private Milter owner handoff and rollback recovery tests
-        run: python3 -B -m unittest discover -s kmj -p test_owner_private_milter_release_handoff.py -v
+        run: python3 -B -m unittest discover -s kmj -p 'test_owner_private_milter*.py' -v
       - name: Compile private runtime source only
         run: |
-          python3 -B -m py_compile kmj/elite-private-*.py
+          python3 -B -m py_compile kmj/elite-private-*.py kmj/owner-private-milter-start-release.py
           echo 'KMJ_PRIVATE_STAGING_RUNTIME=OFFLINE_TESTS_ONLY_NOT_DEPLOYED'
