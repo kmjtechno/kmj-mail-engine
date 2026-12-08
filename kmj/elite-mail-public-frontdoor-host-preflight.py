@@ -33,7 +33,7 @@ BINARY="dba2b19755befab74ac06ff40c9930f1bde2b30bc3a2e4f0958c45cab8c82b33"
 PUBLIC=(25,465,587,993)
 PRIVATE=(3527,3993,38443)
 PROXY=(3528,3529,3530,3994)
-UNITS=(CANDIDATE,RECOVERY,"postfix.service","opendkim.service","nginx.service",
+UNITS=(CANDIDATE,RECOVERY,"postfix.service","postfix@-.service","opendkim.service","nginx.service",
        "haproxy.service","kmj-mail-native-clamd.service","kmj-mail-native-milter.service",
        "kmj-mail-clamav-bridge.socket","kmj-mail-clamav-bridge-fence.service")
 TOOLS={"haproxy":"/usr/sbin/haproxy","nginx":"/usr/sbin/nginx",
@@ -55,18 +55,36 @@ def installed(path):
         st=os.stat(path)
         return stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022 and os.access(path,os.X_OK)
     except OSError:return False
-def unit(name):
-    need(name in UNITS,"PREFLIGHT_UNIT_SCOPE")
-    raw=run(["/usr/bin/systemctl","show","--all","--no-pager",
-             "--property="+",".join(FIELDS),"--",name])
+def parse_unit(raw,name):
+    fields=FIELDS if name.endswith(".service") else FIELDS[:-1]
     result={}
     for line in raw.splitlines():
         k,sep,v=line.partition("=")
-        need(sep and k in FIELDS and k not in result,"PREFLIGHT_UNIT_FIELDS")
+        need(sep and k in fields and k not in result,"PREFLIGHT_UNIT_FIELDS")
         result[k]=v
-    need(set(result)==set(FIELDS) and re.fullmatch("[0-9]{1,10}",result["MainPID"]),
-         "PREFLIGHT_UNIT_IDENTITY")
+    need(set(FIELDS[:-1])<=set(result),"PREFLIGHT_UNIT_IDENTITY")
+    if name.endswith(".service") and result["LoadState"]=="loaded":
+        need("MainPID" in result and re.fullmatch("[0-9]{1,10}",result["MainPID"]),
+             "PREFLIGHT_UNIT_PID")
+    elif "MainPID" in result:
+        need(re.fullmatch("[0-9]{1,10}",result["MainPID"]),"PREFLIGHT_UNIT_PID")
+    else:result["MainPID"]="0"
     return result
+def unit(name):
+    need(name in UNITS,"PREFLIGHT_UNIT_SCOPE")
+    fields=FIELDS if name.endswith(".service") else FIELDS[:-1]
+    proc=subprocess.run(["/usr/bin/systemctl","show","--all","--no-pager",
+             "--property="+",".join(fields),"--",name],stdin=subprocess.DEVNULL,
+             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=12,env=ENV,check=False)
+    need(len(proc.stdout)<=8192,"PREFLIGHT_UNIT_BOUND")
+    result=parse_unit(proc.stdout.decode("utf-8","strict"),name)
+    need(proc.returncode==0 or result["LoadState"]=="not-found","PREFLIGHT_UNIT_QUERY")
+    return result
+def incumbent_pid(states):
+    candidates={int(states[name]["MainPID"]) for name in ("postfix.service","postfix@-.service")
+        if states[name]["LoadState"]=="loaded" and states[name]["ActiveState"]=="active"
+        and int(states[name]["MainPID"])>1}
+    return next(iter(candidates)) if len(candidates)==1 else 0
 def listeners(raw):
     rows=[]
     for line in raw.splitlines():
@@ -208,7 +226,7 @@ def collect():
     states={n:unit(n) for n in UNITS}
     pid=int(states[CANDIDATE]["MainPID"])
     observed=listener_report(listeners(run([TOOLS["ss"],"-H","-ltnp"])),pid,
-                             int(states["postfix.service"]["MainPID"]))
+                             incumbent_pid(states))
     report={"scope":"READ_ONLY_PUBLIC_FRONTDOOR_HOST_INVENTORY",
         "candidate_binary_verified":candidate_identity(pid),"tools_present":tools,
         "units":{n:{"active":s["ActiveState"],"loaded":s["LoadState"]} for n,s in states.items()},
@@ -217,9 +235,11 @@ def collect():
         "public_cutover":False,"production_ready":False,"host_mutation":False}
     if tools["ip"]:report["public_ip_local"]=local_ip(run([TOOLS["ip"],"-j","-4","addr","show"]))
     if tools["dig"]:
-        def dig(name,kind):return run([TOOLS["dig"],"+time=3","+tries=1","+short",name,kind])
-        ptr=run([TOOLS["dig"],"+time=3","+tries=1","+short","-x",IP])
-        report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"))
+        try:
+            def dig(name,kind):return run([TOOLS["dig"],"+time=3","+tries=1","+short",name,kind])
+            ptr=run([TOOLS["dig"],"+time=3","+tries=1","+short","-x",IP])
+            report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"))
+        except (OSError,ValueError,Refused,subprocess.SubprocessError):report["dns_query_failed"]=True
     if tools["postqueue"]:
         report["queue"]=queue_counts(run([TOOLS["postqueue"],"-j"]))
     try:
@@ -236,7 +256,7 @@ def collect():
                                       "native_certificate_handoff_verified":False}
     need({n:unit(n) for n in UNITS}==states,"PREFLIGHT_UNIT_DRIFT")
     need(listener_report(listeners(run([TOOLS["ss"],"-H","-ltnp"])),pid,
-         int(states["postfix.service"]["MainPID"]))==observed,"PREFLIGHT_LISTENER_DRIFT")
+         incumbent_pid(states))==observed,"PREFLIGHT_LISTENER_DRIFT")
     report["mandatory_remaining"]=[
         "signed_public_bind_and_native_dns_smtp_egress_policy",
         "dedicated_proxy_listener_registry_and_uid_fence",
