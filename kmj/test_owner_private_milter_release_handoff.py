@@ -159,7 +159,7 @@ class HandoffTests(unittest.TestCase):
             self.assertNotEqual(old,m.PINS[name])
         self.assertEqual(m.PRIOR_PIN_OVERRIDES["elite-private-milter-admission-contract.py"],
             "00ea946c14b3c11c31d96d344ca9460239affc1c")
-        self.assertEqual(m.PINS[m.INSTALL],"3cf891ad1739adf964ad65b788fd94eff5f45072")
+        self.assertEqual(m.PINS[m.INSTALL],"9e10d77b8653e232eaf36ba6797b6b350fa77015")
     def test_key_must_match_historical_public_material(self):
         with patch.object(m.os,"lseek"),patch.object(m,"openssl",return_value=b"wrong"):
             with self.assertRaisesRegex(m.Refused,"OWNER_KEY_MISMATCH"):
