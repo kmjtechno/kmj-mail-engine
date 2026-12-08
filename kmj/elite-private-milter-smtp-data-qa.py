@@ -102,6 +102,31 @@ def imap_witness(p,ctx,accounts,clean_id,rejected_ids,alive,deadline_seconds=60)
         if clean_id is None or counts[clean_id]==1:return
         need(counts[clean_id]==0 and time.monotonic()<deadline,"NATIVE_SMTP_CLEAN_MAILBOX_WITNESS")
         time.sleep(1)
+def jmap_witness(p,ctx,accounts,clean_id,rejected_ids,alive,deadline_seconds=60):
+    session=p.jmap_http(ctx,RECIPIENT,accounts["qa-private"],"/jmap/session")
+    aid=session.get("primaryAccounts",{}).get(p.MAIL)
+    own=session.get("accounts",{})
+    need(type(aid) is str and p.ID_RE.fullmatch(aid) and type(own) is dict
+         and set(own)=={aid} and own[aid].get("isPersonal") is True,
+         "NATIVE_SMTP_JMAP_ACCOUNT")
+    clean=clean_id.strip("<>") if clean_id is not None else None
+    rejected={x.strip("<>") for x in rejected_ids if x is not None}
+    deadline=time.monotonic()+deadline_seconds
+    while True:
+        alive()
+        rows=p.jmap_messages(ctx,RECIPIENT,accounts["qa-private"],aid)
+        need(all(x.get("messageId") is None or
+                 (type(x["messageId"]) is list and all(type(i) is str for i in x["messageId"]))
+                 for x in rows),"NATIVE_SMTP_JMAP_MESSAGE_ID")
+        need(not any(rejected.intersection(x.get("messageId") or []) for x in rows),
+             "NATIVE_SMTP_REJECTED_JMAP_VISIBLE")
+        if clean is None:return
+        found=[x for x in rows if clean in (x.get("messageId") or [])]
+        need(len(found)<=1,"NATIVE_SMTP_JMAP_DUPLICATE")
+        if found:return
+        need(time.monotonic()<deadline,"NATIVE_SMTP_JMAP_CLEAN_WITNESS")
+        time.sleep(1)
+
 def normal(p,accounts,alive):
     ctx=ssl.create_default_context(cafile=str(p.CA))
     ctx.minimum_version=ssl.TLSVersion.TLSv1_2
@@ -109,7 +134,8 @@ def normal(p,accounts,alive):
     clean,ok=smtp(p,ctx,accounts,alive,"clean")
     infected,reject=smtp(p,ctx,accounts,alive,"eicar")
     imap_witness(p,ctx,accounts,clean,[infected],alive)
-    return dict(r,scope="ACTUAL_PRIVATE_SMTP_DATA_ONLY",
+    jmap_witness(p,ctx,accounts,clean,[infected],alive)
+    return dict(r,jmap_clean_witness=True,jmap_rejected_mail_absent=True,scope="ACTUAL_PRIVATE_SMTP_DATA_ONLY",
         clean_data_code=ok,eicar_data_code=reject,clean_mailbox_witness=True,
         rejected_mail_absent=True,outage_verified=False,public_cutover=False)
 def outage(p,accounts,alive):
@@ -117,6 +143,7 @@ def outage(p,accounts,alive):
     ctx.minimum_version=ssl.TLSVersion.TLSv1_2
     witness,code=smtp(p,ctx,accounts,alive,"outage")
     imap_witness(p,ctx,accounts,None,[witness],alive)
+    jmap_witness(p,ctx,accounts,None,[witness],alive)
     return {"scope":"ACTUAL_PRIVATE_SMTP_SCANNER_OUTAGE_ONLY",
             "outage_data_code":code,"deferred_message_not_delivered":True,
             "public_cutover":False}
