@@ -86,6 +86,12 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(args[0],["/usr/bin/python3","-I","-B",
                 "/root/test-approved-stage/elite-private-milter-admission-contract.py","--preflight"])
             self.assertEqual(kwargs["stdin"],subprocess.DEVNULL)
+    def test_prearchive_timeout_refuses_without_archive(self):
+        import subprocess
+        from pathlib import Path
+        with patch.object(m.subprocess,"run",side_effect=subprocess.TimeoutExpired(["python3"],120)):
+            with self.assertRaisesRegex(m.Refused,"HANDOFF_PREARCHIVE_PREFLIGHT_TIMEOUT"):
+                m.prearchive_preflight(Path("/root/test-approved-stage"))
     def test_archive_occurs_only_after_prearchive_preflight(self):
         # Run the handoff with mocked owner receipt/key, no real root/key/network,
         # and a failed local read-only contract. Prior evidence MUST remain.
