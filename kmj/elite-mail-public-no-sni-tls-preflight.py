@@ -11,15 +11,19 @@ a cutover.
 import hashlib
 import io
 import json
+import os
+from pathlib import Path
 import re
 import socket
 import ssl
+import stat
 import sys
 import traceback
 
 HOST="mail.kmjtechno.com"
 INCUMBENT=("150.242.200.81",25)
 PRIVATE=("127.0.0.1",38443)
+PRIVATE_CA=Path("/etc/kmj-mail-engine/production-candidate/tls/ca.pem")
 EHLO=b"EHLO kmj-readonly-preflight.invalid\r\n"
 MAX_LINES=32
 MAX_LINE_BYTES=1024
@@ -50,6 +54,29 @@ def context():
     ctx.check_hostname=False
     need(ctx.verify_mode==ssl.CERT_REQUIRED,"TLS_PREFLIGHT_TRUST_POLICY")
     ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+    return ctx
+
+def private_context():
+    # The privately bound candidate deliberately has its own CA. Never
+    # install it in the system trust store or confuse it with a public cert.
+    # A pinned, read-only host path is the only allowed private trust anchor.
+    for parent in reversed(PRIVATE_CA.parents):
+        s=parent.lstat()
+        need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,
+             "TLS_PREFLIGHT_PRIVATE_CA_PARENT")
+    fd=os.open(PRIVATE_CA,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as f:
+        s=os.fstat(f.fileno())
+        need(stat.S_ISREG(s.st_mode) and s.st_uid==s.st_gid==0
+             and s.st_nlink==1 and stat.S_IMODE(s.st_mode)==0o600
+             and 0<s.st_size<=16384,"TLS_PREFLIGHT_PRIVATE_CA_INODE")
+        raw=f.read(16385)
+    need(len(raw)==s.st_size and raw.startswith(b"-----BEGIN CERTIFICATE-----"),
+         "TLS_PREFLIGHT_PRIVATE_CA_BYTES")
+    ctx=ssl.create_default_context(cadata=raw.decode("ascii"))
+    ctx.check_hostname=False
+    ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+    need(ctx.verify_mode==ssl.CERT_REQUIRED,"TLS_PREFLIGHT_PRIVATE_TRUST_POLICY")
     return ctx
 
 def certificate_hostname_matches(cert):
@@ -119,6 +146,8 @@ def report(incumbent,native):
         incumbent["leaf_sha256"]==native.get("leaf_sha256"))
     return {"scope":"READ_ONLY_ELITE_NO_SNI_TLS_PREFLIGHT",
         "incumbent_smtp":incumbent,"private_native_https":native,
+        "private_backend_ca_verified":native.get("trust_hostname_verified") is True,
+        "public_native_default_certificate_verified":False,
         "current_leaf_handoff_compatible":bool(compatible),
         "no_sni_qualified_for_current_leaf":bool(compatible),
         "certificate_renewal_handoff_verified":False,
@@ -145,8 +174,15 @@ def main(argv):
     try:ctx=context()
     except TypeError:
         raise Refused("TLS_PREFLIGHT_CONTEXT_TYPE_ERROR") from None
-    print(json.dumps(report(safe_peer(incumbent_starttls,ctx),
-                            safe_peer(private_https,ctx)),sort_keys=True,flush=True))
+    incumbent=safe_peer(incumbent_starttls,ctx)
+    try:
+        private_ctx=private_context()
+        native=safe_peer(private_https,private_ctx)
+    except (OSError,ssl.SSLError,ssl.CertificateError,Refused,ValueError,TypeError,
+            UnicodeError):
+        native={"trust_hostname_verified":False,"sni_sent":False,
+                "failure":"TLS_PREFLIGHT_PRIVATE_CA_UNTRUSTED"}
+    print(json.dumps(report(incumbent,native),sort_keys=True,flush=True))
 if __name__=="__main__":
     try:main(sys.argv[1:])
     except Exception as e:
