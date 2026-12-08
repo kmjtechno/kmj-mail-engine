@@ -24,8 +24,10 @@ import time
 from urllib.request import Request, urlopen
 
 REPO="kmjtechno/kmj-mail-engine"
-PR=64
-HEAD="a53fa21849b99ff141d9d5802e98d32ac674e2d5"
+PR=68
+HEAD="f601148b44163a2f322d6ebb0132174efe307db4"
+PREFLIGHT_PR=67
+PREFLIGHT_HEAD="bcc8a91cdd40526c90ed573d4d80313fcd5e8ce3"
 OLD="95ac716efb795469a75021ea03b126a73979588f"
 REVIEWER="nskmedia"
 KEY=Path("/etc/kmj-mail-engine/staging/owner-ed25519.pub")
@@ -33,10 +35,10 @@ KEY_HASH="187d0e53e2eac18d48c2e85df5225bb97a57bd114646a7809885222bc30d2382"
 ADMISSION=Path("/etc/kmj-mail-engine/production-candidate/native-milter-admission")
 INSTALL="elite-private-milter-install.py"
 PINS={
-    INSTALL:"586d323bc6e9539a5ed9dad2451c82c09241b821",
+    INSTALL:"3cf891ad1739adf964ad65b788fd94eff5f45072",
     "elite-private-milter-durable-start.py":"8b5ad920e13e3a873b97e085e0cf05297961c944",
-    "elite-private-milter-admission-contract.py":"00ea946c14b3c11c31d96d344ca9460239affc1c",
-    "elite-private-milter-registry-transaction.py":"d8db24124620aa43bfc44b32560dcaf8898b98d2",
+    "elite-private-milter-admission-contract.py":"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
+    "elite-private-milter-registry-transaction.py":"3bc3948fb6fa0084e11b809964ca2d0cf9020b2d",
     "elite-private-milter-smtp-data-qa.py":"c4815900929158f9e7304790067d00c97851a29f",
     "elite-mail-native-instream-repair.py":"e837e5edca8744022a4706be179752c3c85814f3",
     "elite-mail-native-milter-shared-temp-repair.py":"3fe93d2e1734235079b6fc4d7f6636b2d3f54a04",
@@ -71,14 +73,14 @@ def fetch(url,bound):
     need(0<len(raw)<=bound,"HANDOFF_DOWNLOAD_BOUND")
     return raw
 def api(path):return strict(fetch("https://api.github.com/repos/"+REPO+path,2*1024*1024))
-def verify_checks(doc):
+def verify_checks(doc,head=HEAD):
     rows=doc.get("check_runs")
     need(type(rows) is list and type(doc.get("total_count")) is int and
          doc["total_count"]==len(rows) and 0<len(rows)<100,"HANDOFF_CHECKS_INCOMPLETE")
     found={}
     for row in rows:
         name=row.get("name");provider=row.get("app",{}).get("slug")
-        need(type(name) is str and name not in found and row.get("head_sha")==HEAD and
+        need(type(name) is str and name not in found and row.get("head_sha")==head and
              row.get("status")=="completed" and row.get("conclusion")=="success" and
              (provider=="github-actions" or (name=="Trivy" and provider=="github-advanced-security")),
              "HANDOFF_EXACT_CI_REQUIRED")
@@ -86,8 +88,8 @@ def verify_checks(doc):
     need(REQUIRED<=set(found) and all(found[x]=="github-actions" for x in REQUIRED)
          and found.get("Trivy")=="github-advanced-security","HANDOFF_REQUIRED_CHECKS")
     return found
-def verify_review(pr,reviews):
-    need(pr.get("merged") is True and pr.get("head",{}).get("sha")==HEAD and
+def verify_review(pr,reviews,head=HEAD):
+    need(pr.get("merged") is True and pr.get("head",{}).get("sha")==head and
          pr.get("base",{}).get("ref")=="main" and
          re.fullmatch("[a-f0-9]{40}",pr.get("merge_commit_sha") or ""),
          "HANDOFF_EXACT_MERGED_PR_REQUIRED")
@@ -95,21 +97,26 @@ def verify_review(pr,reviews):
     need(type(author) is str and author!=REVIEWER and type(reviews) is list and
          0<len(reviews)<100,"HANDOFF_INDEPENDENT_REVIEW")
     approved=[r["id"] for r in reviews if r.get("state")=="APPROVED" and
-        r.get("commit_id")==HEAD and r.get("user",{}).get("login")==REVIEWER and
+        r.get("commit_id")==head and r.get("user",{}).get("login")==REVIEWER and
         type(r.get("id")) is int and r["id"]>0]
     need(bool(approved) and not any(r.get("state")=="CHANGES_REQUESTED" and
          type(r.get("id")) is int and r["id"]>max(approved) for r in reviews),
          "HANDOFF_INDEPENDENT_REVIEW_REQUIRED")
     return max(approved)
-def admission():
-    pr=api("/pulls/"+str(PR))
-    review=verify_review(pr,api("/pulls/"+str(PR)+"/reviews?per_page=100"))
-    checks=verify_checks(api("/commits/"+HEAD+"/check-runs?filter=latest&per_page=100"))
+def reviewed_admission(number,head):
+    pr=api("/pulls/"+str(number))
+    review=verify_review(pr,api("/pulls/"+str(number)+"/reviews?per_page=100"),head)
+    checks=verify_checks(api("/commits/"+head+"/check-runs?filter=latest&per_page=100"),head)
     merge=pr["merge_commit_sha"]
     cmp=api("/compare/"+merge+"...main?per_page=1")
     need(cmp.get("status") in ("identical","ahead") and
          cmp.get("merge_base_commit",{}).get("sha")==merge,"HANDOFF_NOT_IN_MAIN")
-    return {"pr":PR,"head":HEAD,"merge_sha":merge,"review_id":review,"checks":sorted(checks)}
+    return {"pr":number,"head":head,"merge_sha":merge,"review_id":review,"checks":sorted(checks)}
+
+def admission():
+    result=reviewed_admission(PR,HEAD)
+    result["prearchive_preflight_review"]=reviewed_admission(PREFLIGHT_PR,PREFLIGHT_HEAD)
+    return result
 def trusted_parents(path):
     need(path.is_absolute(),"HANDOFF_ABSOLUTE_PATH")
     for parent in reversed(path.parents):
@@ -161,6 +168,11 @@ def matching_key(fd,pub):
     actual=openssl(["pkey","-in",f"/proc/self/fd/{fd}","-pubout","-outform","DER"],(fd,))
     need(actual==pub,"HANDOFF_OWNER_KEY_MISMATCH")
 PRIOR_REGISTRY_BLOB="d9b59de146fa113f6ffd05c3ea25eee6beadf520"
+# Historical transaction validation must never inherit a new installer pin.
+PRIOR_PIN_OVERRIDES={
+    "elite-private-milter-admission-contract.py":"00ea946c14b3c11c31d96d344ca9460239affc1c",
+    "elite-private-milter-registry-transaction.py":PRIOR_REGISTRY_BLOB,
+}
 PRIOR_DIR_FILES=frozenset({"request.json","grant.json","grant.sig",
                            "pre-milter.pgdump","fresh-restore.json","sources"})
 PRIOR_SOURCE_NAMES=frozenset(PINS)-{INSTALL}
@@ -192,7 +204,7 @@ def archive_previous_for_fresh_signed_request():
              "HANDOFF_PRIOR_SOURCES_IDENTITY")
         check_previous_names(os.listdir(ADMISSION),os.listdir(sources))
         for name in PRIOR_SOURCE_NAMES:
-            expected=PRIOR_REGISTRY_BLOB if name=="elite-private-milter-registry-transaction.py" else PINS[name]
+            expected=PRIOR_PIN_OVERRIDES.get(name,PINS[name])
             need(blob(read(sources/name,(0o600,),262144))==expected,
                  "HANDOFF_PRIOR_SOURCE_PIN_DRIFT")
         request=read(ADMISSION/"request.json",(0o400,),8192)
