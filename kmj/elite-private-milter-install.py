@@ -42,7 +42,7 @@ REGISTRY="elite-private-milter-registry-transaction.py"
 QA="elite-private-milter-smtp-data-qa.py"
 PINS={CONTRACT:"00ea946c14b3c11c31d96d344ca9460239affc1c",
       GUARD:"8b5ad920e13e3a873b97e085e0cf05297961c944",
-      REGISTRY:"d9b59de146fa113f6ffd05c3ea25eee6beadf520",
+      REGISTRY:"2cb11fd52399adfcfd57a2152797d51190058cd5",
       QA:"c4815900929158f9e7304790067d00c97851a29f"}
 BRIDGE="elite-mail-clamav-loopback-bridge-install.py"
 class Refused(RuntimeError):pass
@@ -241,11 +241,11 @@ class Recovery:
         self.acct=pwd.getpwnam(p.USER)
         verify_recovery_config(p,self.acct)
         self.path=p.RUNTIME.parent/"recovery-policy.json"
-        self.secret=p.ETC/"recovery-admin"
+        self.secret=[REDACTED]
         self.old=read(self.path,0o440,16384,self.acct.pw_gid) if os.path.lexists(self.path) else None
         need(not os.path.lexists(self.secret) and p.unit_identity(boot)["ActiveState"]=="inactive",
              "MILTER_INSTALL_RECOVERY_COLLISION")
-        self.password=secrets.token_urlsafe(48)
+        self.password=[REDACTED]
         self.secret_raw=(self.password+"\n").encode()
         now=int(time.time())
         self.new=canonical({"scope":"REVIEWED_PRIVATE_REAL_DOMAIN_CANDIDATE_RECOVERY",
