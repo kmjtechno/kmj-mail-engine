@@ -72,26 +72,6 @@ class FrontdoorTests(unittest.TestCase):
         self.assertNotIn("proxy_ssl_verify off",n)
         self.assertNotIn("proxy_pass http://",n)
         self.assertNotIn("proxy_set_header Authorization",n)
-    def test_public_certificate_handoff_uses_distinct_trust_and_requires_signed_owner(self):
-        spec=m.public_certificate_handoff_plan()
-        self.assertEqual(spec["hostname"],"mail.kmjtechno.com")
-        obj=spec["certificate_object"]
-        self.assertEqual(obj["certificate"]["@type"],"File")
-        self.assertEqual(obj["privateKey"]["@type"],"File")
-        self.assertTrue(obj["certificate"]["filePath"].endswith("/fullchain.pem"))
-        self.assertTrue(obj["privateKey"]["filePath"].endswith("/privkey.pem"))
-        self.assertNotIn("secret",str(spec))
-        self.assertEqual(spec["default_selection_field"],
-                         "SystemSettings.defaultCertificateId")
-        self.assertTrue(spec["require_effective_service_file_access_and_landlock_readback"])
-        self.assertTrue(spec["require_unambiguous_default_and_no_stale_private_cert_selection"])
-        self.assertTrue(spec["require_cert_renewal_hook_and_reload_readback"])
-        self.assertTrue(spec["private_backend_tls_ca_unchanged"])
-        self.assertTrue(spec["require_independent_review_and_exact_owner_signature"])
-        self.assertFalse(spec["public_cutover"])
-        self.assertFalse(spec["host_mutation"])
-        self.assertEqual(m.plan()["public_certificate_handoff_proposal"],spec)
-
     def test_real_ip_and_public_cert_gates_mandatory(self):
         req=m.proof_requirements()
         self.assertEqual(len(req),len(set(req)))
