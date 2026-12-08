@@ -107,6 +107,30 @@ class HandoffTests(unittest.TestCase):
             with self.assertRaisesRegex(m.Refused,"PG_BUSY"):
                 m.install(Path("/root/not-a-real-key"),True)
             preserve.assert_not_called()
+    def test_both_merged_reviews_required_before_install(self):
+        with patch.object(m,"reviewed_admission",side_effect=[{"pr":68},{"pr":67}]) as reviewed:
+            self.assertEqual(m.admission(),{"pr":68,"prearchive_preflight_review":{"pr":67}})
+            self.assertEqual([c.args for c in reviewed.call_args_list],
+                [(m.PR,m.HEAD),(m.PREFLIGHT_PR,m.PREFLIGHT_HEAD)])
+        with patch.object(m,"reviewed_admission",side_effect=[{"pr":68},m.Refused("HANDOFF_EXACT_CI_REQUIRED")]):
+            with self.assertRaises(m.Refused):m.admission()
+    def test_review_and_checks_are_bound_to_each_independent_head(self):
+        pr,reviews=self.reviews()
+        with self.assertRaises(m.Refused):m.verify_review(pr,reviews,m.PREFLIGHT_HEAD)
+        with self.assertRaises(m.Refused):m.verify_checks(self.checks(),m.PREFLIGHT_HEAD)
+        pr["head"]["sha"]=m.PREFLIGHT_HEAD
+        reviews[0]["commit_id"]=m.PREFLIGHT_HEAD
+        self.assertEqual(m.verify_review(pr,reviews,m.PREFLIGHT_HEAD),1)
+        doc=self.checks()
+        for row in doc["check_runs"]:row["head_sha"]=m.PREFLIGHT_HEAD
+        self.assertEqual(set(m.verify_checks(doc,m.PREFLIGHT_HEAD)),m.REQUIRED|{"Trivy"})
+    def test_historical_pins_not_replaced_by_new_source(self):
+        for name,old in m.PRIOR_PIN_OVERRIDES.items():
+            self.assertIn(name,m.PRIOR_SOURCE_NAMES)
+            self.assertNotEqual(old,m.PINS[name])
+        self.assertEqual(m.PRIOR_PIN_OVERRIDES["elite-private-milter-admission-contract.py"],
+            "00ea946c14b3c11c31d96d344ca9460239affc1c")
+        self.assertEqual(m.PINS[m.INSTALL],"3cf891ad1739adf964ad65b788fd94eff5f45072")
     def test_key_must_match_historical_public_material(self):
         with patch.object(m.os,"lseek"),patch.object(m,"openssl",return_value=b"wrong"):
             with self.assertRaisesRegex(m.Refused,"OWNER_KEY_MISMATCH"):
