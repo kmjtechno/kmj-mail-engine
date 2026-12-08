@@ -82,6 +82,26 @@ def relay_and_size(p,ctx,accounts,alive):
     return {"unauthenticated_relay_denied":True,"authenticated_relay_denied":True,
             "unknown_recipient_denied":True,"oversize_declared_size_denied":True,
             "actual_oversize_body_verified":False}
+def oversize_body(p,ctx,accounts,alive):
+    # Bounded actual DATA without a SIZE declaration: the SMTP raw message
+    # limit must hold even when the sender omits the declared size option.
+    mid="<"+secrets.token_hex(16)+"@"+DOMAIN+">"
+    prefix=("From: "+SENDER+"\r\nTo: "+RECIPIENT+"\r\nMessage-ID: "+mid+
+        "\r\nSubject: KMJ private oversize QA\r\nContent-Type: text/plain\r\n\r\n").encode("ascii")
+    line=b"x"*78+b"\r\n"
+    raw=prefix+line*((SIZE-len(prefix))//len(line)+2)
+    need(SIZE<len(raw)<SIZE+1024,"NATIVE_SMTP_OVERSIZE_FIXTURE")
+    alive()
+    with p.smtp_tls(ctx) as s:
+        s.sock.settimeout(90)
+        need(s.login(SENDER,accounts["mail-pilot"])[0]==235,"NATIVE_SMTP_AUTH")
+        need(s.mail(SENDER)[0]==250 and s.rcpt(RECIPIENT)[0]==250,
+             "NATIVE_SMTP_OVERSIZE_ENVELOPE")
+        code,_=s.data(raw)
+        need(500<=code<=599,"NATIVE_SMTP_OVERSIZE_ACTUAL_DATA_NOT_REJECTED")
+    alive()
+    return mid,code
+
 def imap_witness(p,ctx,accounts,clean_id,rejected_ids,alive,deadline_seconds=60):
     import imaplib
     deadline=time.monotonic()+deadline_seconds
@@ -133,9 +153,11 @@ def normal(p,accounts,alive):
     r=relay_and_size(p,ctx,accounts,alive)
     clean,ok=smtp(p,ctx,accounts,alive,"clean")
     infected,reject=smtp(p,ctx,accounts,alive,"eicar")
-    imap_witness(p,ctx,accounts,clean,[infected],alive)
-    jmap_witness(p,ctx,accounts,clean,[infected],alive)
-    return dict(r,jmap_clean_witness=True,jmap_rejected_mail_absent=True,scope="ACTUAL_PRIVATE_SMTP_DATA_ONLY",
+    oversized,oversize_code=oversize_body(p,ctx,accounts,alive)
+    imap_witness(p,ctx,accounts,clean,[infected,oversized],alive)
+    jmap_witness(p,ctx,accounts,clean,[infected,oversized],alive)
+    r["actual_oversize_body_verified"]=True
+    return dict(r,oversize_data_code=oversize_code,jmap_clean_witness=True,jmap_rejected_mail_absent=True,scope="ACTUAL_PRIVATE_SMTP_DATA_ONLY",
         clean_data_code=ok,eicar_data_code=reject,clean_mailbox_witness=True,
         rejected_mail_absent=True,outage_verified=False,public_cutover=False)
 def outage(p,accounts,alive):
