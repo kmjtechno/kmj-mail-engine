@@ -22,6 +22,15 @@ class StartTest(unittest.TestCase):
             ExecStartPre=cmd(m.GUARD_ARGV),ExecStart=cmd(m.CHILD_ARGV),
             NoNewPrivileges="yes",InvocationID=inv)
         return s,pid,inv
+    def test_guard_loads_exact_installed_admission_contract(self):
+        # The real startup loader must accept the exact current source bytes.
+        # Never stub contract() itself: stale cross-pins previously escaped CI.
+        raw=Path(a.__file__).read_bytes()
+        with patch.object(m,"trusted",return_value=raw):
+            self.assertEqual(m.contract().registry_contract(),a.registry_contract())
+        with patch.object(m,"trusted",return_value=raw+b"\\n"):
+            with self.assertRaisesRegex(m.Refused,"MILTER_START_CONTRACT_PIN"):
+                m.contract()
     def test_only_exact_root_prestart(self):
         s,pid,inv=self.fixture()
         m.validate_start(s,pid,inv)
