@@ -9,20 +9,23 @@ installer. No public cutover. A partial or rolled-back installation is
 retained for review rather than blindly replayed.
 """
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import stat
 import subprocess
 import tempfile
+import time
 from urllib.request import Request, urlopen
 
 REPO="kmjtechno/kmj-mail-engine"
-PR=62
-HEAD="0e14db929f26889bf9fc4b2f1f2df84c2ec7c4ab"
+PR=64
+HEAD="a53fa21849b99ff141d9d5802e98d32ac674e2d5"
 OLD="95ac716efb795469a75021ea03b126a73979588f"
 REVIEWER="nskmedia"
 KEY=Path("/etc/kmj-mail-engine/staging/owner-ed25519.pub")
@@ -30,10 +33,10 @@ KEY_HASH="187d0e53e2eac18d48c2e85df5225bb97a57bd114646a7809885222bc30d2382"
 ADMISSION=Path("/etc/kmj-mail-engine/production-candidate/native-milter-admission")
 INSTALL="elite-private-milter-install.py"
 PINS={
-    INSTALL:"36a2e8e2ecd3e3e8274f5132f439e1e4d7bffba1",
+    INSTALL:"586d323bc6e9539a5ed9dad2451c82c09241b821",
     "elite-private-milter-durable-start.py":"8b5ad920e13e3a873b97e085e0cf05297961c944",
     "elite-private-milter-admission-contract.py":"00ea946c14b3c11c31d96d344ca9460239affc1c",
-    "elite-private-milter-registry-transaction.py":"d9b59de146fa113f6ffd05c3ea25eee6beadf520",
+    "elite-private-milter-registry-transaction.py":"d8db24124620aa43bfc44b32560dcaf8898b98d2",
     "elite-private-milter-smtp-data-qa.py":"c4815900929158f9e7304790067d00c97851a29f",
     "elite-mail-native-instream-repair.py":"e837e5edca8744022a4706be179752c3c85814f3",
     "elite-mail-native-milter-shared-temp-repair.py":"3fe93d2e1734235079b6fc4d7f6636b2d3f54a04",
@@ -157,8 +160,85 @@ def matching_key(fd,pub):
     os.lseek(fd,0,os.SEEK_SET)
     actual=openssl(["pkey","-in",f"/proc/self/fd/{fd}","-pubout","-outform","DER"],(fd,))
     need(actual==pub,"HANDOFF_OWNER_KEY_MISMATCH")
-def install(key_path):
-    need(not os.path.lexists(ADMISSION),"HANDOFF_EXISTING_TRANSACTION_REVIEW_REQUIRED")
+PRIOR_REGISTRY_BLOB="d9b59de146fa113f6ffd05c3ea25eee6beadf520"
+PRIOR_DIR_FILES=frozenset({"request.json","grant.json","grant.sig",
+                           "pre-milter.pgdump","fresh-restore.json","sources"})
+PRIOR_SOURCE_NAMES=frozenset(PINS)-{INSTALL}
+def check_previous_names(top,source):
+    # Require the exact unsigned preparation, valid signature and fresh
+    # verified backup, with zero evidence of any registry mutation.
+    need(set(top)==PRIOR_DIR_FILES,"HANDOFF_PRIOR_TRANSACTION_AMBIGUOUS")
+    need(set(source)==PRIOR_SOURCE_NAMES,"HANDOFF_PRIOR_SOURCE_INVENTORY")
+def unit_active(name):
+    result=subprocess.run(["/usr/bin/systemctl","is-active",name],
+        env=ENV,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,timeout=15)
+    return result.returncode==0 and result.stdout.splitlines()==[b"active"]
+def archive_previous_for_fresh_signed_request():
+    # Exact reviewed rollback-only shape. Never delete, overwrite, renew or
+    # reuse a former signature; keep the ENTIRE transaction in its parent.
+    trusted_parents(ADMISSION)
+    lock=os.open(ADMISSION.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        d=ADMISSION.lstat()
+        need(stat.S_ISDIR(d.st_mode) and d.st_uid==d.st_gid==0
+             and stat.S_IMODE(d.st_mode)==0o700,
+             "HANDOFF_PRIOR_DIR_IDENTITY")
+        sources=ADMISSION/"sources"
+        sd=sources.lstat()
+        need(stat.S_ISDIR(sd.st_mode) and sd.st_uid==sd.st_gid==0
+             and stat.S_IMODE(sd.st_mode)==0o700,
+             "HANDOFF_PRIOR_SOURCES_IDENTITY")
+        check_previous_names(os.listdir(ADMISSION),os.listdir(sources))
+        for name in PRIOR_SOURCE_NAMES:
+            expected=PRIOR_REGISTRY_BLOB if name=="elite-private-milter-registry-transaction.py" else PINS[name]
+            need(blob(read(sources/name,(0o600,),262144))==expected,
+                 "HANDOFF_PRIOR_SOURCE_PIN_DRIFT")
+        request=read(ADMISSION/"request.json",(0o400,),8192)
+        need(read(ADMISSION/"grant.json",(0o400,),8192)==request,
+             "HANDOFF_PRIOR_REQUEST_DRIFT")
+        sig=read(ADMISSION/"grant.sig",(0o400,),64)
+        need(len(sig)==64,"HANDOFF_PRIOR_SIGNATURE_SIZE")
+        proof=strict(request)
+        need(proof.get("scope")=="ELITE_PRIVATE_NATIVE_MILTER_START_ONLY" and
+             proof.get("host")=="KMJ-elite" and
+             proof.get("public_cutover") is False and
+             proof.get("owner_public_key_sha256")==KEY_HASH and
+             proof.get("connect_ports")==[55433,7357] and
+             proof.get("bind_ports")==[3527,3993,38443],
+             "HANDOFF_PRIOR_SIGNATURE_SCOPE")
+        openssl(["pkeyutl","-verify","-rawin","-pubin","-inkey",str(KEY),
+                 "-in",str(ADMISSION/"grant.json"),"-sigfile",str(ADMISSION/"grant.sig")])
+        restored=strict(read(ADMISSION/"fresh-restore.json",(0o400,),8192))
+        need(restored.get("schema")=="KMJ_PRIVATE_MILTER_FRESH_RESTORE_V1" and
+             restored.get("restored_tables")==29 and
+             restored.get("public_cutover") is False,
+             "HANDOFF_PRIOR_RESTORE_RECEIPT")
+        with os.fdopen(open_root(ADMISSION/"pre-milter.pgdump",(0o400,),2*1024*1024*1024),"rb") as backup:
+            need(backup.read(5)==b"PGDMP","HANDOFF_PRIOR_BACKUP_HEADER")
+            backup.seek(0)
+            need(hashlib.file_digest(backup,"sha256").hexdigest()==restored.get("archive_sha256"),
+                 "HANDOFF_PRIOR_BACKUP_HASH")
+        need(unit_active("kmj-mail-engine-production-candidate.service") and
+             not unit_active("kmj-mail-engine-production-candidate-recovery.service") and
+             unit_active("postfix.service") and unit_active("opendkim.service"),
+             "HANDOFF_PRIOR_SERVICE_STATE")
+        for path in (Path("/usr/local/libexec/kmj-mail-engine/elite-private-milter-durable-start.py"),
+                     Path("/usr/local/libexec/kmj-mail-engine/elite-private-milter-admission-contract.py"),
+                     Path("/etc/systemd/system/kmj-mail-engine-production-candidate.service.d/95-kmj-native-milter-start.conf"),
+                     Path("/etc/kmj-mail-engine/production-candidate/recovery-admin")):
+            need(not os.path.lexists(path),"HANDOFF_PRIOR_PARTIAL_INSTALL")
+        previous=ADMISSION.with_name(ADMISSION.name+"-preserved-"+str(int(time.time()))+"-"+secrets.token_hex(5))
+        need(not os.path.lexists(previous),"HANDOFF_PRIOR_ARCHIVE_COLLISION")
+        os.rename(ADMISSION,previous)
+        os.fsync(lock)
+        need(not os.path.lexists(ADMISSION) and previous.is_dir(),
+             "HANDOFF_PRIOR_ARCHIVE_READBACK")
+        print("KMJ_PREVIOUS_SIGNED_TRANSACTION_PRESERVED="+str(previous),flush=True)
+    finally:os.close(lock)
+
+def install(key_path,recover_prior=False):
     receipt=admission()
     print(json.dumps(dict(receipt,scope="EXACT_REVIEWED_PRIVATE_INSTALLER"),sort_keys=True),flush=True)
     key_fd=open_root(key_path,(0o400,0o600),16384)
@@ -166,6 +246,10 @@ def install(key_path):
         pub=public_pin()
         matching_key(key_fd,pub)
         path=stage();script=path/INSTALL
+        if recover_prior:
+            archive_previous_for_fresh_signed_request()
+        else:
+            need(not os.path.lexists(ADMISSION),"HANDOFF_EXISTING_TRANSACTION_REVIEW_REQUIRED")
         def invoke(args):
             # Let the installer finish its own bounded rollback; do not kill
             # it with a wrapper timeout in the middle of a host transaction.
@@ -203,12 +287,15 @@ def install(key_path):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--owner-key",type=Path,required=True)
-    p.add_argument("--confirm",required=True,choices=["OWNER_SIGN_AND_ACTIVATE_PRIVATE_MILTER_ONLY"])
+    p.add_argument("--recover-prior",action="store_true",help="Archive a proved rollback-only prior transaction before a fresh signed grant")
+    p.add_argument("--confirm",required=True,choices=["OWNER_SIGN_AND_ACTIVATE_PRIVATE_MILTER_ONLY","OWNER_SIGN_AND_RECOVER_PRIVATE_MILTER_ONLY"])
     a=p.parse_args()
+    need(a.recover_prior==(a.confirm=="OWNER_SIGN_AND_RECOVER_PRIVATE_MILTER_ONLY"),
+         "HANDOFF_EXACT_OWNER_CONFIRMATION")
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
          "HANDOFF_ELITE_ROOT")
     os.umask(0o077)
-    install(a.owner_key)
+    install(a.owner_key,a.recover_prior)
 if __name__=="__main__":
     try:main()
     except Exception as e:
