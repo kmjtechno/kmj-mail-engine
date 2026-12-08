@@ -57,6 +57,35 @@ class HandoffTests(unittest.TestCase):
                                source|{"foreign.py"}):
             with self.assertRaisesRegex(m.Refused,"PRIOR_SOURCE_INVENTORY"):
                 m.check_previous_names(top,altered_source)
+    def test_snapshot_recovery_is_narrow(self):
+        top=set(m.PRIOR_DIR_FILES)|{m.SNAPSHOT_NAME}
+        source=set(m.PRIOR_SOURCE_NAMES)
+        m.check_previous_names(top,source,True)
+        for extra in ("registry-owned-id.json","registry-receipt.json","activation.json"):
+            with self.assertRaises(m.Refused):
+                m.check_previous_names(top|{extra},source,True)
+        with self.assertRaises(m.Refused):
+            m.check_previous_names(top,source,False)
+    def test_registry_recovery_is_get_only_and_exact(self):
+        r=load("elite-private-milter-registry-transaction")
+        stage={"id":"singleton","maxMessageSize":{"else":"123"}}
+        record={"schema":"KMJ_PRIVATE_MILTER_REGISTRY_ROLLBACK_V1",
+                "stage_id":"singleton","old_size":stage["maxMessageSize"],
+                "milters":[],"public_cutover":False}
+        calls=[]
+        def call(obj,op,args):
+            calls.append((obj,op))
+            self.assertEqual(op,"get")
+            return {"list":[] if obj=="MtaMilter" else [stage]}
+        m.assert_registry_restored(r,call,record)
+        self.assertTrue(calls)
+        with self.assertRaises(m.Refused):
+            m.assert_registry_restored(r,call,dict(record,old_size={"else":"456"}))
+        with self.assertRaises(r.Refused):
+            m.assert_registry_restored(r,lambda *args:{"list":[{"id":"unknown"}]},record)
+        with patch.object(r,"snapshot",side_effect=lambda read:read("MtaMilter","set",{})):
+            with self.assertRaisesRegex(m.Refused,"READ_ONLY"):
+                m.assert_registry_restored(r,call,record)
     def test_service_health_requires_exact_active_response(self):
         import subprocess
         nl=bytes([10])
