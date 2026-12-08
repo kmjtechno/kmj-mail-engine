@@ -68,6 +68,39 @@ class HandoffTests(unittest.TestCase):
                 p=subprocess.CompletedProcess([],returncode,stdout=output,stderr=b"")
                 with patch.object(m.subprocess,"run",return_value=p):
                     self.assertEqual(m.unit_active("postfix.service"),expected)
+    def test_refuse_prearchive_if_readonly_host_preflight_fails(self):
+        import subprocess
+        from pathlib import Path
+        with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],2)), \
+             patch.object(m,"archive_previous_for_fresh_signed_request") as preserve:
+            with self.assertRaisesRegex(m.Refused,"HANDOFF_PREARCHIVE_PREFLIGHT_REFUSED"):
+                m.prearchive_preflight(Path("/root/test-approved-stage"))
+            preserve.assert_not_called()
+    def test_prearchive_runs_exact_readonly_admission_contract(self):
+        import subprocess
+        from pathlib import Path
+        with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],0)) as invoke:
+            self.assertIsNone(m.prearchive_preflight(Path("/root/test-approved-stage")))
+            invoke.assert_called_once()
+            args,kwargs=invoke.call_args
+            self.assertEqual(args[0],["/usr/bin/python3","-I","-B",
+                "/root/test-approved-stage/elite-private-milter-admission-contract.py","--preflight"])
+            self.assertEqual(kwargs["stdin"],subprocess.DEVNULL)
+    def test_archive_occurs_only_after_prearchive_preflight(self):
+        # Run the handoff with mocked owner receipt/key, no real root/key/network,
+        # and a failed local read-only contract. Prior evidence MUST remain.
+        from pathlib import Path
+        with patch.object(m,"admission",return_value={}), \
+             patch.object(m,"open_root",return_value=4), \
+             patch.object(m,"public_pin",return_value=b"public"), \
+             patch.object(m,"matching_key"), \
+             patch.object(m,"stage",return_value=Path("/root/test-approved-stage")), \
+             patch.object(m,"prearchive_preflight",side_effect=m.Refused("PG_BUSY")), \
+             patch.object(m,"archive_previous_for_fresh_signed_request") as preserve, \
+             patch.object(m.os,"close"):
+            with self.assertRaisesRegex(m.Refused,"PG_BUSY"):
+                m.install(Path("/root/not-a-real-key"),True)
+            preserve.assert_not_called()
     def test_key_must_match_historical_public_material(self):
         with patch.object(m.os,"lseek"),patch.object(m,"openssl",return_value=b"wrong"):
             with self.assertRaisesRegex(m.Refused,"OWNER_KEY_MISMATCH"):
