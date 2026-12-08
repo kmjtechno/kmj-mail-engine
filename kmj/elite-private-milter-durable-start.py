@@ -22,7 +22,7 @@ import types
 BASE=Path("/usr/local/libexec/kmj-mail-engine")
 SELF=BASE/"elite-private-milter-durable-start.py"
 CONTRACT=BASE/"elite-private-milter-admission-contract.py"
-CONTRACT_BLOB="00ea946c14b3c11c31d96d344ca9460239affc1c"
+CONTRACT_BLOB="bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f"
 PROFILE=BASE/"elite-private-production-candidate.py"
 PROFILE_SHA="28980016c708769c0874cc05ebbd0cc6360c8a493567632ba834af2d4a07ee39"
 ETC=Path("/etc/kmj-mail-engine/production-candidate")
