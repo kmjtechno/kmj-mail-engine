@@ -20,6 +20,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import time
 
 HOST="mail.kmjtechno.com"
 DOMAIN="kmjtechno.com"
@@ -27,6 +28,9 @@ IP="150.242.200.81"
 CANDIDATE="kmj-mail-engine-production-candidate.service"
 RECOVERY="kmj-mail-engine-production-candidate-recovery.service"
 RECEIPT=Path("/etc/kmj-mail-engine/production-candidate/native-milter-admission/activation.json")
+REQUAL=RECEIPT.with_name("private-requalification.json")
+GRANT=RECEIPT.with_name("grant.json")
+REGISTRY=RECEIPT.with_name("registry-receipt.json")
 SOURCE="052c22c7e25eb66057a0c99593dc7804e4aadf2a"
 RUNTIME=Path("/opt/kmj-mail-engine/production-candidate/releases")/SOURCE/"kmj-mail-engine"
 BINARY="dba2b19755befab74ac06ff40c9930f1bde2b30bc3a2e4f0958c45cab8c82b33"
@@ -80,6 +84,31 @@ def unit(name):
     result=parse_unit(proc.stdout.decode("utf-8","strict"),name)
     need(proc.returncode==0 or result["LoadState"]=="not-found","PREFLIGHT_UNIT_QUERY")
     return result
+def valid_requalification_receipt(doc, current_pid, historical, old_digest, grant_digest, registry_digest, now):
+    if type(doc) is not dict or doc.get("scope")!="CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY":
+        return False
+    if type(doc.get("verified_at")) is not int or not now-300 <= doc["verified_at"] <= now+5:
+        return False
+    if type(doc.get("candidate_pid")) is not int or doc["candidate_pid"]!=current_pid or current_pid<=1:
+        return False
+    historical_pid=historical.get("candidate_pid") if type(historical) is dict else None
+    if type(historical_pid) is not int or not valid_private_receipt(historical,historical_pid):
+        return False
+    if any(doc.get(k)!=v for k,v in (
+        ("historical_activation_sha256",old_digest),
+        ("registry_receipt_sha256",registry_digest),
+        ("grant_sha256",grant_digest))):
+        return False
+    if doc.get("public_cutover") is not False or doc.get("production_ready") is not False:
+        return False
+    if doc.get("fresh_registry_readback_verified") is not False:
+        return False
+    candidate=dict(doc,scope="ACTUAL_PRIVATE_NATIVE_MILTER_START_AND_SMTP",
+                   durable_signed_restart_verified=True,
+                   registry_readback_verified=True,
+                   fresh_backup_restore_verified=True)
+    return valid_private_receipt(candidate,current_pid)
+
 def incumbent_pid(states):
     candidates={int(states[name]["MainPID"]) for name in ("postfix.service","postfix@-.service")
         if states[name]["LoadState"]=="loaded" and states[name]["ActiveState"]=="active"
@@ -249,6 +278,22 @@ def collect():
             report["private_smtp_receipt_sha256"]=digest
     except FileNotFoundError:pass
     except (OSError,ValueError,Refused):report["private_smtp_receipt_invalid"]=True
+    if not report["private_smtp_receipt_verified"]:
+        try:
+            historical,old_digest=trusted_receipt(RECEIPT)
+            current,current_digest=trusted_receipt(REQUAL)
+            _,grant_digest=trusted_receipt(GRANT)
+            _,registry_digest=trusted_receipt(REGISTRY)
+            if (valid_requalification_receipt(current,pid,historical,old_digest,
+                    grant_digest,registry_digest,int(time.time()))
+                    and report["candidate_binary_verified"]
+                    and observed["private_candidate_listeners_exact"]):
+                report["private_smtp_receipt_verified"]=True
+                report["private_smtp_receipt_sha256"]=current_digest
+                report["private_smtp_receipt_kind"]="CURRENT_PID_REQUALIFICATION"
+        except FileNotFoundError:pass
+        except (OSError,ValueError,Refused,TypeError):
+            report["private_smtp_receipt_invalid"]=True
     if report["public_ip_local"] and observed["public_port25_observed"]:
         try:report["incumbent_tls"]=incumbent_tls()
         except (OSError,ValueError,smtplib.SMTPException,Refused):
