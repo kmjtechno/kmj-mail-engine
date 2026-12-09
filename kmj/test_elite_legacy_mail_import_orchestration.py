@@ -168,6 +168,16 @@ class CombinedMigrationTests(unittest.TestCase):
         self.assertEqual(self.f.writes,2)
         self.assertFalse(result["production_cutover"])
 
+    def test_combined_archive_scan_failure_blocks_all_uploads(self):
+        def scan(raw):
+            if raw==self.bundle.archive.messages[0].mime:
+                return {"status":"BLOCKED","sha256":m.sha(raw)}
+            return clean(raw)
+        with self.assertRaisesRegex(m.Refused,"MIGRATION_COMBINED_ARCHIVE_SCAN_NOT_PROVEN"):
+            o.import_combined(m,self.archive,self.archive_importer,self.snapshot,self.bundle,
+                              self.peer("inbox"),self.peer("archive"),scan,lambda:True)
+        self.assertEqual((self.f.uploads,self.f.writes),(0,0))
+
     def test_uncertain_archive_response_is_reconciled_on_new_run(self):
         self.lose_archive=True
         with self.assertRaises(TimeoutError):self.execute()

@@ -113,6 +113,13 @@ class ArchiveImportTests(unittest.TestCase):
         self.t.rows["email1"]["keywords"]={"$draft":True}
         with self.assertRaisesRegex(n.Refused,"ARCHIVE_EXACT_METADATA_READBACK"):self.run_import()
         self.assertEqual(len(self.t.writes),2)
+    def test_unread_archive_timestamp_drift_refuses_without_writes(self):
+        self.run_import()
+        self.t.rows["email1"]["receivedAt"]="2026-11-27T12:00:00Z"
+        with self.assertRaisesRegex(n.Refused,"ARCHIVE_EXACT_METADATA_READBACK"):
+            self.run_import()
+        self.assertEqual(len(self.t.writes),2)
+
     def test_duplicate_archive_mime_is_not_silently_reconciled(self):
         self.run_import()
         self.t.rows["duplicate"]=dict(self.t.rows["email1"],id="duplicate")

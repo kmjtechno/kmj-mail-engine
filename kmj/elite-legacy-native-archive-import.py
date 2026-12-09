@@ -116,8 +116,8 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
             item=expected[digest]
             keywords=row.get("keywords")
             need(raw==item.mime and row.get("receivedAt")==item.created_at and
-                 type(keywords) is dict and (set(keywords)=={"$seen"} and
-                 keywords["$seen"] is True if item.seen else keywords=={}),
+                 type(keywords) is dict and ((set(keywords)=={"$seen"} and
+                 keywords["$seen"] is True) if item.seen else keywords=={}),
                  "ARCHIVE_EXACT_METADATA_READBACK")
             archive.verify_archive_record(item,raw,archive.MAILBOX_NAME,item.original_sha256)
             found[digest]=row["id"]
