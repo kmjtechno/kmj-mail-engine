@@ -73,18 +73,40 @@ def remaining(deadline):
     need(seconds>0,"MIGRATION_IO_DEADLINE")
     return seconds
 
+class LoopbackPublicTLS(http.client.HTTPSConnection):
+    """Public DNS certificate identity, fixed private IP socket; no DNS lookup
+    of the mail hostname, proxy, redirect, or verification downgrade."""
+    def __init__(self,context,timeout):
+        need(context.verify_mode==ssl.CERT_REQUIRED and context.check_hostname is True
+             and context.minimum_version>=ssl.TLSVersion.TLSv1_2,
+             "MIGRATION_IO_PUBLIC_TLS_CONTEXT")
+        super().__init__("mail.kmjtechno.com",JMAP_PORT,context=context,timeout=timeout)
+
+    def connect(self):
+        need(self._tunnel_host is None,"MIGRATION_IO_PROXY_FORBIDDEN")
+        raw=socket.create_connection((JMAP_HOST,JMAP_PORT),timeout=self.timeout)
+        try:
+            need(raw.getpeername()==(JMAP_HOST,JMAP_PORT),"MIGRATION_IO_LOOPBACK_PEER")
+            self.sock=self._context.wrap_socket(raw,server_hostname="mail.kmjtechno.com")
+        except BaseException:
+            raw.close()
+            raise
+
 class PrivateTransport:
-    def __init__(self,contract,password,ca_pem,server_sha256,assert_lease,assert_target,mode):
+    def __init__(self,contract,password,ca_pem,server_sha256,assert_lease,assert_target,mode,*,public_tls=False):
         need(type(password) is str and re.fullmatch("[!-~]{1,128}",password) and ":" not in password
-             and type(ca_pem) is str and 0<len(ca_pem)<=16384
+             and type(public_tls) is bool
+             and ((public_tls and ca_pem is None) or
+                  (not public_tls and type(ca_pem) is str and 0<len(ca_pem)<=16384))
              and type(server_sha256) is str and re.fullmatch("[a-f0-9]{64}",server_sha256)
              and callable(assert_lease) and callable(assert_target)
              and mode in ("inbox","archive"),"MIGRATION_IO_CONTEXT")
         try:
-            self._tls=ssl.create_default_context(cadata=ca_pem)
+            self._tls=ssl.create_default_context() if public_tls else ssl.create_default_context(cadata=ca_pem)
             self._tls.minimum_version=ssl.TLSVersion.TLSv1_2
         except (ValueError,OSError):
             raise Refused("MIGRATION_IO_CA") from None
+        self._public_tls=public_tls
         self._auth="Basic "+base64.b64encode((OWNER+":"+password).encode("ascii")).decode("ascii")
         self._pin=server_sha256
         self._lease=assert_lease
@@ -110,8 +132,9 @@ class PrivateTransport:
         # identifiers. No redirect handler, proxy, supplied endpoint or retry.
         self._guard()
         deadline=time.monotonic()+TIMEOUT
-        conn=http.client.HTTPSConnection(JMAP_HOST,JMAP_PORT,context=self._tls,
-                                         timeout=remaining(deadline))
+        conn=(LoopbackPublicTLS(self._tls,remaining(deadline)) if self._public_tls else
+              http.client.HTTPSConnection(JMAP_HOST,JMAP_PORT,context=self._tls,
+                                         timeout=remaining(deadline)))
         try:
             conn.connect()
             peer=conn.sock
