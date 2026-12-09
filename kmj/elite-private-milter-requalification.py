@@ -75,7 +75,7 @@ def requalify(i):
         authority()
         alive()
         need(i.incumbent(b, p) == baseline, "REQUAL_INCUMBENT_DRIFT")
-        return {"scope": "CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY",
+        result = {"scope": "CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY",
                 "candidate_pid": pid, "verified_at": int(time.time()),
                 "historical_activation_sha256": i.sha(historical),
                 "registry_receipt_sha256": i.sha(receipt),
@@ -83,6 +83,12 @@ def requalify(i):
                 "scanner_outage": outage, "public_cutover": False,
                 "fresh_registry_readback_verified": False,
                 "production_ready": False}
+        # Keep historical admission immutable. A separate root-only 0400 receipt
+        # captures this process only; no source-only preview can grant cutover.
+        destination = ADMISSION / "private-requalification.json"
+        old = i.read(destination, 0o400, 16384) if destination.exists() else None
+        i.atomic_replace(p, destination, old, i.canonical(result), 0o400, 0)
+        return result
     finally:
         os.close(lock)
 
