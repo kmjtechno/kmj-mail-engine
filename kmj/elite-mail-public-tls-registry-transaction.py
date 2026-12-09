@@ -4,8 +4,10 @@
 No standalone executor, no credentials read, no sockets, no service action.
 An independently reviewed Elite root supervisor must supply the identity-
 checked recovery transport, signed release/lease guard, verified rollback
-material and independently verified credential visibility. A successful
-registry write is NOT evidence of a successful TLS handshake or cutover.
+material and independently verified credential visibility. A successful registry write is NOT evidence of keypair correctness, a TLS
+reload, public CA validation, or cutover. Stalwart hides SecretText by default
+through SystemSettings.includeSecrets=false. Never enable secret export merely
+to validate a registry write; use root-local keypair verification instead.
 
 Replace the single existing default Certificate object in place. Creating
 a second matching SAN is forbidden; defaultCertificateId alone does not
@@ -61,13 +63,19 @@ def single(reply):
          "TLS_REGISTRY_SINGLE_OBJECT_REQUIRED")
     ident(rows[0].get("id"))
     return state,rows[0]
-def observe(call,guard,public=False):
-    # Never request an old Text privateKey. Public readback checks file
-    # references only; unexpected returned data is not included in errors.
-    props=["id","certificate"]+(["privateKey"] if public else [])
-    state,cert=single(exchange(call,guard,"Certificate","get",{"properties":props}))
+def observe(call,guard):
+    # Stalwart's includeSecrets setting defaults to false and SecretText
+    # values can be redacted by the management API. Do not enable it,
+    # and NEVER ask the registry to return either old or new privateKey.
+    # The signed host adapter independently verifies keypair material and
+    # actual TLS handshakes; API public-file readback proves only that field.
+    state,cert=single(exchange(call,guard,"Certificate","get",
+                               {"properties":["id","certificate"]}))
+    need("privateKey" not in cert,"TLS_REGISTRY_SECRET_RETURNED")
     _,settings=single(exchange(call,guard,"SystemSettings","get",
-                              {"properties":["id","defaultHostname","defaultCertificateId"]}))
+                              {"ids":["singleton"],"properties":["id","defaultHostname",
+                               "defaultCertificateId","includeSecrets"]}))
+    need(settings.get("includeSecrets") is False,"TLS_REGISTRY_SECRET_EXPORT_ENABLED")
     need(settings.get("defaultHostname")==HOST and
          settings.get("defaultCertificateId")==cert["id"],"TLS_REGISTRY_DEFAULT_DRIFT")
     return state,cert
@@ -79,9 +87,12 @@ def old_observation(call,guard,old_digest):
          "TLS_REGISTRY_OLD_LEAF_DRIFT")
     return state,cert["id"]
 def public_observation(call,guard):
-    state,cert=observe(call,guard,public=True)
-    need(all(cert.get(k)==v for k,v in public_fields().items()),
+    state,cert=observe(call,guard)
+    need(cert.get("certificate")==public_fields()["certificate"],
          "TLS_REGISTRY_FILE_READBACK")
+    # SecretText.privateKey may be deliberately redacted even when the
+    # registry contains the right File source. Do not infer key validity,
+    # a successful TLS reload, or successful public CA negotiation.
     return state,cert["id"]
 def update(call,guard,state,cid,fields):
     response=exchange(call,guard,"Certificate","set",
@@ -118,7 +129,11 @@ def apply(call,guard,write_intent,*,old_digest,public_digest,
     need(public_observation(call,guard)==(new,cid),"TLS_REGISTRY_POSTWRITE_DRIFT")
     return {"scope":"RECOVERY_REGISTRY_ONLY","certificate_id":cid,
             "old_leaf_sha256":old_digest,"expected_public_leaf_sha256":public_digest,
-            "file_reference_readback":True,"public_tls_handshake_verified":False,
+            "certificate_file_readback":True,
+            "private_key_registry_readback_verified":False,
+            "private_key_host_attestation_required":True,
+            "systemd_credential_restart_and_tls_reload_verified":False,
+            "public_tls_handshake_verified":False,
             "public_cutover":False,"production_ready":False}
 def rollback(call,guard,write_intent,*,expected_id,old_digest,old_certificate_pem,
              old_private_key,rollback_material_verified):
