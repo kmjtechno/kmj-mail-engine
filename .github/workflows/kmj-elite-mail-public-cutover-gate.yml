@@ -3,6 +3,8 @@ name: KMJ Elite public mail replacement policy contract
 on:
   pull_request:
     paths:
+      - 'kmj/elite-private-milter-requalification.py'
+      - 'kmj/test_elite_private_milter_requalification.py'
       - 'kmj/elite-mail-public-cutover-gate.py'
       - 'kmj/test_elite_mail_public_cutover_gate.py'
       - 'kmj/elite-mail-public-frontdoor-contract.py'
@@ -17,6 +19,8 @@ on:
   push:
     branches: [main]
     paths:
+      - 'kmj/elite-private-milter-requalification.py'
+      - 'kmj/test_elite_private_milter_requalification.py'
       - 'kmj/elite-mail-public-cutover-gate.py'
       - 'kmj/test_elite_mail_public_cutover_gate.py'
       - 'kmj/elite-mail-public-frontdoor-contract.py'
@@ -45,6 +49,7 @@ jobs:
         run: |
           python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_public_*.py' -v
           python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_clamav_*.py' -v
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_private_milter_requalification.py' -v
           echo 'KMJ_MAIL_CUTOVER=OFFLINE_POLICY_ONLY_NO_HOST_MUTATION'
       - name: Compile pure gate
         run: python3 -B -m py_compile kmj/elite-mail-public-cutover-gate.py kmj/elite-mail-public-frontdoor-contract.py kmj/elite-mail-clamav-loopback-bridge-contract.py kmj/elite-mail-clamav-loopback-bridge-install.py kmj/elite-mail-clamav-confined-probe.py
