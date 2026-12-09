@@ -75,7 +75,7 @@ def requalify(i):
         authority()
         alive()
         need(i.incumbent(b, p) == baseline, "REQUAL_INCUMBENT_DRIFT")
-        return {"scope": "CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY",
+        result = {"scope": "CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY",
                 "candidate_pid": pid, "verified_at": int(time.time()),
                 "historical_activation_sha256": i.sha(historical),
                 "registry_receipt_sha256": i.sha(receipt),
@@ -83,6 +83,24 @@ def requalify(i):
                 "scanner_outage": outage, "public_cutover": False,
                 "fresh_registry_readback_verified": False,
                 "production_ready": False}
+        # Distinct root-owned receipt. Never replace historical activation or
+        # registry evidence. Exact predecessor CAS supports safe PID refresh.
+        target = ADMISSION / "current-private-qualification.json"
+        old = i.read(target, 0o400, 65536) if os.path.lexists(target) else None
+        if old is not None:
+            prev = p.strict(old)
+            need(type(prev) is dict and
+                 prev.get("scope") == "CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY" and
+                 prev.get("public_cutover") is False and
+                 prev.get("production_ready") is False and
+                 prev.get("historical_activation_sha256") == i.sha(historical) and
+                 prev.get("registry_receipt_sha256") == i.sha(receipt) and
+                 prev.get("grant_sha256") == i.sha(grant),
+                 "REQUAL_PREVIOUS_RECEIPT_DRIFT")
+        authority()
+        alive()
+        i.atomic_replace(p, target, old, i.canonical(result), 0o400, 0)
+        return result
     finally:
         os.close(lock)
 
