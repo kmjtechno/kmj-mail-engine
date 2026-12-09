@@ -20,6 +20,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import time
 
 HOST="mail.kmjtechno.com"
 DOMAIN="kmjtechno.com"
@@ -27,6 +28,9 @@ IP="150.242.200.81"
 CANDIDATE="kmj-mail-engine-production-candidate.service"
 RECOVERY="kmj-mail-engine-production-candidate-recovery.service"
 RECEIPT=Path("/etc/kmj-mail-engine/production-candidate/native-milter-admission/activation.json")
+REQUAL_RECEIPT=RECEIPT.with_name("current-private-qualification.json")
+REGISTRY_RECEIPT=RECEIPT.with_name("registry-receipt.json")
+GRANT_RECEIPT=RECEIPT.with_name("grant.json")
 SOURCE="052c22c7e25eb66057a0c99593dc7804e4aadf2a"
 RUNTIME=Path("/opt/kmj-mail-engine/production-candidate/releases")/SOURCE/"kmj-mail-engine"
 BINARY="dba2b19755befab74ac06ff40c9930f1bde2b30bc3a2e4f0958c45cab8c82b33"
@@ -182,7 +186,10 @@ def valid_private_receipt(doc,pid):
         all(doc.get(k) is True for k in ("durable_signed_restart_verified",
             "registry_readback_verified","fresh_backup_restore_verified")) and
         doc.get("public_cutover") is False):return False
-    smtp=doc.get("smtp");outage=doc.get("scanner_outage")
+    return valid_smtp_qa(doc.get("smtp"), doc.get("scanner_outage"))
+
+
+def valid_smtp_qa(smtp, outage):
     if type(smtp) is not dict or type(outage) is not dict:return False
     if not all(smtp.get(k) is True for k in ("clean_mailbox_witness","rejected_mail_absent",
         "jmap_clean_witness","jmap_rejected_mail_absent","actual_oversize_body_verified",
@@ -198,6 +205,31 @@ def valid_private_receipt(doc,pid):
         outage.get("post_outage_clean_data_code")==250 and
         outage.get("post_outage_mailbox_verified") is True and
         smtp.get("public_cutover") is False and outage.get("public_cutover") is False)
+def valid_recent_private_qualification(doc, pid, now, historical, history_hash,
+                                       registry_hash, grant_hash):
+    # Recent private QA is never fresh registry readback, a new owner grant,
+    # proof of public TLS, or a public promotion.
+    if not (type(doc) is dict and set(doc)=={
+        "scope", "candidate_pid", "verified_at", "historical_activation_sha256",
+        "registry_receipt_sha256", "grant_sha256", "smtp", "scanner_outage",
+        "public_cutover", "fresh_registry_readback_verified", "production_ready"}
+        and doc["scope"]=="CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY"
+        and type(pid) is int and pid>1 and
+        type(doc["candidate_pid"]) is int and doc["candidate_pid"]==pid and
+        type(doc["verified_at"]) is int and now-900<=doc["verified_at"]<=now
+        and doc["historical_activation_sha256"]==history_hash
+        and doc["registry_receipt_sha256"]==registry_hash
+        and doc["grant_sha256"]==grant_hash
+        and doc["public_cutover"] is False
+        and doc["fresh_registry_readback_verified"] is False
+        and doc["production_ready"] is False):return False
+    if type(historical) is not dict:return False
+    previous_pid=historical.get("candidate_pid")
+    if type(previous_pid) is not int or not valid_private_receipt(historical, previous_pid):
+        return False
+    return valid_smtp_qa(doc["smtp"],doc["scanner_outage"])
+
+
 def candidate_identity(pid):
     if pid<=1:return False
     try:
@@ -232,7 +264,8 @@ def collect():
         "units":{n:{"active":s["ActiveState"],"loaded":s["LoadState"]} for n,s in states.items()},
         "listeners":observed,"private_smtp_receipt_verified":False,
         "public_ip_local":False,"dns":None,"queue":None,"incumbent_tls":None,
-        "public_cutover":False,"production_ready":False,"host_mutation":False}
+        "public_cutover":False,"production_ready":False,"host_mutation":False,
+        "current_private_requalification_verified":False}
     if tools["ip"]:report["public_ip_local"]=local_ip(run([TOOLS["ip"],"-j","-4","addr","show"]))
     if tools["dig"]:
         try:
@@ -242,13 +275,27 @@ def collect():
         except (OSError,ValueError,Refused,subprocess.SubprocessError):report["dns_query_failed"]=True
     if tools["postqueue"]:
         report["queue"]=queue_counts(run([TOOLS["postqueue"],"-j"]))
+    historical_doc=None
+    historical_hash=None
     try:
-        doc,digest=trusted_receipt(RECEIPT)
-        if valid_private_receipt(doc,pid) and report["candidate_binary_verified"] and observed["private_candidate_listeners_exact"]:
+        historical_doc,historical_hash=trusted_receipt(RECEIPT)
+        if valid_private_receipt(historical_doc,pid) and report["candidate_binary_verified"] and observed["private_candidate_listeners_exact"]:
             report["private_smtp_receipt_verified"]=True
-            report["private_smtp_receipt_sha256"]=digest
+            report["private_smtp_receipt_sha256"]=historical_hash
     except FileNotFoundError:pass
     except (OSError,ValueError,Refused):report["private_smtp_receipt_invalid"]=True
+    try:
+        fresh,fresh_hash=trusted_receipt(REQUAL_RECEIPT)
+        _,registry_hash=trusted_receipt(REGISTRY_RECEIPT)
+        _,grant_hash=trusted_receipt(GRANT_RECEIPT)
+        if (report["candidate_binary_verified"] and observed["private_candidate_listeners_exact"]
+            and valid_recent_private_qualification(fresh,pid,int(time.time()),historical_doc,
+                                                   historical_hash,registry_hash,grant_hash)):
+            report["private_smtp_receipt_verified"]=True
+            report["current_private_requalification_verified"]=True
+            report["private_smtp_receipt_sha256"]=fresh_hash
+    except FileNotFoundError:pass
+    except (OSError,ValueError,Refused):report["private_requalification_receipt_invalid"]=True
     if report["public_ip_local"] and observed["public_port25_observed"]:
         try:report["incumbent_tls"]=incumbent_tls()
         except (OSError,ValueError,smtplib.SMTPException,Refused):
