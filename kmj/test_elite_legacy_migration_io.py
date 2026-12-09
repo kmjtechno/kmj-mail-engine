@@ -79,12 +79,12 @@ class MigrationIOTests(unittest.TestCase):
         self.assertTrue((HERE/"elite-legacy-migration-io.py").is_file(),
                         "private migration I/O implementation missing")
         return load("elite-legacy-migration-io")
-    def fixture(self,m):
+    def fixture(self,m,san="IP:127.0.0.1"):
         td=tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         root=Path(td.name);cert=root/"cert.pem";key=root/"key.pem"
         subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
-            "-subj","/CN=Disposable fixture","-addext","subjectAltName=IP:127.0.0.1",
+            "-subj","/CN=Disposable fixture","-addext","subjectAltName="+san,
             "-keyout",str(key),"-out",str(cert)],check=True,capture_output=True)
         pem=cert.read_text()
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(cert,key)
@@ -131,6 +131,48 @@ class MigrationIOTests(unittest.TestCase):
         t=self.transport(m,pem,pin)
         with self.assertRaises(ValueError):t.session()
         with self.assertRaises(m.Refused):t.upload(RAW)
+
+    def test_public_dns_certificate_on_fixed_loopback_no_dns_lookup(self):
+        m=self.impl();server,pem,pin=self.fixture(m,"DNS:mail.kmjtechno.com")
+        contract=load("elite-legacy-mail-migration-contract")
+        # Disposable fixture CA models a trust-store root. Production mode
+        # itself accepts no private CA argument.
+        ctx=ssl.create_default_context(cadata=pem)
+        with patch.object(m.ssl,"create_default_context",return_value=ctx) as factory:
+            t=m.PrivateTransport(contract,"fixture-only",None,pin,
+                                 lambda:True,lambda:True,"inbox",public_tls=True)
+            factory.assert_called_once_with()
+        self.assertEqual(t.session()["username"],m.OWNER)
+        self.assertEqual(server.seen,[("GET","/jmap/session")])
+
+    def test_public_tls_wrong_name_or_pin_never_sends_credentials(self):
+        m=self.impl();server,pem,pin=self.fixture(m,"DNS:wrong.example.test")
+        contract=load("elite-legacy-mail-migration-contract")
+        ctx=ssl.create_default_context(cadata=pem)
+        with patch.object(m.ssl,"create_default_context",return_value=ctx):
+            t=m.PrivateTransport(contract,"fixture-only",None,pin,
+                                 lambda:True,lambda:True,"inbox",public_tls=True)
+        with self.assertRaises(m.Refused):t.session()
+        self.assertEqual(server.seen,[])
+        with self.assertRaises(m.Refused):
+            m.PrivateTransport(contract,"fixture-only",pem,pin,
+                               lambda:True,lambda:True,"inbox",public_tls=True)
+        with self.assertRaises(m.Refused):
+            m.PrivateTransport(contract,"fixture-only",None,pin,
+                               lambda:True,lambda:True,"inbox")
+        ctx.check_hostname=False
+        with self.assertRaises(m.Refused):
+            m.LoopbackPublicTLS(ctx,2)
+
+    def test_public_tls_correct_name_wrong_pin_blocks_auth(self):
+        m=self.impl();server,pem,_=self.fixture(m,"DNS:mail.kmjtechno.com")
+        contract=load("elite-legacy-mail-migration-contract")
+        ctx=ssl.create_default_context(cadata=pem)
+        with patch.object(m.ssl,"create_default_context",return_value=ctx):
+            t=m.PrivateTransport(contract,"fixture-only",None,"0"*64,
+                                 lambda:True,lambda:True,"inbox",public_tls=True)
+        with self.assertRaises(m.Refused):t.session()
+        self.assertEqual(server.seen,[])
 
     def test_mutations_and_other_account_are_never_sent(self):
         m=self.impl();server,pem,pin=self.fixture(m);t=self.transport(m,pem,pin)
