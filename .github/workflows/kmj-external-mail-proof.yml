@@ -1,0 +1,24 @@
+name: KMJ External Mail Receipt Proof Contract
+on:
+  pull_request:
+    paths:
+      - 'kmj/elite-mail-public-external-delivery-witness.py'
+      - 'kmj/test_elite_mail_public_external_delivery_witness.py'
+      - '.github/workflows/kmj-external-mail-proof.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  external-mail-witness:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify fail-closed external MIME witness contracts (offline only)
+        run: |
+          python3 -B -m py_compile kmj/elite-mail-public-external-delivery-witness.py kmj/test_elite_mail_public_external_delivery_witness.py
+          python3 -B -m unittest discover -s kmj -p test_elite_mail_public_external_delivery_witness.py -v
+          echo 'KMJ_EXTERNAL_MAIL_PROOF=OFFLINE_TEST_ONLY_NOT_DELIVERY'
