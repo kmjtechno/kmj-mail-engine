@@ -14,7 +14,7 @@ class Registry:
         self.state="s1"
         self.cert={"id":"cert1","certificate":{"@type":"Text","value":"old-pem"},
                    "privateKey":{"@type":"Text","secret":"TEST_ONLY"}}
-        self.settings={"id":"singleton","defaultHostname":m.HOST,"defaultCertificateId":"cert1"}
+        self.settings={"id":"singleton","defaultHostname":m.HOST,"defaultCertificateId":"cert1","includeSecrets":False}
         self.calls=[]
         self.extra=False
         self.uncertain=False
@@ -65,9 +65,42 @@ class Transition(unittest.TestCase):
         self.assertFalse(r["public_cutover"])
         self.assertFalse(r["public_tls_handshake_verified"])
         self.assertFalse(r["production_ready"])
-        old_reads=[a for o,p,a in self.reg.calls if o=="Certificate" and p=="get"][:2]
-        self.assertTrue(all("privateKey" not in a["properties"] for a in old_reads))
+        certificate_reads=[a for o,p,a in self.reg.calls if o=="Certificate" and p=="get"]
+        self.assertTrue(certificate_reads)
+        self.assertTrue(all(a["properties"]==["id","certificate"] for a in certificate_reads))
+        settings_reads=[a for o,p,a in self.reg.calls if o=="SystemSettings" and p=="get"]
+        self.assertTrue(all(a["ids"]==["singleton"] and
+                            "includeSecrets" in a["properties"] for a in settings_reads))
+        self.assertTrue(r["certificate_file_readback"])
+        self.assertFalse(r["private_key_registry_readback_verified"])
+        self.assertTrue(r["private_key_host_attestation_required"])
+        self.assertFalse(r["systemd_credential_restart_and_tls_reload_verified"])
         self.assertNotIn("TEST_ONLY",str(r)+str(self.intents))
+    def test_secret_export_would_block_prior_to_any_registry_write(self):
+        # Stalwart's admin API can optionally disclose SecretText via a
+        # singleton setting. Never use that mode in our TLS handoff.
+        for enabled in (True,1,None):
+            with self.subTest(enabled=enabled):
+                self.reg.settings["includeSecrets"]=enabled
+                with self.assertRaisesRegex(m.Refused,"SECRET_EXPORT_ENABLED"):
+                    self.apply()
+                self.assertEqual(self.reg.writes(),[])
+        self.reg.settings["includeSecrets"]=False
+
+    def test_rollback_and_public_readback_never_request_private_key(self):
+        # A realistic management API deliberately redacts SecretText. The
+        # transaction must not require privateKey GET for either direction.
+        self.apply()
+        with patch.object(m,"leaf",return_value=m.OLD_LEAF):
+            result=m.rollback(self.reg,self.guard,self.intent,expected_id="cert1",
+                              old_digest=m.OLD_LEAF,old_certificate_pem="old-pem",
+                              old_private_key="TEST_ONLY",rollback_material_verified=True)
+        self.assertEqual(len(self.reg.writes()),2)
+        self.assertEqual(len([a for o,p,a in self.reg.calls if o=="Certificate" and
+                              p=="get" and "privateKey" in a["properties"]]),0)
+        self.assertFalse(result["private_tls_handshake_verified"])
+        self.assertFalse(result["production_ready"])
+
     def test_duplicate_or_default_drift_blocks_writes(self):
         self.reg.extra=True
         with self.assertRaisesRegex(m.Refused,"SINGLE_OBJECT"):
