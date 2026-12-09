@@ -9,7 +9,7 @@ permitted mutation is importing one verified original into its own Inbox.
 from typing import Callable
 
 def import_verified(contract, plan, transport, scan: Callable, assert_lease: Callable,
-                    *, archive_scope=None, verify_only=False):
+                    *, archive_scope=None, verify_only=False, scan_archive_pending=False):
     """Fail closed on ambiguity; never retry an uncertain mutating request.
 
     transport implements session(), call(method,args), upload(raw), and
@@ -39,7 +39,9 @@ def import_verified(contract, plan, transport, scan: Callable, assert_lease: Cal
     # independently discovered folder, not ignore arbitrary other mail.
     known={}
     archive_mid=None
-    need(type(verify_only) is bool,"MIGRATION_VERIFY_MODE")
+    need(type(verify_only) is bool and type(scan_archive_pending) is bool and
+         (not scan_archive_pending or (archive_scope is not None and not verify_only)),
+         "MIGRATION_VERIFY_MODE")
     if archive_scope is not None:
         archive,archive_plan,archive_mid=archive_scope
         need(type(archive_plan) is archive.ArchivePlan and
@@ -108,6 +110,17 @@ def import_verified(contract, plan, transport, scan: Callable, assert_lease: Cal
              and receipt["status"]=="CLEAN" and receipt["sha256"]==message.raw_sha256,
              "MIGRATION_SCAN_NOT_PROVEN")
         scanned[message.raw_sha256]=receipt["sha256"]
+    # Combined migration must fail before its first upload when a pending
+    # inert archive message fails scanning, not after Inbox has been changed.
+    # Archive importer still independently scans exact bytes before its writes.
+    if scan_archive_pending:
+        for digest,item in known.items():
+            if digest not in rows:
+                guard()
+                receipt=scan(item.mime)
+                need(type(receipt) is dict and set(receipt)=={"status","sha256"}
+                     and receipt["status"]=="CLEAN" and receipt["sha256"]==digest,
+                     "MIGRATION_COMBINED_ARCHIVE_SCAN_NOT_PROVEN")
     for message in pending:
         guard()
         # Read back immediately before each mutation. Unexpected target contents,
@@ -216,7 +229,8 @@ def import_combined(mail,archive,archive_importer,snapshot,bundle,inbox_transpor
             guard();return self.peer.download(blob,size)
 
     inbox=BoundPeer(inbox_transport);arch=BoundPeer(archive_transport,True)
-    inbox_result=import_verified(mail,bundle.inbox,inbox,scan,assert_lease,archive_scope=scope)
+    inbox_result=import_verified(mail,bundle.inbox,inbox,scan,assert_lease,
+                                 archive_scope=scope,scan_archive_pending=True)
     archive_result=archive_importer.import_archive(archive,mail,bundle.archive,arch,scan,assert_lease)
     # Repeat the full-account observation without any ability to import.
     # Both exact sets must be present, with no unrelated messages or flags.
