@@ -69,4 +69,35 @@ class PublicPreflightTests(unittest.TestCase):
         self.assertFalse(m.valid_private_receipt(dict(doc,smtp=dict(smtp,actual_oversize_body_verified=False)),123))
         self.assertFalse(m.valid_private_receipt(dict(doc,scanner_outage=dict(doc["scanner_outage"],
             outage_data_code=250)),123))
+
+    def test_current_qualification_is_recent_pid_bound_and_private_only(self):
+        smtp={k:True for k in ("clean_mailbox_witness","rejected_mail_absent",
+            "jmap_clean_witness","jmap_rejected_mail_absent","actual_oversize_body_verified",
+            "oversize_declared_size_denied","unauthenticated_relay_denied",
+            "authenticated_relay_denied","unknown_recipient_denied","outage_verified")}
+        smtp.update(clean_data_code=250,eicar_data_code=550,
+                    oversize_data_code=552,public_cutover=False)
+        outage={"outage_data_code":451,"deferred_message_not_delivered":True,
+                "post_outage_clean_data_code":250,"post_outage_mailbox_verified":True,
+                "public_cutover":False}
+        old={"scope":"ACTUAL_PRIVATE_NATIVE_MILTER_START_AND_SMTP",
+             "candidate_pid":33,"durable_signed_restart_verified":True,
+             "registry_readback_verified":True,"fresh_backup_restore_verified":True,
+             "smtp":smtp,"scanner_outage":outage,"public_cutover":False}
+        recent={"scope":"CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY",
+                "candidate_pid":44,"verified_at":123456,
+                "historical_activation_sha256":"a"*64,
+                "registry_receipt_sha256":"b"*64,"grant_sha256":"c"*64,
+                "smtp":smtp,"scanner_outage":outage,"public_cutover":False,
+                "fresh_registry_readback_verified":False,"production_ready":False}
+        check=lambda doc,pid,now,history=old:m.valid_recent_private_qualification(
+            doc,pid,now,history,"a"*64,"b"*64,"c"*64)
+        self.assertTrue(check(recent,44,123457))
+        self.assertFalse(check(recent,33,123457))
+        self.assertFalse(check(recent,44,124357))
+        self.assertFalse(check(dict(recent,verified_at=123458),44,123457))
+        self.assertFalse(check(dict(recent,production_ready=True),44,123457))
+        self.assertFalse(check(dict(recent,grant_sha256="d"*64),44,123457))
+        self.assertFalse(check(dict(recent,extra="unknown"),44,123457))
+        self.assertFalse(check(recent,44,123457,dict(old,registry_readback_verified=False)))
 if __name__=="__main__":unittest.main()
