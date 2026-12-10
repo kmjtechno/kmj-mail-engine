@@ -110,19 +110,46 @@ class PublicPreflightTests(unittest.TestCase):
 
     def test_spf_early_all_cannot_be_disguised_by_terminal_minus_all(self):
         base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n")
-        for spf in (
-            '"v=spf1 ip4:'+m.IP+' +all -all"\n',
-            '"v=spf1 all ip4:'+m.IP+' -all"\n',
-            '"v=spf1 ip4:'+m.IP+' ~all -all"\n',
+        for spf,explicit in (
+            ('"v=spf1 ip4:'+m.IP+' +all -all"\n',True),
+            ('"v=spf1 all ip4:'+m.IP+' -all"\n',False),
+            ('"v=spf1 ip4:'+m.IP+' ~all -all"\n',True),
         ):
             with self.subTest(spf=spf):
                 out=m.dns_report(*base,spf,'"v=DMARC1; p=reject"\n',"")
-                self.assertTrue(out["spf_explicit_elite_ip"])
+                self.assertEqual(out["spf_explicit_elite_ip"],explicit)
                 self.assertFalse(out["spf_hardfail_policy_advertised"])
         good=m.dns_report(*base,'"v=spf1 ip4:'+m.IP+' -all"\n',
                           '"v=DMARC1; p=reject"\n',"")
         self.assertTrue(good["spf_hardfail_policy_advertised"])
         self.assertFalse(good["external_delivery_verified"])
+
+    def test_spf_negative_or_broad_ip4_is_not_elite_authorization(self):
+        base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n")
+        unsafe=(
+            '-ip4:'+m.IP+' -all',
+            '~ip4:'+m.IP+' -all',
+            '?ip4:'+m.IP+' -all',
+            'ip4:0.0.0.0/0 -all',
+            'ip4:'+m.IP+'/24 -all',
+            'ip4:'+m.IP+'/31 -all',
+            '-ip4:'+m.IP+' ip4:'+m.IP+' -all',
+            '~ip4:'+m.IP+'/24 ip4:'+m.IP+' -all',
+            'all ip4:'+m.IP+' -all',
+        )
+        for terms in unsafe:
+            with self.subTest(terms=terms):
+                out=m.dns_report(*base,'"v=spf1 '+terms+'"\n',
+                                 '"v=DMARC1; p=reject"\n',EMPTY_AAAA_OK)
+                self.assertFalse(out["spf_explicit_elite_ip"])
+                self.assertFalse(out["spf_hardfail_policy_advertised"])
+                self.assertFalse(out["external_delivery_verified"])
+        for terms in ('ip4:'+m.IP+' -all','+ip4:'+m.IP+'/32 -all'):
+            out=m.dns_report(*base,'"v=spf1 '+terms+'"\n',
+                             '"v=DMARC1; p=reject"\n',EMPTY_AAAA_OK)
+            self.assertTrue(out["spf_explicit_elite_ip"])
+            self.assertTrue(out["spf_hardfail_policy_advertised"])
+            self.assertFalse(out["external_delivery_verified"])
 
     def test_silent_aaaa_is_not_proven_when_dns_rcode_is_unknown(self):
         good=EMPTY_AAAA_OK
