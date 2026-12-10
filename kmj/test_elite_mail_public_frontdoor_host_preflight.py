@@ -175,4 +175,32 @@ class PublicPreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(m.Refused,"OWNER_SIGNATURE"):
                 m.verify_owner_signature(public,b"changed",signature)
 
+    def test_postfix_master_proof_allows_only_exact_inherited_holders(self):
+        state={"Id":m.POSTFIX_INSTANCE,"LoadState":"loaded","ActiveState":"active",
+               "SubState":"running","MainPID":"0","ControlGroup":m.POSTFIX_CGROUP,
+               "NeedDaemonReload":"no"}
+        proof={42:("master",1,(0,0,0,0),"boot-master",1,2),
+               43:("smtpd",42,(100,100,100,100),"boot-child",1,3)}
+        rows=(("0.0.0.0",25,frozenset({42,43})),("::",25,frozenset({42})))
+        self.assertEqual(m.resolve_postfix_owner(rows,state,proof.__getitem__),(42,proof))
+        self.assertEqual(m.resolve_postfix_owner(rows,dict(state,MainPID="42"),proof.__getitem__)[0],42)
+        for changed in (dict(state,MainPID="43"),dict(state,ControlGroup="/foreign"),
+                        dict(state,NeedDaemonReload="yes"),dict(state,ActiveState="inactive")):
+            with self.assertRaises(m.Refused):
+                m.resolve_postfix_owner(rows,changed,proof.__getitem__)
+        for bad in ((("0.0.0.0",25,frozenset({43})),),
+                    (("0.0.0.0",25,frozenset()),),
+                    (rows[0],("::",25,frozenset({43})))):
+            with self.assertRaises(m.Refused):
+                m.resolve_postfix_owner(bad,state,proof.__getitem__)
+        wrong=dict(proof);wrong[43]=("smtpd",99,(100,100,100,100),"boot-child",1,3)
+        with self.assertRaisesRegex(m.Refused,"FOREIGN_HOLDER"):
+            m.resolve_postfix_owner(rows,state,wrong.__getitem__)
+        calls={}
+        def drift(pid):
+            calls[pid]=calls.get(pid,0)+1
+            return proof[pid] if calls[pid]==1 else (*proof[pid][:-1],999)
+        with self.assertRaisesRegex(m.Refused,"OWNER_DRIFT"):
+            m.resolve_postfix_owner(rows,state,drift)
+
 if __name__=="__main__":unittest.main()
