@@ -6,6 +6,7 @@ import socket
 import struct
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -65,6 +66,44 @@ class ProxyServiceTests(unittest.TestCase):
         with patch.object(m.Path,"read_bytes",return_value=b""):
             with self.assertRaisesRegex(m.Refused,"FRONTDOOR_PIN"):
                 m.reviewed_frontdoor_blob()
+
+    def test_nonroot_named_service_gid_may_differ_from_uid(self):
+        # Named system users/groups have separate assigned numeric IDs.
+        uid,gid=987,995
+        values={"Uid":[str(uid)]*4,"Gid":[str(gid)]*4,
+                "Groups":[str(gid)],"CapEff":["0000000000000400"],
+                "CapPrm":["0000000000000400"],"CapBnd":["0000000000000400"],
+                "CapAmb":["0000000000000400"],"NoNewPrivs":["1"]}
+        with patch.object(m.pwd,"getpwnam",return_value=SimpleNamespace(
+                  pw_uid=uid,pw_gid=gid)),patch.object(m.grp,"getgrnam",
+                  return_value=SimpleNamespace(gr_gid=gid)),patch.object(
+                  m.grp,"getgrgid",return_value=SimpleNamespace(gr_name=m.ACCOUNT)):
+            self.assertEqual(m.dedicated_group(uid),gid)
+        self.assertTrue(m.check_process_credentials(values,uid,gid))
+        for name,bad in (
+            ("Uid",["0"]*4),
+            ("Uid",[str(uid)]*3+["0"]),
+            ("Gid",[str(uid)]*4),
+            ("Gid",[str(gid)]*3+["0"]),
+            ("Groups",[str(gid),"0"]),
+            ("Groups",[str(gid),"999"]),
+            ("NoNewPrivs",["0"]),
+        ):
+            with self.subTest(name=name,bad=bad):
+                with self.assertRaisesRegex(m.Refused,"PROCESS_IDENTITY"):
+                    m.check_process_credentials(dict(values,**{name:bad}),uid,gid)
+        with patch.object(m.pwd,"getpwnam",return_value=SimpleNamespace(
+                  pw_uid=uid,pw_gid=gid)),patch.object(m.grp,"getgrnam",
+                  return_value=SimpleNamespace(gr_gid=gid+1)),patch.object(
+                  m.grp,"getgrgid",return_value=SimpleNamespace(gr_name=m.ACCOUNT)):
+            with self.assertRaisesRegex(m.Refused,"GROUP_SCOPE"):
+                m.dedicated_group(uid)
+        with patch.object(m.pwd,"getpwnam",return_value=SimpleNamespace(
+                  pw_uid=uid,pw_gid=gid)),patch.object(m.grp,"getgrnam",
+                  return_value=SimpleNamespace(gr_gid=gid)),patch.object(
+                  m.grp,"getgrgid",return_value=SimpleNamespace(gr_name="shared")):
+            with self.assertRaisesRegex(m.Refused,"GROUP_SCOPE"):
+                m.dedicated_group(uid)
 
     def test_effective_unit_rejects_generic_root_and_unreviewed_override(self):
         d=fixture_state();self.assertEqual(m.validate_state(d),PID)
