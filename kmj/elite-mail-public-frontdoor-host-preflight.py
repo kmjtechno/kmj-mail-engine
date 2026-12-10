@@ -171,7 +171,21 @@ def txt_lines(raw):
         tokens=re.findall(r'"([^"\\]*)"',line)
         if tokens and re.fullmatch(r'\s*(?:"[^"\\]*"\s*)+',line):result.append("".join(tokens))
     return result
-def dns_report(a,mx,ptr,spf,dmarc):
+def dmarc_reject_policy_advertised(records):
+    """Advisory DNS policy, not proof that recipients enforce DMARC."""
+    if len(records)!=1:return False
+    tags={}
+    for part in records[0].split(";"):
+        part=part.strip()
+        if not part:continue
+        name,sep,value=part.partition("=")
+        key=name.strip().lower();value=value.strip().lower()
+        if (not sep or not re.fullmatch("[a-z][a-z0-9]*",key)
+            or key in tags or not value or len(value)>1024):return False
+        tags[key]=value
+    return tags.get("v")=="dmarc1" and tags.get("p")=="reject"
+
+def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     addrs=set()
     for row in a.splitlines():
         try:addrs.add(str(ipaddress.IPv4Address(row.strip())))
@@ -189,11 +203,18 @@ def dns_report(a,mx,ptr,spf,dmarc):
             if item.startswith("ip4:"):
                 try:explicit=explicit or ipaddress.IPv4Address(IP) in ipaddress.IPv4Network(item[4:],strict=False)
                 except ValueError:pass
-    return {"mail_a_exact":addrs=={IP},"mx_only_native_hostname":bool(targets) and
-              all(name==HOST for _,name in targets),
+    dmarc_records=[x for x in txt_lines(dmarc) if x.lower().startswith("v=dmarc1;")]
+    # DNS response must explicitly include a successful AAAA lookup. A missing
+    # observation is not evidence that IPv6 delivery can't reach another MTA.
+    return {"mail_a_exact":addrs=={IP},
+            "mail_aaaa_absent":type(aaaa) is str and not aaaa.strip(),
+            "mx_only_native_hostname":bool(targets) and all(name==HOST for _,name in targets),
             "ptr_matches_mail_hostname":{x.rstrip(".").lower() for x in ptr.splitlines()}=={HOST},
             "spf_explicit_elite_ip":explicit,
-            "dmarc_record_present":len([x for x in txt_lines(dmarc) if x.lower().startswith("v=dmarc1;")])==1,
+            "spf_hardfail_policy_advertised":len(spf_records)==1 and
+                spf_records[0].lower().split()[-1]=="-all",
+            "dmarc_record_present":len(dmarc_records)==1,
+            "dmarc_reject_policy_advertised":dmarc_reject_policy_advertised(dmarc_records),
             "external_delivery_verified":False}
 def queue_counts(raw):
     count=0;recipients=0
@@ -428,7 +449,7 @@ def collect(quiescent_directory=None):
         try:
             def dig(name,kind):return run([TOOLS["dig"],"+time=3","+tries=1","+short",name,kind])
             ptr=run([TOOLS["dig"],"+time=3","+tries=1","+short","-x",IP])
-            report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"))
+            report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"),dig(HOST,"AAAA"))
         except (OSError,ValueError,Refused,subprocess.SubprocessError):report["dns_query_failed"]=True
     if tools["postqueue"]:
         report["queue"]=queue_counts(run([TOOLS["postqueue"],"-j"]))
