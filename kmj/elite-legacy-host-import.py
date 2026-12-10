@@ -40,6 +40,12 @@ PINS={
     "elite-mail-native-scanner-install":"229ff7a3581f32234c8a4c55722ba48e61ac2aa8",
 }
 DB="kmj_platform_final_cutover_20261011"
+APP_CURRENT=Path("/home/kmjprod/current/apps/platform")
+PLATFORM_SOURCE_PINS={
+    "app/Console/Commands/LegacyMailSnapshotCommand.php":"f82bd036bb45b473f080a8e6c5b8b4b90773ae31",
+    "app/Services/Mail/LegacyMailSnapshot.php":"0dd028b148ffcc099fd167669f3e6364b13bb66b",
+    "app/Services/Mail/LegacyMailSnapshotFile.php":"e0801a38b4b3722d5b8cbfe9cbc9f63e2cf72303",
+}
 SCOPE="OWNER_FREEZE_LEGACY_MAIL_WRITES_AND_PRIVATE_IMPORT_V1"
 SCOPE_UNIT="kmj-mail-legacy-import.scope"
 CGROUP="/system.slice/"+SCOPE_UNIT
@@ -194,12 +200,71 @@ def source_evidence(source,backup,m):
     need(claim==digest+"  "+str(archive),"IMPORT_SOURCE_BACKUP_DIGEST")
     return bundle,manifest,tables,digest
 
+def platform_source():
+    app=APP_CURRENT.resolve(strict=True)
+    need(app.parent.name=="apps" and app.name=="platform" and
+         app.parent.parent.parent==Path("/home/kmjprod/releases") and
+         re.fullmatch(r"platform-[a-f0-9]{12}",app.parent.parent.name),
+         "IMPORT_PLATFORM_RELEASE_SCOPE")
+    owner=pwd.getpwnam("kmjprod")
+    for name,pin in PLATFORM_SOURCE_PINS.items():
+        path=app/name
+        need(path.resolve(strict=True)==path,"IMPORT_PLATFORM_SOURCE_LINK")
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as f:
+            s=os.fstat(f.fileno());raw=f.read(262145)
+            need(stat.S_ISREG(s.st_mode) and s.st_uid in (0,owner.pw_uid)
+                 and not s.st_mode&0o022 and s.st_nlink==1 and
+                 len(raw)==s.st_size<=262144 and blob(raw)==pin,
+                 "IMPORT_PLATFORM_SOURCE_PIN")
+    need((app/"artisan").is_file() and not (app/"artisan").is_symlink(),
+         "IMPORT_PLATFORM_ARTISAN")
+    return app,owner
+
+def verify_frozen_snapshot(attempt,bundle):
+    # Re-export privately under the actual source-table locks. The initial
+    # snapshot and dump were captured at different times; equal manifests
+    # alone cannot prove that earlier exported MIME reflects the locked DB.
+    app,owner=platform_source()
+    command=["/usr/bin/setpriv","--reuid=kmjprod","--regid="+str(owner.pw_gid),
+             "--init-groups","/usr/bin/php"]
+    identity_code=('require "vendor/autoload.php"; $a=require "bootstrap/app.php"; '
+        '$a->make(Illuminate\\Contracts\\Console\\Kernel::class)->bootstrap(); '
+        '$c=Illuminate\\Support\\Facades\\DB::connection(); '
+        '$h=$c->getConfig("host"); $p=$c->getConfig("port"); '
+        '$r=$c->selectOne("SELECT current_database() AS db, current_setting(\'port\') AS port"); '
+        'if(!is_string($h)||!in_array($h,["127.0.0.1","localhost","/var/run/postgresql"],true)'
+        '|| (string)$p!=="5432" || $r->db!=="'+DB+'" || (string)$r->port!=="5432") exit(2); '
+        'echo "SOURCE_DB_OK";')
+    proc=subprocess.run([*command,"-r",identity_code],cwd=app,env=ENV,
+        stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+        timeout=30,check=False)
+    need(proc.returncode==0 and proc.stdout==b"SOURCE_DB_OK","IMPORT_PLATFORM_SOURCE_DB")
+    dest=attempt/"frozen-snapshot.json"
+    fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    os.close(fd)
+    # Static shell only opens the inherited descriptor before dropping UID.
+    # The filename and numeric GID are positional arguments, never code.
+    script=('exec /usr/bin/setpriv --reuid=kmjprod --regid="$2" --init-groups '
+            '/usr/bin/php artisan kmj:mail:legacy-snapshot '
+            '--confirm=OWNER_EXPORT_LEGACY_MAIL_LOCAL_ONLY 3<>"$1"')
+    proc=subprocess.run(["/bin/bash","-c",script,"kmj-frozen-snapshot",
+        str(dest),str(owner.pw_gid)],cwd=app,env=ENV,stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=120,check=False)
+    need(proc.returncode==0 and b"KMJ_LEGACY_SNAPSHOT=LOCAL_EXPORT_ONLY" in proc.stdout
+         and len(proc.stdout)<=4096,"IMPORT_PLATFORM_SNAPSHOT_RECHECK")
+    need(file_digest(dest,96*1024*1024)==bundle.snapshot_sha256 and platform_source()[0]==app,
+         "IMPORT_FROZEN_SNAPSHOT_CHANGED")
+    return True
+
 class SourceFreeze:
     """Hold exact legacy-mail table SHARE locks, never write source rows.
     A signed grant explicitly admits this bounded temporary write freeze.
     NOWAIT on admission; server timeout releases the lock if the driver dies.
     """
     def __init__(self,tables):
+        need(3<=len(tables)<=100 and len(set(tables))==len(tables)
+             and all(TABLE_RE.fullmatch(t) for t in tables),"IMPORT_SOURCE_LOCK_SCOPE")
         self.tables=tables;self.proc=None;self.pid=None
     def __enter__(self):
         names=", ".join('public."'+t+'"' for t in self.tables)
@@ -354,7 +419,7 @@ def request(expected,*,bundle,manifest,backup_digest,backup_name,driver,until,no
         "inbox_plan_sha256":bundle.inbox.source_sha256,
         "archive_plan_sha256":bundle.archive.digest_sha256,
         "originals":len(bundle.inbox.messages),"archive_copies":len(bundle.archive.messages),
-        "driver_sha256":sha(driver),"dependencies":PINS,
+        "driver_sha256":sha(driver),"dependencies":PINS,"platform_source_pins":PLATFORM_SOURCE_PINS,
         "local_source_restore_owner_witness":True,"temporary_source_write_freeze":True,
         "public_cutover":False,"issued_at":now,"expires_at":min(now+MAX_WINDOW,until)}
 def validate_grant(raw,expected,now):
@@ -410,7 +475,8 @@ def main():
     # Read-only exact historical authority; no repeated SMTP QA or registry change.
     observed=r.requalify(i,mode="prepare",own_path=attempt/"elite-private-milter-requalification.py")
     bundle,manifest,tables,backup_digest=source_evidence(source,backup,m)
-    need(current_manifest(tables)==manifest,"IMPORT_SOURCE_CHANGED_SINCE_SNAPSHOT")
+    need(current_manifest(tables)==manifest and platform_source()[0].is_dir(),
+         "IMPORT_SOURCE_CHANGED_SINCE_SNAPSHOT")
     mods,files=i.package(i.SOURCES);a=mods[i.CONTRACT][0];g=mods[i.GUARD][0]
     d,p,boot,pins,until=a.original_authority()
     grant=i.read(ADMISSION/"grant.json",0o400,8192)
@@ -466,7 +532,8 @@ def main():
             digest=target_backup(attempt,d,p)
             need(authority() and fence.check(),"IMPORT_TARGET_AUTHORITY")
             with SourceFreeze(tables) as freeze:
-                need(current_manifest(tables)==manifest,"IMPORT_SOURCE_CHANGED_AFTER_FREEZE")
+                need(current_manifest(tables)==manifest and verify_frozen_snapshot(attempt,bundle)
+                     and freeze.check(),"IMPORT_SOURCE_CHANGED_AFTER_FREEZE")
                 def lease():
                     return authority() and fence.check() and freeze.check()
                 def target():
