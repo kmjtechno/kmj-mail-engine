@@ -262,7 +262,7 @@ def claim(nonce,inv,raw):
     fd=os.open(CLAIMS,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:os.fsync(fd)
     finally:os.close(fd)
-def authorize():
+def root_context():
     need(os.getuid()==os.geteuid()==0 and Path(__file__)==SELF
          and socket.gethostname().split(".")[0]=="KMJ-elite","PUBLIC_PROXY_ELITE_ROOT")
     a=module("elite-private-milter-admission-contract.py")
@@ -271,12 +271,96 @@ def authorize():
     egress=module("elite-mail-public-egress-fence.py")
     pf=module("public-proxy-pinned-preflight.py")
     gate=module("public-proxy-pinned-cutover-gate.py")
-    # Verify historic owner authority through the immutable original signed
-    # private admission; no trust in a newly supplied public key.
     d,p,_,pins,old_until=a.original_authority()
     admission=p.old("elite-private-runtime-install.py").load_admission()
     with admission.trusted_file(admission.KEY,4096) as f:key=f.read(4097)
     need(sha(key)==pins["owner_public_key_sha256"],"PUBLIC_PROXY_OWNER_KEY")
+    return service,fence,egress,pf,gate,admission,key,old_until
+def exact_artifacts(service):
+    own=read(SELF,0o444);unit_raw=read(service.UNIT_PATH,0o644);cfg=read(service.CONFIG,0o644)
+    need(unit_raw==service.unit() and cfg==service.config(),"PUBLIC_PROXY_ARTIFACT_PIN")
+    return {"guard_sha256":sha(own),"unit_sha256":sha(unit_raw),"config_sha256":sha(cfg),
+            "haproxy_binary_sha256":binary_hash(service.BINARY),
+            "fence_unit_sha256":sha(read(FENCE_PATH,0o644,65536))}
+def prepare():
+    """Print an unsigned request, never sign, claim, or change a service.
+
+    Root-only prebind inputs must already exist and contain reviewed,
+    actual rollback and pre-cutover evidence. Generate fresh TLS witnesses
+    while incumbent Postfix remains the real public port-25 owner. Output
+    the request plus witness bytes for owner review in a single JSON object.
+    Do not use this as cutover approval.
+    """
+    service,fence,egress,pf,gate,admission,key,old_until=root_context()
+    # Fixed local owner-approved inputs, not caller-supplied paths.
+    report_raw=read(DIR/"precutover-report.json",0o400,65536)
+    rollback_raw=read(DIR/"rollback-witness.json",0o400,65536)
+    preconditions(report_raw,sha(report_raw),gate)
+    artifacts=exact_artifacts(service)
+    fence_unit(artifacts["fence_unit_sha256"])
+    now=int(time.time())
+    need(now+WINDOW<=old_until,"PUBLIC_PROXY_PREPARE_HISTORICAL_WINDOW")
+    before=service.prebind_observation(pf)
+    state,recovery,candidate_pin,postfix_pid,postfix_identity=before
+    pid=int(state["MainPID"])
+    need(pid>1 and type(postfix_pid) is int and postfix_pid>1 and
+         type(postfix_identity) is tuple and len(postfix_identity)==6 and
+         type(postfix_identity[3]) is str and HEX.fullmatch(postfix_identity[3]) and
+         type(candidate_pin) is str and HEX.fullmatch(candidate_pin),
+         "PUBLIC_PROXY_PREPARE_PROCESS_PIN")
+    # The expected certificate digest is a separate root-owned reviewed
+    # input. Never derive the expected pin from an arbitrary peer certificate.
+    leaf=read(DIR/"expected-leaf.sha256",0o400,65)
+    need(re.fullmatch(rb"[a-f0-9]{64}\n",leaf),"PUBLIC_PROXY_PREPARE_LEAF")
+    leaf=leaf[:-1].decode("ascii")
+    uid=fence.identity();fence_readback=sha(fence.observe(uid))
+    blocks=egress.read_blocks();native_uid=egress.identity()
+    blocks_sha=sha(egress.canonical(list(blocks)))
+    rules_sha=sha(egress.rules(native_uid,blocks))
+    def stable():
+        return (int(time.time())<=now+300 and exact_artifacts(service)==artifacts
+            and read(DIR/"precutover-report.json",0o400,65536)==report_raw
+            and read(DIR/"rollback-witness.json",0o400,65536)==rollback_raw
+            and read(DIR/"expected-leaf.sha256",0o400,65)==(leaf+"\n").encode()
+            and service.prebind_observation(pf)==before
+            and fence.identity()==uid and sha(fence.observe(uid))==fence_readback)
+    need(stable(),"PUBLIC_PROXY_PREPARE_DRIFT")
+    egress.verify_existing(stable,expected_blocks_sha256=blocks_sha,expected_rules_sha256=rules_sha)
+    result=service.verify_backends(fence,pf,stable,
+         expected_helper_sha256=sha(read(service.SELF,0o444)),expected_leaf_sha256=leaf)
+    observed=int(time.time())
+    witness={"schema":"KMJ_PUBLIC_PROXY_PREBIND_WITNESS_V1","candidate_pid":pid,
+        "candidate_instance_sha256":candidate_pin,"postfix_instance_sha256":postfix_identity[3],
+        "observed_at":observed,"result":result}
+    witness_raw=canonical(witness)
+    h=dict(artifacts,owner_public_key_sha256=sha(key),
+           precutover_report_sha256=sha(report_raw),rollback_witness_sha256=sha(rollback_raw),
+           candidate_instance_sha256=candidate_pin,postfix_instance_sha256=postfix_identity[3],
+           proxy_fence_readback_sha256=fence_readback,egress_blocks_sha256=blocks_sha,
+           egress_rules_sha256=rules_sha,certificate_leaf_sha256=leaf,
+           native_backend_qa_sha256=sha(witness_raw))
+    egress.verify_existing(stable,expected_blocks_sha256=blocks_sha,expected_rules_sha256=rules_sha)
+    fence_unit(h["fence_unit_sha256"])
+    need(stable(),"PUBLIC_PROXY_PREPARE_FINAL_DRIFT")
+    issued=int(time.time())
+    need(issued+WINDOW<=old_until,"PUBLIC_PROXY_PREPARE_HISTORICAL_WINDOW")
+    g={"schema":"KMJ_PUBLIC_PROXY_START_GRANT_V1",
+       "scope":"OWNER_SIGNED_SINGLE_PUBLIC_PROXY_START_ONLY","host":"KMJ-elite",
+       "source_sha":SOURCE,"issued_at":issued,"expires_at":issued+WINDOW,
+       "nonce":os.urandom(16).hex(),"candidate_pid":pid,"hashes":h,
+       "module_git_blobs":dict(PINS),"planned_incoming_outage_authorized":True,
+       "start_only_no_retirement":True}
+    # The request explicitly proposes a planned outage for review; the
+    # proposal flag is not authority until independently signed by owner.
+    grant(canonical(g),issued,sha(key))
+    rollback_evidence(rollback_raw,g)
+    backend_evidence(witness_raw,g,service)
+    need(stable(),"PUBLIC_PROXY_PREPARE_OUTPUT_DRIFT")
+    return {"scope":"UNSIGNED_OWNER_REVIEW_REQUEST_ONLY","start_grant":g,
+            "native_backend_qa":witness,"signature_created":False,
+            "host_mutation":False,"public_cutover":False,"production_ready":False}
+def authorize():
+    service,fence,egress,pf,gate,admission,key,old_until=root_context()
     raw=read(DIR/"start-grant.json",0o400,8192)
     sig=read(DIR/"start-grant.sig",0o400,64)
     g=grant(raw,int(time.time()),sha(key));h=g["hashes"]
@@ -325,8 +409,11 @@ def authorize():
     print("KMJ_PUBLIC_PROXY_START=SIGNED_ONE_SHOT_GUARD_ONLY",flush=True)
 if __name__=="__main__":
     try:
-        need(sys.argv[1:]==["--authorize-systemd-start"],"PUBLIC_PROXY_FIXED_OPERATION")
-        authorize()
+        if sys.argv[1:]==["--prepare-unsigned-start-grant","--confirm","OWNER_PREPARE_PUBLIC_PROXY_REVIEW_ONLY"]:
+            print(json.dumps(prepare(),sort_keys=True),flush=True)
+        else:
+            need(sys.argv[1:]==["--authorize-systemd-start"],"PUBLIC_PROXY_FIXED_OPERATION")
+            authorize()
     except Exception as e:
         code=str(e) if type(e) is Refused else type(e).__name__.upper()
         if not re.fullmatch("[A-Z0-9_]{1,120}",code):code="PUBLIC_PROXY_REFUSED"
