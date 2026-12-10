@@ -40,7 +40,7 @@ PUBLIC=(25,465,587,993)
 PINS={
     "elite-private-milter-admission-contract.py":"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
     "elite-mail-public-proxy-service.py":"6e8c038aaee1ae7479e1a4902bffe22c8264e27b",
-    "elite-mail-public-proxy-fence.py":"497cbcdd0016884074f8f614811c04cb77e9b36f",
+    "elite-mail-public-proxy-fence.py":"b1b9f9538b0dea802ccfceef15de4b550da92ede",
     "elite-mail-public-egress-fence.py":"3dd76a02e1f0cac8581a5cd6fec1e30ff78f7493",
     # Copy the exact reviewed preflight and gate as distinct immutable
     # public-proxy package inputs; later preflight PRs cannot change them.
