@@ -132,4 +132,38 @@ class NativePrebindTests(unittest.TestCase):
                 with self.assertRaisesRegex(m.Refused,"PORT_OCCUPIED"):m.verify_incumbent(pf,grant()["hashes"])
         with patch.object(pf,"process_instance",return_value="b"*64):
             with self.assertRaisesRegex(m.Refused,"INCUMBENT_DRIFT"):m.verify_incumbent(pf,grant()["hashes"])
+    def test_rehearsal_is_native_uid_networkless_transient_only(self):
+        args=m.rehearsal_argv("a"*64,"b"*64)
+        self.assertEqual(args[0],"/usr/bin/systemd-run")
+        for x in ("--wait","--pipe","--collect","--unit="+m.REHEARSAL_UNIT,
+                  "--property=User=kmjmailprd","--property=Group=kmjmailprd",
+                  "--property=PrivateNetwork=yes","--property=IPAddressDeny=any",
+                  "--property=SocketBindDeny=any","--property=RestrictAddressFamilies=AF_UNIX",
+                  "--property=CapabilityBoundingSet=","--property=AmbientCapabilities="):
+            self.assertIn(x,args)
+        self.assertIn("--property=LoadCredential="+m.CERT_NAME+":"+str(m.CERT),args)
+        self.assertIn("--property=LoadCredential="+m.KEY_NAME+":"+str(m.KEY),args)
+        self.assertEqual(args[-3:],["--credential-rehearsal-child","a"*64,"b"*64])
+        self.assertNotIn(str(profile.RUNTIME),args)
+        with self.assertRaises(m.Refused):m.rehearsal_argv("bad","b"*64)
+    def test_rehearsal_no_false_candidate_or_live_claim(self):
+        material={m.SELF:b"source",m.CERT:b"cert",m.KEY:b"key"}
+        kw={"expected_helper_sha256":m.sha(material[m.SELF]),
+            "expected_cert_sha256":m.sha(material[m.CERT]),"expected_key_sha256":m.sha(material[m.KEY])}
+        with patch.object(m,"__file__",str(m.SELF)),patch.object(m.os,"getuid",return_value=0), \
+             patch.object(m.os,"geteuid",return_value=0),patch.object(m.socket,"gethostname",return_value="KMJ-elite"), \
+             patch.object(m,"trusted",side_effect=lambda path,*a,**k:material[path]), \
+             patch.object(m,"run",return_value=b"KMJ_CREDENTIAL_REHEARSAL=EXACT_READ_ONLY_ACCESS\n") as call:
+            result=m.rehearse_credentials(lambda:True,**kw)
+            self.assertTrue(result["service_uid_read_only_credentials_verified"])
+            self.assertFalse(result["candidate_unit_credentials_verified"])
+            self.assertFalse(result["native_restart_verified"])
+            self.assertFalse(result["public_cutover"])
+            self.assertFalse(result["production_ready"])
+            self.assertEqual(call.call_count,1)
+            with self.assertRaises(m.Refused):m.rehearse_credentials(lambda:False,**kw)
+            self.assertEqual(call.call_count,1)
+            call.return_value=b"PASS\n"
+            with self.assertRaises(m.Refused):m.rehearse_credentials(lambda:True,**kw)
+
 if __name__=="__main__":unittest.main()
