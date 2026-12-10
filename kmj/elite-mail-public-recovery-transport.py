@@ -382,6 +382,10 @@ def rollback_completed(call,guard,journal,prebind,proxy,tls,milter,record,*,expe
     result=tls.rollback(call,guard,journal,expected_id=cid,old_digest=tls.OLD_LEAF,
                         old_certificate_pem=old_pem,old_private_key=old_key,
                         rollback_material_verified=True)
+    need(result=={"scope":"RECOVERY_REGISTRY_ROLLBACK_ONLY","certificate_id":cid,
+         "old_leaf_sha256":tls.OLD_LEAF,"private_tls_handshake_verified":False,
+         "public_cutover":False,"production_ready":False},
+         "PUBLIC_RECOVERY_ROLLBACK_TLS_RECEIPT")
     # Certificate CAS can advance a global registry revision. Re-observe
     # the exact same owned listener rows, not a made-up revision or a
     # modified historical create record.
@@ -411,7 +415,7 @@ def rollback_completed(call,guard,journal,prebind,proxy,tls,milter,record,*,expe
          "PUBLIC_RECOVERY_ROLLBACK_SCANNER_DRIFT")
     out={"schema":"KMJ_PUBLIC_PREBIND_ROLLBACK_COMPLETE_V1",
          "complete_receipt_sha256":expected_record_sha256,"owned_only_listener_restore_verified":True,
-         "old_certificate_registry_restored":result["registry_rollback_verified"],
+         "old_certificate_registry_restored":True,
          "old_private_tls_handshake_verified":False,"native_restart_verified":False,
          "public_cutover":False,"production_ready":False}
     need(journal(out) is True,"PUBLIC_RECOVERY_ROLLBACK_COMPLETION_JOURNAL")
