@@ -43,7 +43,7 @@ DELIVERY_WITNESS=DIR/"native-delivery-qualification.json"
 DELIVERY_SIGNATURE=DIR/"native-delivery-qualification.sig"
 PINS={
     "elite-private-milter-admission-contract.py":"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
-    "elite-mail-public-proxy-service.py":"6e8c038aaee1ae7479e1a4902bffe22c8264e27b",
+    "elite-mail-public-proxy-service.py":"21ec411d1be83d3d2c9feb1d5a1207fa09a7a32f",
     "elite-mail-public-proxy-fence.py":"b1b9f9538b0dea802ccfceef15de4b550da92ede",
     "elite-mail-public-egress-fence.py":"3dd76a02e1f0cac8581a5cd6fec1e30ff78f7493",
     "elite-mail-public-persistent-fence.py":"d76cfe5ac29eb6d12be2144b34c3777f12e25547",
@@ -204,6 +204,15 @@ def stopped_postfix():
         need(d=={"Id":name,"LoadState":"loaded","ActiveState":"inactive",
             "SubState":"dead","MainPID":"0","NeedDaemonReload":"no"},
             "PUBLIC_PROXY_INCUMBENT_NOT_STOPPED")
+def validate_proxy_commands(d,service):
+    expected={
+        "ExecStart":[str(service.BINARY)+" -db -f "+str(service.CONFIG)],
+        "ExecStartPre":["/usr/bin/python3 -I -B "+str(SELF)+" --authorize-systemd-start",
+                        str(service.BINARY)+" -c -f "+str(service.CONFIG)]}
+    for field,commands in expected.items():
+        value=d[field]
+        need(type(value) is str and re.findall(r"argv\[\]=\s*(.*?)\s+;",value)==commands
+             and value.count("argv[]=")==len(commands),"PUBLIC_PROXY_SYSTEMD_ARGV")
 def startup_unit(service):
     d=systemd(UNIT,("Id","LoadState","ActiveState","SubState","MainPID","ControlPID",
         "ControlGroup","FragmentPath","DropInPaths","NeedDaemonReload","User","Group",
@@ -221,10 +230,7 @@ def startup_unit(service):
          "PUBLIC_PROXY_SYSTEMD_CGROUP")
     # Exact on-disk unit and no drop-ins were verified separately. Match
     # the live argv too, instead of trusting only the unit name.
-    for field,argv in (("ExecStart",str(service.BINARY)+" -db -f "+str(service.CONFIG)),
-                       ("ExecStartPre","/usr/bin/python3 -I -B "+str(SELF)+" --authorize-systemd-start")):
-        need("argv[]="+argv+" ;" in d[field] or "argv[]= "+argv+" ;" in d[field],
-             "PUBLIC_PROXY_SYSTEMD_ARGV")
+    validate_proxy_commands(d,service)
     return inv
 def validate_fence_receipt(raw,proxy_hash=None,egress_hash=None):
     d=strict(raw)
@@ -368,7 +374,15 @@ def binary_hash(path):
              and s.st_nlink==1 and 0<s.st_size<=67108864,"PUBLIC_PROXY_BINARY")
         return hashlib.file_digest(f,"sha256").hexdigest()
 def claim(nonce,inv,raw):
+    need(type(nonce) is str and re.fullmatch("[a-f0-9]{32}",nonce) and nonce!="0"*32
+         and type(inv) is str and re.fullmatch("[a-f0-9]{32}",inv) and inv!="0"*32,
+         "PUBLIC_PROXY_CLAIM_SCOPE")
     parents(CLAIMS)
+    # /run is volatile. Create the fixed root-only directory only after the
+    # fully signed and rechecked start admission reaches the claim step.
+    # Do not chmod/chown or replace an existing foreign object.
+    try:CLAIMS.mkdir(mode=0o700)
+    except FileExistsError:pass
     st=CLAIMS.lstat()
     need(stat.S_ISDIR(st.st_mode) and st.st_uid==st.st_gid==0
          and stat.S_IMODE(st.st_mode)==0o700,"PUBLIC_PROXY_CLAIM_DIRECTORY")
