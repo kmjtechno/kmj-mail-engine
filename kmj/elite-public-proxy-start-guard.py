@@ -37,6 +37,10 @@ RECOVERY="kmj-mail-engine-production-candidate-recovery.service"
 SOURCE="052c22c7e25eb66057a0c99593dc7804e4aadf2a"
 PORTS=(3527,3528,3529,3530,3993,3994,38443)
 PUBLIC=(25,465,587,993)
+DELIVERY_LAUNCHER=BASE/"elite-mail-public-native-delivery.py"
+DELIVERY_DROPIN=Path("/etc/systemd/system")/(CANDIDATE+".d")/"99-kmj-public-delivery.conf"
+DELIVERY_WITNESS=DIR/"native-delivery-qualification.json"
+DELIVERY_SIGNATURE=DIR/"native-delivery-qualification.sig"
 PINS={
     "elite-private-milter-admission-contract.py":"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
     "elite-mail-public-proxy-service.py":"6e8c038aaee1ae7479e1a4902bffe22c8264e27b",
@@ -45,7 +49,7 @@ PINS={
     "elite-mail-public-persistent-fence.py":"d76cfe5ac29eb6d12be2144b34c3777f12e25547",
     # Copy the exact reviewed preflight and gate as distinct immutable
     # public-proxy package inputs; later preflight PRs cannot change them.
-    "public-proxy-pinned-preflight.py":"a3764cf201006cec8b503e2c632f080871444c56",
+    "public-proxy-pinned-preflight.py":"f95dfebbe9387d105c8a5f846a97edfa6acd8f1e",
     "public-proxy-pinned-cutover-gate.py":"58c104fd2cb18ac12e30ff887806ae5d157a9ccd",
 }
 HASHES=frozenset(("owner_public_key_sha256","guard_sha256","unit_sha256",
@@ -53,7 +57,9 @@ HASHES=frozenset(("owner_public_key_sha256","guard_sha256","unit_sha256",
     "precutover_report_sha256","rollback_witness_sha256",
     "candidate_instance_sha256","postfix_instance_sha256",
     "proxy_fence_readback_sha256","egress_blocks_sha256","egress_rules_sha256",
-    "certificate_leaf_sha256","native_backend_qa_sha256"))
+    "certificate_leaf_sha256","native_backend_qa_sha256",
+    "delivery_qualification_sha256","delivery_signature_sha256",
+    "delivery_launcher_sha256","delivery_dropin_sha256"))
 WINDOW=600
 HEX=re.compile("[a-f0-9]{64}")
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","LANG":"C",
@@ -262,6 +268,83 @@ def fence_unit(expected,proxy_hash=None,egress_hash=None):
          "PUBLIC_PROXY_PERSISTENT_FENCE_INVOCATION_DRIFT")
     return receipt
 
+DELIVERY_CHECKS=frozenset(("tcp_resolver_dnssec_positive_and_bogus_verified",
+    "dnsbl_actual_resolver_compatible","dane_valid_and_invalid_tls_policy_verified",
+    "mta_sts_verified_and_invalid_policy_fail_closed",
+    "direct_mx_native_delivery_to_authorized_external_test_recipient",
+    "native_egress_and_forbidden_destinations_verified",
+    "native_jmap_public_url_and_private_client_trust_verified",
+    "native_scanner_and_account_isolation_requalified"))
+def delivery_evidence(raw,now,pid,instance,leaf,blocks,rules,launcher_hash,dropin_hash):
+    d=strict(raw,16384)
+    need(type(d) is dict and set(d)=={"schema","scope","host","source_sha","candidate_pid",
+         "candidate_instance_sha256","candidate_invocation","launcher_sha256","dropin_sha256",
+         "certificate_leaf_sha256","egress_blocks_sha256","egress_rules_sha256","verified_at",
+         "expires_at","checks","public_cutover","external_inbound_verified","production_ready"},
+         "PUBLIC_PROXY_DELIVERY_EVIDENCE_FIELDS")
+    need(d["schema"]=="KMJ_NATIVE_DELIVERY_QUALIFICATION_V1"
+         and d["scope"]=="ACTUAL_NATIVE_DELIVERY_PRECUTOVER_ONLY"
+         and d["host"]=="KMJ-elite" and d["source_sha"]==SOURCE
+         and type(d["candidate_pid"]) is int and d["candidate_pid"]==pid and pid>1
+         and d["candidate_instance_sha256"]==instance
+         and type(d["candidate_invocation"]) is str and re.fullmatch("[a-f0-9]{32}",d["candidate_invocation"])
+         and d["candidate_invocation"]!="0"*32
+         and d["launcher_sha256"]==launcher_hash and d["dropin_sha256"]==dropin_hash
+         and d["certificate_leaf_sha256"]==leaf and d["egress_blocks_sha256"]==blocks
+         and d["egress_rules_sha256"]==rules
+         and type(now) is int and type(d["verified_at"]) is int and type(d["expires_at"]) is int
+         and 0<d["verified_at"]<=now<d["expires_at"]<=d["verified_at"]+1800
+         and d["public_cutover"] is False and d["external_inbound_verified"] is False
+         and d["production_ready"] is False
+         and type(d["checks"]) is dict and set(d["checks"])==DELIVERY_CHECKS
+         and all(v is True for v in d["checks"].values()),"PUBLIC_PROXY_DELIVERY_QUALIFICATION")
+    return d
+def delivery_unit(pid,inv):
+    fields=("Id","LoadState","ActiveState","SubState","MainPID","InvocationID",
+        "DropInPaths","NeedDaemonReload","User","Group","ExecStart","ExecStartPre","NoNewPrivileges")
+    d=systemd(CANDIDATE,fields)
+    expected_dropins=" ".join(str(DELIVERY_DROPIN.with_name(n)) for n in (
+        "90-kmj-durable-start.conf","95-kmj-native-milter-start.conf",
+        "98-kmj-public-prebind.conf","99-kmj-public-delivery.conf"))
+    need(d["Id"]==CANDIDATE and d["LoadState"]=="loaded" and d["ActiveState"]=="active"
+         and d["SubState"]=="running" and d["MainPID"]==str(pid) and d["InvocationID"]==inv
+         and d["DropInPaths"]==expected_dropins and d["NeedDaemonReload"]=="no"
+         and d["User"]==d["Group"]=="kmjmailprd" and d["NoNewPrivileges"]=="yes",
+         "PUBLIC_PROXY_NATIVE_DELIVERY_PROFILE_REQUIRED")
+    for field,operation in (("ExecStart","--delivery-child"),("ExecStartPre","--authorize-systemd-start")):
+        argv="/usr/bin/python3 -I -B "+str(DELIVERY_LAUNCHER)+" "+operation
+        # Require exactly one systemd command; an earlier loopback-only
+        # launcher or extra command cannot satisfy the delivery contract.
+        value=d[field]
+        need(value.count("argv[]=")==1 and "argv[]="+argv+" ;" in value,
+             "PUBLIC_PROXY_NATIVE_DELIVERY_ARGV")
+    return d
+def qualified_delivery(admission,key,*,pid,instance,leaf,blocks,rules,expected=None):
+    """Verify separate signed delivery QA before preparing OR consuming a grant.
+
+    Seven loopback listeners and TLS QA alone are not delivery. A separately
+    reviewed delivery-phase launcher and actual native egress QA issuer are
+    required; this guard neither generates that evidence nor changes access.
+    It refuses missing files or the loopback-only prebind launch profile.
+    """
+    raw=read(DELIVERY_WITNESS,0o400,16384);sig=read(DELIVERY_SIGNATURE,0o400,64)
+    launcher=read(DELIVERY_LAUNCHER,0o444);drop=read(DELIVERY_DROPIN,0o644,65536)
+    pins={"delivery_qualification_sha256":sha(raw),"delivery_signature_sha256":sha(sig),
+          "delivery_launcher_sha256":sha(launcher),"delivery_dropin_sha256":sha(drop)}
+    need(len(sig)==64 and (expected is None or all(expected.get(k)==v for k,v in pins.items())),
+         "PUBLIC_PROXY_DELIVERY_PIN_DRIFT")
+    doc=delivery_evidence(raw,int(time.time()),pid,instance,leaf,blocks,rules,
+                          pins["delivery_launcher_sha256"],pins["delivery_dropin_sha256"])
+    with tempfile.TemporaryFile() as k,tempfile.TemporaryFile() as proof,tempfile.TemporaryFile() as sign:
+        for stream,data in ((k,key),(proof,raw),(sign,sig)):
+            stream.write(data);stream.flush();stream.seek(0)
+        admission.verify_signature(k,proof,sign)
+    state=delivery_unit(pid,doc["candidate_invocation"])
+    need(read(DELIVERY_WITNESS,0o400,16384)==raw and read(DELIVERY_SIGNATURE,0o400,64)==sig
+         and read(DELIVERY_LAUNCHER,0o444)==launcher and read(DELIVERY_DROPIN,0o644,65536)==drop
+         and delivery_unit(pid,doc["candidate_invocation"])==state
+         and int(time.time())<doc["expires_at"],"PUBLIC_PROXY_DELIVERY_FINAL_DRIFT")
+    return pins
 def candidate(preflight,g):
     s=preflight.unit(CANDIDATE);r=preflight.unit(RECOVERY);pid=g["candidate_pid"]
     need(s["LoadState"]=="loaded" and s["ActiveState"]=="active" and s["SubState"]=="running"
@@ -353,6 +436,8 @@ def prepare():
     blocks=egress.read_blocks();native_uid=egress.identity()
     blocks_sha=sha(egress.canonical(list(blocks)))
     rules_sha=sha(egress.rules(native_uid,blocks))
+    delivery=qualified_delivery(admission,key,pid=pid,instance=candidate_pin,leaf=leaf,
+                                blocks=blocks_sha,rules=rules_sha)
     def stable():
         return (int(time.time())<=now+300 and exact_artifacts(service)==artifacts
             and read(DIR/"precutover-report.json",0o400,65536)==report_raw
@@ -369,7 +454,7 @@ def prepare():
         "candidate_instance_sha256":candidate_pin,"postfix_instance_sha256":postfix_identity[3],
         "observed_at":observed,"result":result}
     witness_raw=canonical(witness)
-    h=dict(artifacts,owner_public_key_sha256=sha(key),
+    h=dict(artifacts,**delivery,owner_public_key_sha256=sha(key),
            precutover_report_sha256=sha(report_raw),rollback_witness_sha256=sha(rollback_raw),
            candidate_instance_sha256=candidate_pin,postfix_instance_sha256=postfix_identity[3],
            proxy_fence_readback_sha256=fence_readback,egress_blocks_sha256=blocks_sha,
@@ -377,7 +462,9 @@ def prepare():
            native_backend_qa_sha256=sha(witness_raw))
     egress.verify_existing(stable,expected_blocks_sha256=blocks_sha,expected_rules_sha256=rules_sha)
     fence_unit(h["fence_unit_sha256"],h["proxy_fence_readback_sha256"],h["egress_rules_sha256"])
-    need(stable(),"PUBLIC_PROXY_PREPARE_FINAL_DRIFT")
+    need(stable() and qualified_delivery(admission,key,pid=pid,instance=candidate_pin,
+        leaf=leaf,blocks=blocks_sha,rules=rules_sha,expected=delivery)==delivery,
+        "PUBLIC_PROXY_PREPARE_FINAL_DRIFT")
     issued=int(time.time())
     need(issued+WINDOW<=old_until,"PUBLIC_PROXY_PREPARE_HISTORICAL_WINDOW")
     g={"schema":"KMJ_PUBLIC_PROXY_START_GRANT_V1",
@@ -414,6 +501,10 @@ def authorize():
     # This guard binds it; it cannot infer successful restore from a digest.
     rollback_evidence(read(DIR/"rollback-witness.json",0o400,65536),g)
     backend_evidence(read(DIR/"native-backend-qa.json",0o400,65536),g,service)
+    def delivery_current():
+        return qualified_delivery(admission,key,pid=g["candidate_pid"],instance=h["candidate_instance_sha256"],
+            leaf=h["certificate_leaf_sha256"],blocks=h["egress_blocks_sha256"],rules=h["egress_rules_sha256"],expected=h)
+    delivery=delivery_current()
     inv=startup_unit(service);stopped_postfix();candidate(pf,g);fence_unit(h["fence_unit_sha256"],h["proxy_fence_readback_sha256"],h["egress_rules_sha256"])
     uid=fence.identity();fence.verify_dedicated_idle(uid)
     need(sha(fence.observe(uid))==h["proxy_fence_readback_sha256"],"PUBLIC_PROXY_FENCE_DRIFT")
@@ -440,7 +531,7 @@ def authorize():
     fence.verify_dedicated_idle(uid)
     egress.verify_existing(current,expected_blocks_sha256=h["egress_blocks_sha256"],
                            expected_rules_sha256=h["egress_rules_sha256"])
-    need(current(),"PUBLIC_PROXY_EXPIRED_BEFORE_CLAIM")
+    need(current() and delivery_current()==delivery,"PUBLIC_PROXY_EXPIRED_OR_DELIVERY_DRIFT_BEFORE_CLAIM")
     claim(g["nonce"],inv,raw)
     print("KMJ_PUBLIC_PROXY_START=SIGNED_ONE_SHOT_GUARD_ONLY",flush=True)
 if __name__=="__main__":
