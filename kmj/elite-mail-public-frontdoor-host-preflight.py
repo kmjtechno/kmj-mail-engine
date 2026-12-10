@@ -199,7 +199,11 @@ def aaaa_empty_dns_confirmed(raw):
     if type(raw) is not str or not 0<len(raw)<=4096:return False
     status=re.findall(r"status:\s*([A-Z]+)\s*,",raw)
     counts=re.findall(r"\bQUERY:\s*([0-9]+),\s*ANSWER:\s*([0-9]+)\s*,",raw)
-    return status==["NOERROR"] and counts==[("1","0")]
+    # Bind the zero-answer response to THIS exact DNS question, not merely
+    # to a syntactically valid header which could describe a different host.
+    question=re.findall(r"(?im)^;\s*"+re.escape(HOST)+
+                        r"\.\s+IN\s+AAAA\s*$",raw)
+    return status==["NOERROR"] and counts==[("1","0")] and len(question)==1
 
 def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     addrs=set()
@@ -469,7 +473,7 @@ def collect(quiescent_directory=None):
         try:
             def dig(name,kind):return run([TOOLS["dig"],"+time=3","+tries=1","+short",name,kind])
             ptr=run([TOOLS["dig"],"+time=3","+tries=1","+short","-x",IP])
-            report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"),run([TOOLS["dig"],"+time=3","+tries=1","+noall","+comments",HOST,"AAAA"]))
+            report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"),run([TOOLS["dig"],"+time=3","+tries=1","+noall","+comments","+question",HOST,"AAAA"]))
         except (OSError,ValueError,Refused,subprocess.SubprocessError):report["dns_query_failed"]=True
     if tools["postqueue"]:
         report["queue"]=queue_counts(run([TOOLS["postqueue"],"-j"]))
