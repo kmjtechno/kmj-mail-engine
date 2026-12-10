@@ -20,9 +20,8 @@ import os
 from pathlib import Path
 import pwd
 import re
-import selectors
 import socket
-import spwd
+import stat
 import subprocess
 import sys
 import time
@@ -46,6 +45,20 @@ def root_scope():
 def valid_uid(uid):
     need(type(uid) is int and 1<=uid<65534,"PROXY_FENCE_UID")
     return uid
+def locked_shadow():
+    # Python 3.13 removed spwd; inspect only the one fixed account's lock
+    # bit from the trusted root-local shadow file. Never emit any field.
+    fd=os.open("/etc/shadow",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as f:
+        st=os.fstat(f.fileno())
+        need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1
+             and not st.st_mode&0o027 and 0<st.st_size<=1048576,
+             "PROXY_FENCE_SHADOW_IDENTITY")
+        raw=f.read(1048577)
+        need(len(raw)==st.st_size,"PROXY_FENCE_SHADOW_BOUND")
+    selected=[row.split(b":",2) for row in raw.splitlines()
+              if row.startswith(ACCOUNT.encode()+b":")]
+    return len(selected)==1 and len(selected[0])==3 and selected[0][1].startswith((b"!",b"*"))
 def identity():
     root_scope()
     u=pwd.getpwnam(ACCOUNT);g=grp.getgrnam(ACCOUNT)
@@ -55,7 +68,7 @@ def identity():
          and all(x.gr_name==ACCOUNT for x in grp.getgrall() if ACCOUNT in x.gr_mem)
          and pwd.getpwuid(u.pw_uid).pw_name==ACCOUNT
          and grp.getgrgid(g.gr_gid).gr_name==ACCOUNT
-         and spwd.getspnam(ACCOUNT).sp_pwdp.startswith(("!","*")),
+         and locked_shadow(),
          "PROXY_FENCE_DEDICATED_LOCKED_IDENTITY")
     # Refuse any other account sharing the same UID/GID.
     need(all(x.pw_name==ACCOUNT for x in pwd.getpwall()
@@ -140,9 +153,13 @@ def verify_dedicated_idle(uid):
     # the canary qualification. Later real proxy identity is a separate gate.
     for path in Path("/proc").iterdir():
         if not path.name.isdigit():continue
-        try:s=path.stat()
-        except FileNotFoundError:continue
-        need(s.st_uid!=uid,"PROXY_FENCE_UID_ALREADY_IN_USE")
+        try:raw=(path/"status").read_bytes()
+        except (FileNotFoundError,ProcessLookupError):continue
+        need(len(raw)<=65536,"PROXY_FENCE_PROC_BOUND")
+        rows=[line.split()[1:] for line in raw.splitlines() if line.startswith(b"Uid:")]
+        need(len(rows)==1 and len(rows[0])==4 and all(x.isdigit() for x in rows[0]),
+             "PROXY_FENCE_PROC_UID")
+        need(uid not in tuple(map(int,rows[0])),"PROXY_FENCE_UID_ALREADY_IN_USE")
 def check_guard(guard):
     need(callable(guard) and guard() is True,"PROXY_FENCE_SIGNED_LEASE")
 PROBE='''import errno,socket,sys
@@ -219,10 +236,10 @@ def install(guard,journal):
           "PROXY_FENCE_INTENT")
     check_guard(guard);need(identity()==uid and unused() and not table_present(),
                           "PROXY_FENCE_PREMUTATION_DRIFT")
-    created=False
+    created=False;owned_raw=None
     try:
         run([NFT,"-f","-"],"PROXY_FENCE_INSTALL",data=policy);created=True
-        raw=observe(uid)
+        raw=observe(uid);owned_raw=raw
         need(journal({"schema":"KMJ_PUBLIC_PROXY_FENCE_READBACK_V1","uid":uid,
               "rules_sha256":sha(policy),"nft_readback_sha256":sha(raw),
               "public_cutover":False}) is True,"PROXY_FENCE_READBACK_JOURNAL")
@@ -239,7 +256,8 @@ def install(guard,journal):
         # exact table created here, and only when all backend ports are free.
         if created:
             try:
-                need(unused() and identity()==uid and fence_matches(observe(uid),uid),
+                need(owned_raw is not None and unused() and identity()==uid
+                     and observe(uid)==owned_raw,
                      "PROXY_FENCE_ROLLBACK_REVIEW_REQUIRED")
                 run([NFT,"delete","table","inet",TABLE],"PROXY_FENCE_ROLLBACK")
                 need(not table_present(),"PROXY_FENCE_ROLLBACK_READBACK")
