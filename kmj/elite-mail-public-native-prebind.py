@@ -46,7 +46,7 @@ WINDOW=900
 PINS={
     "elite-private-milter-admission-contract.py":"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
     "elite-private-milter-durable-start.py":"acd30bfbf4cc88a12a5d5197bf50b6ec067f27d9",
-    "elite-public-proxy-start-guard.py":"b6898e0fdf92efb4035476b833aadbca9f826629",
+    "elite-public-proxy-start-guard.py":"b1763e8b377c3c0d688cb70aad3f7f23bcdec40b",
     "elite-mail-public-proxy-fence.py":"b1b9f9538b0dea802ccfceef15de4b550da92ede",
     "elite-mail-public-egress-fence.py":"3dd76a02e1f0cac8581a5cd6fec1e30ff78f7493",
     "elite-mail-public-proxy-registry-transaction.py":"9ff91c6aa9b7949123730bf4fb27747f714a580b",
