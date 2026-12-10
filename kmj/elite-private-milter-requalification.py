@@ -202,8 +202,8 @@ def requalify(i, *, mode="legacy", own_path=None):
         g = mods[i.GUARD][0]
         q = mods[i.QA][0]
         d, p, boot, pins, until = a.original_authority()
-        own = g.trusted(g.SELF, 0o444)
-        need(own == files[i.GUARD], "REQUAL_GUARD_DRIFT")
+        guard_bytes = g.trusted(g.SELF, 0o444)
+        need(guard_bytes == files[i.GUARD], "REQUAL_GUARD_DRIFT")
         drop = g.trusted(g.DROPIN, 0o644, 65536)
         need(drop == g.DROPIN_TEXT.encode(), "REQUAL_DROPIN_DRIFT")
         grant = i.read(ADMISSION / "grant.json", 0o400, 8192)
@@ -213,7 +213,7 @@ def requalify(i, *, mode="legacy", own_path=None):
         admission = p.old("elite-private-runtime-install.py").load_admission()
 
         def authority():
-            expected = a.expected_grant(g.complete_pins(a, p, pins, own, drop))
+            expected = a.expected_grant(g.complete_pins(a, p, pins, guard_bytes, drop))
             now = int(time.time())
             _, key, _ = g.original_policy(d, p, pins, admission, now)
             a.verify_signed_extension(admission, key, grant, sig, expected, now, until)
@@ -231,10 +231,10 @@ def requalify(i, *, mode="legacy", own_path=None):
         scoped = mode in ("prepare", "quiescent")
         if scoped:
             baseline, stage_sha = quiescent_incumbent(b, p)
-            own = i.read(own_path, 0o600)
+            helper_bytes = i.read(own_path, 0o600)
             instance = process_instance(pid)
             quiescent_until = min(until, a.strict(grant)["not_after"])
-            expected = quiescent_request(i, own, pid, instance, stage_sha, grant, receipt,
+            expected = quiescent_request(i, helper_bytes, pid, instance, stage_sha, grant, receipt,
                                          historical, int(time.time()), quiescent_until)
             if mode == "prepare":
                 # Request only. No scanner outage, SMTP QA, receipt, or signature.
@@ -271,7 +271,7 @@ def requalify(i, *, mode="legacy", own_path=None):
         if scoped:
             need(latest_key == key and i.read(grant_path, 0o400, 8192) == signed
                  and i.read(sig_path, 0o400, 64) == signature
-                 and i.read(own_path, 0o600) == own, "REQUAL_QUIESCENT_AUTHORITY_DRIFT")
+                 and i.read(own_path, 0o600) == helper_bytes, "REQUAL_QUIESCENT_AUTHORITY_DRIFT")
             verify_quiescent_signature(admission, key, signed, signature)
         else:
             need(i.incumbent(b, p) == baseline, "REQUAL_INCUMBENT_DRIFT")
