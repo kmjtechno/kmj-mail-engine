@@ -1,5 +1,9 @@
 """Source integration and simulated host-readback tests; no host mutation."""
 import hashlib
+import io
+import json
+import socket
+import struct
 import importlib.util
 from pathlib import Path
 import unittest
@@ -97,4 +101,79 @@ class ProxyServiceTests(unittest.TestCase):
             with patch.object(m,"process",side_effect=[("old",1,2),("new",1,2)]):
                 with self.assertRaisesRegex(m.Refused,"RUNNING_DRIFT"):
                     m.verify_running(fence,lambda:True,expected_guard_sha256=m.sha(guard_bytes))
+    def test_backend_proxy_header_fixed_ports_and_documentation_ip(self):
+        for port in m.PORTS:
+            raw=m.proxy_header(port)
+            signature,ver,fam,length,source,dest,sourceport,destport=struct.unpack("!12sBBH4s4sHH",raw)
+            self.assertEqual((signature,ver,fam,length),(m.PROXY_SIGNATURE,0x21,0x11,12))
+            self.assertEqual(socket.inet_ntoa(source),"198.51.100.17")
+            self.assertEqual(socket.inet_ntoa(dest),"127.0.0.1")
+            self.assertEqual((sourceport,destport),(44137,port))
+        for port in (25,3527,38443,True,"3528"):
+            with self.assertRaises(m.Refused):m.proxy_header(port)
+    def test_smtp_reply_strict_and_san_match(self):
+        self.assertEqual(m.smtp_reply(io.BytesIO(b"250-example\r\n250 STARTTLS\r\n")),
+                         (250,[b"example",b"STARTTLS"]))
+        for raw in (b"250-a\r\n220 b\r\n",b"250 x\n",b"250-foo\r\n",
+                    b"250 "+b"a"*1024+b"\r\n",b"250 a\rInjected\r\n"):
+            with self.assertRaises(m.Refused):m.smtp_reply(io.BytesIO(raw))
+        for host in ("mail.kmjtechno.com","MAIL.KMJTECHNO.COM","*.kmjtechno.com"):
+            self.assertTrue(m.hostname_ok({"subjectAltName":(("DNS",host),)}))
+        for host in ("kmjtechno.com","mail.kmjtechno.com.evil.invalid","*.com","*.*.com",
+                     "mail.*.com","mail.kmjtechno.com\n"):
+            with self.assertRaises(m.Refused):m.hostname_ok({"subjectAltName":(("DNS",host),)})
+    def test_prebind_requires_exact_seven_native_loopback_ports_and_no_public_proxy(self):
+        native=tuple(("127.0.0.1",p,frozenset({PID})) for p in (*m.PRIVATE_PORTS,*m.PORTS))
+        incumbent=(m.PUBLIC_IP,25,frozenset({999}))
+        good=native+(incumbent,)
+        m.validate_prebind_rows(good,PID)
+        for bad in (native,good[:-2]+(incumbent,),
+                    good+(("0.0.0.0",3528,frozenset({PID})),),
+                    good+(("127.0.0.1",465,frozenset({888})),),
+                    good+(("127.0.0.1",8080,frozenset({PID})),),
+                    good[:-1]+(("127.0.0.1",25,frozenset({999})),)):
+            with self.assertRaises(m.Refused):m.validate_prebind_rows(bad,PID)
+    def test_backend_result_requires_all_eight_exact_fenced_tls_witnesses(self):
+        leaf="b"*64
+        probes=[{"backend_port":p,"sni_sent":s,"protocol":"imap" if p==3994 else "smtp",
+                 "public_ca_and_hostname_verified":True,"expected_leaf_sha256":leaf,
+                 "tls_version":"TLSv1.3"} for p in m.PORTS for s in (False,True)]
+        doc={"scope":"DEDICATED_UID_PROXY_BACKEND_TLS_ONLY","probes":probes,
+             "mail_submitted":False,"auth_attempted":False,"public_cutover":False}
+        def encode(d):return json.dumps(d).encode()
+        self.assertEqual(m.validate_probe_result(encode(doc),leaf),doc)
+        for changed in (dict(doc,mail_submitted=True),dict(doc,public_cutover=True),
+                        dict(doc,probes=probes[:-1]),
+                        dict(doc,probes=probes[:-1]+[probes[0]]),
+                        dict(doc,probes=[dict(probes[0],sni_sent=0)]+probes[1:]),
+                        dict(doc,probes=[dict(probes[0],expected_leaf_sha256="c"*64)]+probes[1:]),
+                        dict(doc,probes=[dict(probes[0],tls_version="TLSv1")]+probes[1:]),
+                        dict(doc,probes=[dict(probes[0],public_ca_and_hostname_verified=False)]+probes[1:])):
+            with self.assertRaises(m.Refused):m.validate_probe_result(encode(changed),leaf)
+    def test_guarded_backend_qa_preserves_scope_and_rejects_pid_drift(self):
+        leaf="b"*64;helper=b"root-pinned helper"
+        probes=[{"backend_port":p,"sni_sent":s,"protocol":"imap" if p==3994 else "smtp",
+                 "public_ca_and_hostname_verified":True,"expected_leaf_sha256":leaf,
+                 "tls_version":"TLSv1.2"} for p in m.PORTS for s in (False,True)]
+        wire=json.dumps({"scope":"DEDICATED_UID_PROXY_BACKEND_TLS_ONLY","probes":probes,
+                         "mail_submitted":False,"auth_attempted":False,"public_cutover":False}).encode()
+        from types import SimpleNamespace
+        with patch.object(m,"root_scope"),patch.object(m,"fixed_file",return_value=helper), \
+             patch.object(fence,"identity",return_value=987),patch.object(fence,"observe",return_value=b"nft"), \
+             patch.object(fence,"verify_dedicated_idle"),patch.object(fence,"root_denied"), \
+             patch.object(fence,"run",return_value=b"DENIED\n"), \
+             patch.object(m,"prebind_observation",return_value=("old",)), \
+             patch.object(m.subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=wire)) as call:
+            r=m.verify_backends(fence,None,lambda:True,expected_helper_sha256=m.sha(helper),
+                                expected_leaf_sha256=leaf)
+            self.assertTrue(r["native_public_tls_sni_and_no_sni_verified"])
+            self.assertFalse(r["actual_external_client_ip_verified"])
+            self.assertFalse(r["external_delivery_verified"])
+            self.assertFalse(r["production_ready"])
+            self.assertEqual(call.call_args.args[0][:4],["/usr/sbin/runuser","-u",m.ACCOUNT,"--"])
+            with patch.object(m,"prebind_observation",side_effect=[("old",),("new",)]):
+                with self.assertRaisesRegex(m.Refused,"FINAL_DRIFT"):
+                    m.verify_backends(fence,None,lambda:True,expected_helper_sha256=m.sha(helper),
+                                      expected_leaf_sha256=leaf)
+
 if __name__=="__main__":unittest.main()
