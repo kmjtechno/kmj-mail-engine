@@ -10,6 +10,7 @@ def load(name):
     spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
     mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
 m=load("elite-mail-public-frontdoor-host-preflight")
+EMPTY_AAAA_OK=";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 12345\\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1\\n"
 
 class PublicPreflightTests(unittest.TestCase):
     def test_unit_identity_handles_socket_and_missing_haproxy(self):
@@ -50,7 +51,7 @@ class PublicPreflightTests(unittest.TestCase):
         # Current advertised public policy is not proof of strict DNS auth.
         out=m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
             '"v=spf1 ip4:'+m.IP+' include:_spf.mx.cloudflare.net ~all"\n',
-            '"v=DMARC1; p=none; rua=mailto:rua@dmarc.example.test"\n',"")
+            '"v=DMARC1; p=none; rua=mailto:rua@dmarc.example.test"\n',EMPTY_AAAA_OK)
         self.assertTrue(out["mail_a_exact"])
         self.assertTrue(out["mail_aaaa_absent"])
         self.assertTrue(out["spf_explicit_elite_ip"])
@@ -62,7 +63,7 @@ class PublicPreflightTests(unittest.TestCase):
     def test_strict_dns_policy_never_substitutes_for_external_mailbox_proof(self):
         out=m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
             '"v=spf1 ip4:'+m.IP+' -all"\n',
-            '"v=DMARC1; p=reject; rua=mailto:rua@dmarc.example.test"\n',"")
+            '"v=DMARC1; p=reject; rua=mailto:rua@dmarc.example.test"\n',EMPTY_AAAA_OK)
         self.assertTrue(out["spf_hardfail_policy_advertised"])
         self.assertTrue(out["dmarc_reject_policy_advertised"])
         self.assertFalse(out["external_delivery_verified"])
@@ -122,6 +123,23 @@ class PublicPreflightTests(unittest.TestCase):
                           '"v=DMARC1; p=reject"\n',"")
         self.assertTrue(good["spf_hardfail_policy_advertised"])
         self.assertFalse(good["external_delivery_verified"])
+
+    def test_silent_aaaa_is_not_proven_when_dns_rcode_is_unknown(self):
+        good=EMPTY_AAAA_OK
+        self.assertTrue(m.aaaa_empty_dns_confirmed(good))
+        for invalid in (
+            "", None,
+            good.replace("status: NOERROR","status: SERVFAIL"),
+            good.replace("status: NOERROR","status: REFUSED"),
+            good.replace("ANSWER: 0","ANSWER: 1"),
+            good+good,
+            "2001:db8::1\n",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(m.aaaa_empty_dns_confirmed(invalid))
+        self.assertFalse(m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",
+            m.HOST+".\n",'"v=spf1 ip4:'+m.IP+' -all"\n',
+            '"v=DMARC1; p=reject"\n',"")["mail_aaaa_absent"])
 
     def test_queue_reports_counts_not_mail_addresses(self):
         raw=json.dumps({"queue_id":"TEST123","sender":"sender@example.test",
