@@ -13,10 +13,16 @@ import os
 from pathlib import Path
 import socket
 import sys
+import tempfile
 INSTALLER_BLOB = "3d3ab5029d5e07fe11bb94cdca542595bf72acb1"
 ETC = Path("/etc/kmj-mail-engine/production-candidate")
 ADMISSION = ETC / "native-milter-admission"
 SOURCES = ADMISSION / "sources"
+STAGING_UNIT = "kmj-mail-engine-staging.service"
+STAGING_PORTS = frozenset((2527, 1993, 28443))
+STAGING_UNIT_SHA = "9a2644d26c8a748b0903cca6ff327b24b7e393b7beb9b0d4d29acd73aaa40480"
+QUIESCENT_WINDOW = 900
+QUIESCENT_SCOPE = "OWNER_PRIVATE_SMTP_QA_WITH_QUIESCENT_STAGING_V1"
 
 
 def need(ok, reason):
@@ -84,7 +90,96 @@ def verify_running(i, g, p, boot, expected_pid=None):
     return pid
 
 
-def requalify(i):
+def quiescent_stage(b, state):
+    """Protect an explicitly owner-authorized stopped staging profile.
+    A failed or inactive staging unit is NOT proof that it is quiescent.
+    """
+    fixed = Path("/etc/systemd/system") / STAGING_UNIT
+    cg = "/system.slice/" + STAGING_UNIT
+    need(state["Id"] == STAGING_UNIT and state["LoadState"] == "loaded"
+         and (state["ActiveState"], state["SubState"]) in
+             (("failed", "failed"), ("inactive", "dead"))
+         and state["MainPID"] == "0" and state["NeedDaemonReload"] == "no"
+         and state["FragmentPath"] == str(fixed) and not state["DropInPaths"]
+         and state["UnitFileState"] in ("static", "disabled")
+         and state["ControlGroup"] in ("", cg), "REQUAL_STAGING_NOT_QUIESCENT")
+    need(hashlib.sha256(b.read_root(fixed, 65536)).hexdigest() == STAGING_UNIT_SHA,
+         "REQUAL_STAGING_UNIT_PIN")
+    # cgroup v2 populated=0 includes descendants, not just direct processes.
+    events = Path("/sys/fs/cgroup") / cg.lstrip("/") / "cgroup.events"
+    try:
+        with events.open() as stream:
+            raw = stream.read(4097)
+        need(len(raw) <= 4096 and raw.splitlines().count("populated 0") == 1
+             and "populated 1" not in raw.splitlines(), "REQUAL_STAGING_CGROUP_POPULATED")
+    except FileNotFoundError:
+        need(not events.parent.exists(), "REQUAL_STAGING_CGROUP_UNVERIFIED")
+    for endpoint, _ in b.ports():
+        port = endpoint.rsplit(":", 1)[-1]
+        need(port.isdigit() and 0 < int(port) <= 65535, "REQUAL_LISTENER_FORMAT")
+        need(int(port) not in STAGING_PORTS, "REQUAL_STAGING_LISTENER_PRESENT")
+    return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def quiescent_incumbent(b, p):
+    # Do NOT modify or monkeypatch the historically signed bridge module.
+    # Preserve every other protected service and the incumbent socket/config checks.
+    states = {name: b.unit(name) for name in b.PROTECTED}
+    need(STAGING_UNIT in states and p.STEADY_UNIT in states, "REQUAL_PROTECTED_SCOPE")
+    stage_sha = quiescent_stage(b, states[STAGING_UNIT])
+    for name, state in states.items():
+        if name == STAGING_UNIT:
+            continue
+        need(state["LoadState"] == "loaded" and state["ActiveState"] == "active"
+             and state["NeedDaemonReload"] == "no", "REQUAL_INCUMBENT_NOT_ACTIVE")
+        if name not in ("postfix.service", b.MILTER_UNIT):
+            need(state["SubState"] == "running" and int(state["MainPID"]) > 1,
+                 "REQUAL_INCUMBENT_PROCESS")
+    pid, identity = b.resolve_milter(states[b.MILTER_UNIT])
+    config = hashlib.sha256(b.run(["/usr/sbin/postconf", "-h", "smtpd_milters"])).hexdigest()
+    return ({k:v for k,v in states.items() if k != p.STEADY_UNIT},
+            config, pid, identity), stage_sha
+
+
+def quiescent_request(i, own, pid, stage_sha, grant, receipt, historical, now):
+    return {"schema": 1, "scope": QUIESCENT_SCOPE, "host": "KMJ-elite",
+            "candidate_pid": pid, "staging_state_sha256": stage_sha,
+            "staging_unit_sha256": STAGING_UNIT_SHA, "helper_sha256": i.sha(own),
+            "historical_grant_sha256": i.sha(grant),
+            "historical_registry_sha256": i.sha(receipt),
+            "historical_activation_sha256": i.sha(historical),
+            "issued_at": now, "expires_at": now + QUIESCENT_WINDOW}
+
+
+def check_quiescent_grant(raw, expected, now, until):
+    def unique(pairs):
+        obj = {}
+        for k, v in pairs:
+            need(k not in obj, "REQUAL_QUIESCENT_DUPLICATE")
+            obj[k] = v
+        return obj
+    doc = json.loads(raw, object_pairs_hook=unique)
+    need(type(doc) is dict and set(doc) == set(expected)
+         and all(type(doc[k]) is type(v) and doc[k] == v
+                 for k, v in expected.items() if k not in ("issued_at", "expires_at")),
+         "REQUAL_QUIESCENT_GRANT_DRIFT")
+    issued, expires = doc["issued_at"], doc["expires_at"]
+    need(type(issued) is int and type(expires) is int
+         and 0 < issued <= now < expires <= min(issued + QUIESCENT_WINDOW, until),
+         "REQUAL_QUIESCENT_GRANT_WINDOW")
+    return doc
+
+
+def verify_quiescent_signature(admission, key, raw, sig):
+    need(type(key) is bytes and 0 < len(key) <= 4096 and len(sig) == 64,
+         "REQUAL_QUIESCENT_SIGNATURE_FORMAT")
+    with tempfile.TemporaryFile() as k, tempfile.TemporaryFile() as d, tempfile.TemporaryFile() as s:
+        for stream, data in ((k, key), (d, raw), (s, sig)):
+            stream.write(data);stream.flush();stream.seek(0)
+        admission.verify_signature(k, d, s)
+
+
+def requalify(i, *, mode="legacy", own_path=None):
     i.directory(ADMISSION)
     i.directory(SOURCES)
     lock = os.open(ETC, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -116,11 +211,29 @@ def requalify(i):
                  and i.read(ADMISSION / "registry-receipt.json", 0o400, 8192) == receipt
                  and i.read(ADMISSION / "activation.json", 0o400, 16384) == historical,
                  "REQUAL_AUTHORITY_DRIFT")
+            return key
 
-        authority()
+        key = authority()
         pid = verify_running(i, g, p, boot)
         b, _ = i.load(SOURCES / i.BRIDGE, "e2fee936f31a57e88f25f4a68df7b6095f08d8db")
-        baseline = i.incumbent(b, p)
+        scoped = mode in ("prepare", "quiescent")
+        if scoped:
+            baseline, stage_sha = quiescent_incumbent(b, p)
+            own = i.read(own_path, 0o600)
+            expected = quiescent_request(i, own, pid, stage_sha, grant, receipt, historical,
+                                         int(time.time()))
+            if mode == "prepare":
+                # Request only. No scanner outage, SMTP QA, receipt, or signature.
+                return expected
+            grant_path = own_path.with_name("quiescent-staging-grant.json")
+            sig_path = own_path.with_name("quiescent-staging-grant.sig")
+            signed = i.read(grant_path, 0o400, 8192)
+            signature = i.read(sig_path, 0o400, 64)
+            signed_doc = check_quiescent_grant(signed, expected, int(time.time()), until)
+            verify_quiescent_signature(admission, key, signed, signature)
+        else:
+            need(mode == "legacy", "REQUAL_MODE")
+            baseline = i.incumbent(b, p)
         accounts = p.strict(p.read(p.ETC / "accounts.json", 16384, 0o600))
         need(set(accounts) == {"domain", "accounts"} and accounts["domain"] == p.DOMAIN,
              "REQUAL_ACCOUNTS")
@@ -128,13 +241,25 @@ def requalify(i):
 
         def alive():
             need(verify_running(i, g, p, boot, pid) == pid, "REQUAL_PID_DRIFT")
+            if scoped:
+                check_quiescent_grant(signed, expected, int(time.time()), until)
+                current, current_sha = quiescent_incumbent(b, p)
+                need(current == baseline and current_sha == stage_sha,
+                     "REQUAL_QUIESCENT_PROTECTED_DRIFT")
 
+        alive()
         qa = q.normal(p, accounts["accounts"], alive)
         outage = i.outage_test(b, p, q, accounts["accounts"], alive)
         qa["outage_verified"] = True
-        authority()
+        latest_key = authority()
         alive()
-        need(i.incumbent(b, p) == baseline, "REQUAL_INCUMBENT_DRIFT")
+        if scoped:
+            need(latest_key == key and i.read(grant_path, 0o400, 8192) == signed
+                 and i.read(sig_path, 0o400, 64) == signature
+                 and i.read(own_path, 0o600) == own, "REQUAL_QUIESCENT_AUTHORITY_DRIFT")
+            verify_quiescent_signature(admission, key, signed, signature)
+        else:
+            need(i.incumbent(b, p) == baseline, "REQUAL_INCUMBENT_DRIFT")
         result = {"scope": "CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY",
                 "candidate_pid": pid, "verified_at": int(time.time()),
                 "historical_activation_sha256": i.sha(historical),
@@ -145,7 +270,16 @@ def requalify(i):
                 "production_ready": False}
         # Keep historical admission immutable. A separate root-only 0400 receipt
         # captures this process only; no source-only preview can grant cutover.
-        destination = ADMISSION / "private-requalification.json"
+        # A separate scope/receipt deliberately cannot satisfy the old public gate.
+        # Public admission needs its own independent successor verification.
+        if scoped:
+            result.update(scope="CURRENT_PRIVATE_SMTP_QUIESCENT_STAGING_ONLY",
+                          staging_state_sha256=stage_sha,
+                          quiescent_grant_sha256=i.sha(signed),
+                          quiescent_signature_sha256=i.sha(signature),
+                          quiescent_authorization_expires_at=signed_doc["expires_at"])
+        destination = ADMISSION / ("private-requalification-quiescent.json" if scoped
+                                   else "private-requalification.json")
         old = i.read(destination, 0o400, 16384) if destination.exists() else None
         i.atomic_replace(p, destination, old, i.canonical(result), 0o400, 0)
         return result
@@ -156,8 +290,15 @@ def requalify(i):
 def main():
     need(os.getuid() == os.geteuid() == 0
          and socket.gethostname().split(".")[0] == "KMJ-elite", "REQUAL_ELITE_ROOT")
-    need(sys.argv[1:] == ["--verify-private-only", "--confirm",
-                          "OWNER_REQUALIFY_PRIVATE_SMTP_ONLY"], "REQUAL_OWNER_SCOPE")
+    operations = {
+        ("--verify-private-only", "--confirm", "OWNER_REQUALIFY_PRIVATE_SMTP_ONLY"): "legacy",
+        ("--prepare-quiescent-staging-authorization", "--confirm",
+         "OWNER_PREPARE_PRIVATE_QUIESCENT_QA"): "prepare",
+        ("--verify-private-quiescent-staging-only", "--confirm",
+         "OWNER_REQUALIFY_PRIVATE_QUIESCENT_SMTP_ONLY"): "quiescent",
+    }
+    mode = operations.get(tuple(sys.argv[1:]))
+    need(mode is not None, "REQUAL_OWNER_SCOPE")
     # The exact reviewed installer is supplied in the same root-private
     # directory as this successor, never imported from a mutable checkout.
     own = Path(__file__)
@@ -181,7 +322,7 @@ def main():
     i = types.ModuleType("reviewed_installer")
     i.__file__ = str(path)
     exec(compile(raw, str(path), "exec"), i.__dict__)
-    print(json.dumps(requalify(i), sort_keys=True), flush=True)
+    print(json.dumps(requalify(i, mode=mode, own_path=own), sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":
