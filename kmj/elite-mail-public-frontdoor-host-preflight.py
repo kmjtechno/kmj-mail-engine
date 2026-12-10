@@ -190,6 +190,17 @@ def dmarc_reject_policy_advertised(records):
             and tags.get("t","n")=="n"
             and tags.get("pct","100")=="100")
 
+def aaaa_empty_dns_confirmed(raw):
+    """Only NOERROR plus an explicit zero-answer DNS header proves absent AAAA.
+
+    dig +short can produce no output on SERVFAIL, REFUSED or a timeout too,
+    so empty text by itself must never be treated as a verified negative.
+    """
+    if type(raw) is not str or not 0<len(raw)<=4096:return False
+    status=re.findall(r"status:\s*([A-Z]+)\s*,",raw)
+    counts=re.findall(r"\bQUERY:\s*([0-9]+),\s*ANSWER:\s*([0-9]+)\s*,",raw)
+    return status==["NOERROR"] and counts==[("1","0")]
+
 def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     addrs=set()
     for row in a.splitlines():
@@ -216,7 +227,7 @@ def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     # DNS response must explicitly include a successful AAAA lookup. A missing
     # observation is not evidence that IPv6 delivery can't reach another MTA.
     return {"mail_a_exact":addrs=={IP},
-            "mail_aaaa_absent":type(aaaa) is str and not aaaa.strip(),
+            "mail_aaaa_absent":aaaa_empty_dns_confirmed(aaaa),
             "mx_only_native_hostname":bool(targets) and all(name==HOST for _,name in targets),
             "ptr_matches_mail_hostname":{x.rstrip(".").lower() for x in ptr.splitlines()}=={HOST},
             "spf_explicit_elite_ip":explicit,
@@ -458,7 +469,7 @@ def collect(quiescent_directory=None):
         try:
             def dig(name,kind):return run([TOOLS["dig"],"+time=3","+tries=1","+short",name,kind])
             ptr=run([TOOLS["dig"],"+time=3","+tries=1","+short","-x",IP])
-            report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"),dig(HOST,"AAAA"))
+            report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"),run([TOOLS["dig"],"+time=3","+tries=1","+noall","+comments",HOST,"AAAA"]))
         except (OSError,ValueError,Refused,subprocess.SubprocessError):report["dns_query_failed"]=True
     if tools["postqueue"]:
         report["queue"]=queue_counts(run([TOOLS["postqueue"],"-j"]))
