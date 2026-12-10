@@ -123,8 +123,82 @@ def no_secrets(obj,op,result):
             need(len(x)<=4096,"PUBLIC_RECOVERY_RESPONSE_ARRAY")
             for v in x:walk(v,depth+1)
     walk(result)
+def rollback_plan(record,expected_record_sha256,old_pem,old_key,tls,proxy):
+    """Bind rollback permission to exact acknowledged ownership and local key.
+
+    Only complete reviewed transactions can use this automatic path.
+    Partial/ambiguous operations require separately reconciled evidence;
+    never infer ownership or reuse a stale create-state token.
+    """
+    need(type(record) is dict and set(record)=={"schema","source_sha","owned_listeners",
+         "tls_registry_receipt","readback","actual_candidate_credentials_verified",
+         "native_restart_verified","external_delivery_verified","public_cutover","production_ready"}
+         and record["schema"]=="KMJ_PUBLIC_PREBIND_RECOVERY_COMPLETE_V1"
+         and record["source_sha"]==SOURCE and sha(canonical(record))==expected_record_sha256
+         and all(record[k] is False for k in ("actual_candidate_credentials_verified",
+             "native_restart_verified","external_delivery_verified","public_cutover","production_ready")),
+         "PUBLIC_RECOVERY_ROLLBACK_RECORD")
+    owned=record["owned_listeners"];r=record["readback"];t=record["tls_registry_receipt"]
+    need(type(owned) is dict and set(owned)=={"schema","state","private_listeners","owned","public_cutover"}
+         and owned["schema"]=="KMJ_PROXY_REGISTRY_OWNED_V1" and owned["public_cutover"] is False
+         and type(owned["owned"]) is dict and set(owned["owned"])==set(proxy.proxy_specs())
+         and all(type(x) is str and ID.fullmatch(x) for x in owned["owned"].values())
+         and len(set(owned["owned"].values()))==4 and type(owned["private_listeners"]) is dict
+         and len(owned["private_listeners"])==3
+         and not set(owned["owned"].values())&set(owned["private_listeners"]),
+         "PUBLIC_RECOVERY_ROLLBACK_OWNERSHIP")
+    need(type(r) is dict and set(r)=={"listener_state","listener_rows_sha256","certificate_state",
+         "certificate_id","milter_id","milter_row_sha256","stage_sha256"}
+         and all(type(v) is str and ID.fullmatch(v) for v in r.values())
+         and all(HEX.fullmatch(r[k]) for k in ("listener_rows_sha256","milter_row_sha256","stage_sha256")),
+         "PUBLIC_RECOVERY_ROLLBACK_READBACK")
+    need(type(t) is dict and t.get("scope")=="RECOVERY_REGISTRY_STAGED_REFERENCES_ONLY"
+         and t.get("certificate_id")==r["certificate_id"] and t.get("old_leaf_sha256")==tls.OLD_LEAF
+         and t.get("certificate_file_readback") is True and t.get("actual_candidate_credentials_verified") is False
+         and t.get("public_cutover") is False and tls.leaf(old_pem)==tls.OLD_LEAF
+         and type(old_key) is str and 0<len(old_key)<=16384,"PUBLIC_RECOVERY_ROLLBACK_TLS_MATERIAL")
+    return {"certificate_id":r["certificate_id"],"owned_ids":sorted(owned["owned"].values()),
+            "fields":{"certificate":{"@type":"Text","value":old_pem},
+                      "privateKey":{"@type":"Text","secret":old_key}}}
+def allowed_rollback(obj,op,args,proxy,tls,milter,cert_id,plan):
+    if op=="get":return allowed(obj,op,args,proxy,tls,milter,cert_id,write=False)
+    need(type(args) is dict and op=="set" and type(args.get("ifInState")) is str
+         and ID.fullmatch(args["ifInState"]),"PUBLIC_RECOVERY_ROLLBACK_METHOD")
+    if obj=="Certificate":
+        need(set(args)=={"ifInState","update"} and type(args["update"]) is dict
+             and set(args["update"])=={cert_id} and cert_id==plan["certificate_id"]
+             and proxy.same(args["update"][cert_id],plan["fields"]),
+             "PUBLIC_RECOVERY_ROLLBACK_CERT_SCOPE")
+    elif obj=="NetworkListener":
+        need(set(args)=={"ifInState","destroy"} and type(args["destroy"]) is list
+             and args["destroy"]==plan["owned_ids"],"PUBLIC_RECOVERY_ROLLBACK_LISTENER_SCOPE")
+    else:raise Refused("PUBLIC_RECOVERY_ROLLBACK_WRITE_SCOPE")
+def load_old_tls_material(prebind,tls,guard,*,cert_sha256,key_sha256,ca_sha256):
+    need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
+         "PUBLIC_RECOVERY_ROLLBACK_ELITE_ROOT")
+    guard_ok(guard)
+    root=Path("/etc/kmj-mail-engine/production-candidate/tls")
+    cert=root/"server.pem";key=root/"server.key";ca=root/"ca.pem"
+    paths=(cert,key,ca);pins=(cert_sha256,key_sha256,ca_sha256)
+    need(all(type(pin) is str and HEX.fullmatch(pin) for pin in pins),"PUBLIC_RECOVERY_OLD_TLS_PINS")
+    values=tuple(prebind.trusted(p,0o600,16384) for p in paths)
+    need(tuple(map(sha,values))==pins,"PUBLIC_RECOVERY_OLD_TLS_PIN_DRIFT")
+    pem=values[0].decode("ascii");secret=values[1].decode("ascii")
+    need(tls.leaf(pem)==tls.OLD_LEAF,"PUBLIC_RECOVERY_OLD_TLS_LEAF")
+    openssl="/usr/bin/openssl"
+    cert_public=prebind.run([openssl,"x509","-in",str(cert),"-pubkey","-noout"],"PUBLIC_RECOVERY_OLD_CERT")
+    key_public=prebind.run([openssl,"pkey","-in",str(key),"-pubout","-passin","pass:"],"PUBLIC_RECOVERY_OLD_KEY")
+    need(cert_public==key_public,"PUBLIC_RECOVERY_OLD_KEYPAIR")
+    for option,value in (("-verify_hostname",tls.HOST),("-verify_ip","127.0.0.1")):
+        prebind.run([openssl,"verify","-CAfile",str(ca),"-purpose","sslserver",option,value,str(cert)],
+                    "PUBLIC_RECOVERY_OLD_TLS_TRUST")
+    need(guard() is True and tuple(prebind.trusted(p,0o600,16384) for p in paths)==values,
+         "PUBLIC_RECOVERY_OLD_TLS_FINAL_DRIFT")
+    # Return only to local signed transport, never to a journal or console.
+    return pem,secret
 class Transport:
-    def __init__(self,p,boot,pid,password,guard,proxy,tls,milter,cert_id,*,write=False):
+    def __init__(self,p,boot,pid,password,guard,proxy,tls,milter,cert_id,*,write=False,
+                 rollback=None):
         need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
              and p.SOURCE==SOURCE and p.RECOVERY_PORT==PORT and p.UNIT==RECOVERY
              and p.STEADY_UNIT==CANDIDATE and type(password) is str
@@ -133,6 +207,10 @@ class Transport:
         guard_ok(guard)
         self.p=p;self.boot=boot;self.pid=pid;self.password=password;self.guard=guard
         self.proxy=proxy;self.tls=tls;self.milter=milter;self.cert_id=cert_id;self.write=write
+        need(rollback is None or (write is False and type(rollback) is dict and
+             set(rollback)=={"certificate_id","owned_ids","fields"} and rollback["certificate_id"]==cert_id),
+             "PUBLIC_RECOVERY_EXCLUSIVE_ROLLBACK_SCOPE")
+        self.rollback=rollback
         self.pin=instance(pid);self.alive()
     def alive(self):
         guard_ok(self.guard)
@@ -143,7 +221,10 @@ class Transport:
              "PUBLIC_RECOVERY_STEADY_NOT_STOPPED")
         return True
     def call(self,obj,op,args):
-        allowed(obj,op,args,self.proxy,self.tls,self.milter,self.cert_id,write=self.write)
+        if self.rollback is None:
+            allowed(obj,op,args,self.proxy,self.tls,self.milter,self.cert_id,write=self.write)
+        else:
+            allowed_rollback(obj,op,args,self.proxy,self.tls,self.milter,self.cert_id,self.rollback)
         self.alive()
         parent=self
         class VerifiedConnection(http.client.HTTPConnection):
@@ -279,3 +360,59 @@ def transition(call,guard,journal,prebind,proxy,tls,milter,*,expected_baseline_s
         "external_delivery_verified":False,"public_cutover":False,"production_ready":False}
     need(guard() is True and journal(receipt) is True,"PUBLIC_RECOVERY_COMPLETION_JOURNAL")
     return receipt
+
+def rollback_completed(call,guard,journal,prebind,proxy,tls,milter,record,*,expected_record_sha256,
+                       old_pem,old_key,rollback_material_verified):
+    """Rollback only a complete, exact, independently signed transition.
+
+    No retry on unknown commit, no secret export, no new native mail, no
+    backup replacement. A signed root driver supplies verified key material
+    through load_old_tls_material() and uses the exclusive rollback transport.
+    """
+    guard_ok(guard)
+    need(callable(journal) and rollback_material_verified is True,"PUBLIC_RECOVERY_ROLLBACK_PREREQUISITES")
+    plan=rollback_plan(record,expected_record_sha256,old_pem,old_key,tls,proxy)
+    r=record["readback"];owned=record["owned_listeners"];cid=plan["certificate_id"]
+    need(prebind.registry_readback(call,guard,proxy,tls,milter,
+         expected_milter_id=r["milter_id"],expected_cert_id=cid)==r,
+         "PUBLIC_RECOVERY_ROLLBACK_COMPLETE_READBACK_DRIFT")
+    need(journal({"schema":"KMJ_PUBLIC_PREBIND_ROLLBACK_INTENT_V1",
+        "complete_receipt_sha256":expected_record_sha256,"owned_listener_ids":plan["owned_ids"],
+        "certificate_id":cid,"public_cutover":False}) is True,"PUBLIC_RECOVERY_ROLLBACK_INTENT")
+    result=tls.rollback(call,guard,journal,expected_id=cid,old_digest=tls.OLD_LEAF,
+                        old_certificate_pem=old_pem,old_private_key=old_key,
+                        rollback_material_verified=True)
+    # Certificate CAS can advance a global registry revision. Re-observe
+    # the exact same owned listener rows, not a made-up revision or a
+    # modified historical create record.
+    state,rows=proxy.observe(call,guard)
+    need(sha(canonical(rows))==r["listener_rows_sha256"] and
+         set(rows)==set(owned["private_listeners"])|set(plan["owned_ids"])
+         and all(proxy.same(rows[k],v) for k,v in owned["private_listeners"].items())
+         and all(rows[rid]["name"]==name for name,rid in owned["owned"].items())
+         and proxy.observe(call,guard)==(state,rows),"PUBLIC_RECOVERY_ROLLBACK_LISTENER_DRIFT")
+    need(journal({"schema":"KMJ_PUBLIC_PREBIND_OWNED_DESTROY_INTENT_V1","state":state,
+        "owned_listener_ids":plan["owned_ids"],"public_cutover":False}) is True
+         and proxy.observe(call,guard)==(state,rows) and guard() is True,
+         "PUBLIC_RECOVERY_ROLLBACK_DESTROY_INTENT")
+    reply=proxy.exchange(call,guard,"set",{"ifInState":state,"destroy":plan["owned_ids"]})
+    new=proxy.ident(reply.get("newState"))
+    need(reply.get("oldState")==state and new!=state and type(reply.get("destroyed")) is list
+         and sorted(reply["destroyed"])==plan["owned_ids"] and not reply.get("updated") and not reply.get("created"),
+         "PUBLIC_RECOVERY_ROLLBACK_DESTROY_ACK")
+    actual,remaining=proxy.observe(call,guard)
+    need(actual==new and proxy.same(remaining,owned["private_listeners"])
+         and proxy.observe(call,guard)==(actual,remaining),"PUBLIC_RECOVERY_ROLLBACK_DESTROY_READBACK")
+    _,old_id=tls.old_observation(call,guard,tls.OLD_LEAF)
+    filters=milter.all_filters(call);stage=milter.effective_stage(call)
+    need(old_id==cid and len(filters)==1 and milter.exact_filter(filters[0])==r["milter_id"]
+         and sha(canonical(filters[0]))==r["milter_row_sha256"]
+         and sha(canonical(stage))==r["stage_sha256"] and guard() is True,
+         "PUBLIC_RECOVERY_ROLLBACK_SCANNER_DRIFT")
+    out={"schema":"KMJ_PUBLIC_PREBIND_ROLLBACK_COMPLETE_V1",
+         "complete_receipt_sha256":expected_record_sha256,"owned_only_listener_restore_verified":True,
+         "old_certificate_registry_restored":result["registry_rollback_verified"],
+         "old_private_tls_handshake_verified":False,"native_restart_verified":False,
+         "public_cutover":False,"production_ready":False}
+    need(journal(out) is True,"PUBLIC_RECOVERY_ROLLBACK_COMPLETION_JOURNAL")
+    return out
