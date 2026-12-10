@@ -10,7 +10,7 @@ def load(name):
     spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
     mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
 m=load("elite-mail-public-frontdoor-host-preflight")
-EMPTY_AAAA_OK=";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 12345\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1\n"
+EMPTY_AAAA_OK=";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 12345\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1\n;; QUESTION SECTION:\n;mail.kmjtechno.com. IN AAAA\n"
 
 class PublicPreflightTests(unittest.TestCase):
     def test_unit_identity_handles_socket_and_missing_haproxy(self):
@@ -140,6 +140,18 @@ class PublicPreflightTests(unittest.TestCase):
         self.assertFalse(m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",
             m.HOST+".\n",'"v=spf1 ip4:'+m.IP+' -all"\n',
             '"v=DMARC1; p=reject"\n',"")["mail_aaaa_absent"])
+
+    def test_public_aaaa_nodata_must_be_bound_to_exact_hostname_and_type(self):
+        self.assertTrue(m.aaaa_empty_dns_confirmed(EMPTY_AAAA_OK))
+        for tampered in (
+            EMPTY_AAAA_OK.replace("mail.kmjtechno.com.","other.example."),
+            EMPTY_AAAA_OK.replace(" IN AAAA"," IN A"),
+            EMPTY_AAAA_OK.replace(";; QUESTION SECTION:\n",""),
+            EMPTY_AAAA_OK.replace(";mail.kmjtechno.com. IN AAAA\n",""),
+            EMPTY_AAAA_OK+";mail.kmjtechno.com. IN AAAA\n",
+        ):
+            with self.subTest(tampered=tampered):
+                self.assertFalse(m.aaaa_empty_dns_confirmed(tampered))
 
     def test_queue_reports_counts_not_mail_addresses(self):
         raw=json.dumps({"queue_id":"TEST123","sender":"sender@example.test",
