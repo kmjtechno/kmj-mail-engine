@@ -79,7 +79,7 @@ def unit():
             "ProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n"
             "PrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\n"
             "ProtectControlGroups=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\n"
-            "UMask=0077\nRestart=no\nTimeoutStopSec=15s\nKillMode=control-group\n").encode("ascii")
+            "UMask=0077\nRestart=no\nTimeoutStartSec=240s\nTimeoutStopSec=15s\nKillMode=control-group\n").encode("ascii")
 def reviewed_frontdoor_blob():
     # A report claiming the historical contract is immutable must verify
     # its actual on-disk blob, not merely repeat an expected SHA constant.
