@@ -108,6 +108,31 @@ class PublicPreflightTests(unittest.TestCase):
                 self.assertTrue(out["dmarc_reject_policy_advertised"])
                 self.assertFalse(out["external_delivery_verified"])
 
+    def test_dmarc_rfc9989_version_is_case_sensitive_and_must_be_first(self):
+        base=(m.IP+"\\n","10 "+m.HOST+".\\n",m.HOST+".\\n",
+              '"v=spf1 ip4:'+m.IP+' -all"\\n')
+        invalid=(
+            '"v=dmarc1; p=reject"\\n',
+            '"v=Dmarc1; p=reject"\\n',
+            '"p=reject; v=DMARC1"\\n',
+            '"v=DMARC2; p=reject"\\n',
+            '"v=DMARC1; v=DMARC1; p=reject"\\n',
+        )
+        for record in invalid:
+            with self.subTest(record=record):
+                out=m.dns_report(*base,record,EMPTY_AAAA_OK)
+                self.assertFalse(out["dmarc_reject_policy_advertised"])
+                self.assertFalse(out["external_delivery_verified"])
+        for record in ('"v=DMARC1; p=reject"\\n',
+                       '"v = DMARC1; p=reject"\\n'):
+            with self.subTest(record=record):
+                out=m.dns_report(*base,record,EMPTY_AAAA_OK)
+                self.assertTrue(out["dmarc_record_present"])
+                self.assertTrue(out["dmarc_reject_policy_advertised"])
+                self.assertFalse(out["external_delivery_verified"])
+        self.assertFalse(m.dmarc_reject_policy_advertised(["p=reject; v=DMARC1"]))
+        self.assertFalse(m.dmarc_reject_policy_advertised(["v=dmarc1; p=reject"]))
+
     def test_spf_early_all_cannot_be_disguised_by_terminal_minus_all(self):
         base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n")
         for spf,explicit in (
