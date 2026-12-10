@@ -69,6 +69,31 @@ class Contract(unittest.TestCase):
         self.assertFalse(result["reported_dkim_spf_dmarc_all_pass"])
         self.assertFalse(result["native_actual_delivery_proven"])
 
+    def test_auth_results_comments_quoted_text_and_embedded_tokens_never_forge_pass(self):
+        original=eml("outbound")
+        for forged in (
+            b"x=pass (dkim=pass; spf=pass; dmarc=pass)",
+            b'x="dkim=pass; spf=pass; dmarc=pass"',
+            b"x=pass dkim=pass; spf=pass; dmarc=pass",
+            b"dkim=pass; x=ok (spf=pass); dmarc=pass",
+            b"dkim=pass spf=pass; dmarc=pass",
+        ):
+            with self.subTest(forged=forged):
+                changed=original.replace(
+                    b"dkim=pass; spf=pass; dmarc=pass",forged)
+                result=m.evaluate(eml("inbound"),changed,C)
+                self.assertFalse(result["reported_dkim_spf_dmarc_all_pass"])
+                self.assertFalse(result["native_actual_delivery_proven"])
+
+    def test_auth_results_real_methods_survive_harmless_comments(self):
+        original=eml("outbound")
+        annotated=original.replace(
+            b"dkim=pass; spf=pass; dmarc=pass",
+            b"dkim=pass (nested (spf=fail)); spf=pass; dmarc=pass")
+        result=m.evaluate(eml("inbound"),annotated,C)
+        self.assertTrue(result["reported_dkim_spf_dmarc_all_pass"])
+        self.assertFalse(result["native_actual_delivery_proven"])
+
     def test_no_authentication_proof_is_not_pass(self):
         bad=eml("outbound").replace(
             b"dkim=pass; spf=pass; dmarc=pass",
