@@ -76,8 +76,22 @@ def unit():
             "PrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\n"
             "ProtectControlGroups=yes\nRestrictSUIDSGID=yes\nLockPersonality=yes\n"
             "UMask=0077\nRestart=no\nTimeoutStopSec=15s\nKillMode=control-group\n").encode("ascii")
+def reviewed_frontdoor_blob():
+    # A report claiming the historical contract is immutable must verify
+    # its actual on-disk blob, not merely repeat an expected SHA constant.
+    path=Path(__file__).with_name("elite-mail-public-frontdoor-contract.py")
+    st=path.lstat()
+    need(stat.S_ISREG(st.st_mode) and 0<st.st_size<=262144,
+         "PROXY_SERVICE_FRONTDOOR_FILE")
+    raw=path.read_bytes()
+    digest=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+    need(len(raw)==st.st_size and digest==ORIGINAL_FRONTDOOR_BLOB,
+         "PROXY_SERVICE_FRONTDOOR_PIN")
+    return digest
+
 def plan(frontdoor,registry,fence):
     """Cross-check independently pinned dependencies; never edit old source."""
+    reviewed_frontdoor_blob()
     expected={label:("imap" if public==993 else "smtp",public,backend,
                        public in (465,993)) for label,public,backend in TCP}
     need(frontdoor.TCP==expected and frontdoor.PUBLIC_IP==PUBLIC_IP and
