@@ -46,6 +46,44 @@ class PublicPreflightTests(unittest.TestCase):
         r=m.dns_report(m.IP+"\n192.0.2.1\n","10 "+m.HOST+".\n20 other.example.\n",
              "other.example.\n",'"v=spf1 -ip4:'+m.IP+' -all"\n',"")
         self.assertFalse(any(r.values()))
+    def test_public_dns_current_softfail_monitor_is_not_advertised_as_enforcement(self):
+        # Current advertised public policy is not proof of strict DNS auth.
+        out=m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+            '"v=spf1 ip4:'+m.IP+' include:_spf.mx.cloudflare.net ~all"\n',
+            '"v=DMARC1; p=none; rua=mailto:rua@dmarc.example.test"\n',"")
+        self.assertTrue(out["mail_a_exact"])
+        self.assertTrue(out["mail_aaaa_absent"])
+        self.assertTrue(out["spf_explicit_elite_ip"])
+        self.assertTrue(out["dmarc_record_present"])
+        self.assertFalse(out["spf_hardfail_policy_advertised"])
+        self.assertFalse(out["dmarc_reject_policy_advertised"])
+        self.assertFalse(out["external_delivery_verified"])
+
+    def test_strict_dns_policy_never_substitutes_for_external_mailbox_proof(self):
+        out=m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+            '"v=spf1 ip4:'+m.IP+' -all"\n',
+            '"v=DMARC1; p=reject; rua=mailto:rua@dmarc.example.test"\n',"")
+        self.assertTrue(out["spf_hardfail_policy_advertised"])
+        self.assertTrue(out["dmarc_reject_policy_advertised"])
+        self.assertFalse(out["external_delivery_verified"])
+        self.assertTrue(out["mail_aaaa_absent"])
+        self.assertFalse(m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",
+            m.HOST+".\n",'"v=spf1 ip4:'+m.IP+' -all"\n',
+            '"v=DMARC1; p=reject"\n',None)["mail_aaaa_absent"])
+
+    def test_rogue_aaaa_and_duplicate_dmarc_policy_are_not_pass(self):
+        base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+              '"v=spf1 ip4:'+m.IP+' -all"\n')
+        out=m.dns_report(*base,'"v=DMARC1; p=reject"\n',"2001:db8::1\n")
+        self.assertFalse(out["mail_aaaa_absent"])
+        self.assertTrue(out["dmarc_reject_policy_advertised"])
+        forged=m.dns_report(*base,'"v=DMARC1; p=none; p=reject"\n',"")
+        self.assertTrue(forged["dmarc_record_present"])
+        self.assertFalse(forged["dmarc_reject_policy_advertised"])
+        duplicate=m.dns_report(*base,'"v=DMARC1; p=reject"\n"v=DMARC1; p=reject"\n',"")
+        self.assertFalse(duplicate["dmarc_record_present"])
+        self.assertFalse(duplicate["dmarc_reject_policy_advertised"])
+
     def test_queue_reports_counts_not_mail_addresses(self):
         raw=json.dumps({"queue_id":"TEST123","sender":"sender@example.test",
                         "recipients":[{"address":"recipient@example.test"}]})
