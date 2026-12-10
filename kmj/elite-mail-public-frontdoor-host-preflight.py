@@ -171,9 +171,15 @@ def txt_lines(raw):
         tokens=re.findall(r'"([^"\\]*)"',line)
         if tokens and re.fullmatch(r'\s*(?:"[^"\\]*"\s*)+',line):result.append("".join(tokens))
     return result
+def dmarc_version_first(record):
+    """RFC 9989: v must be first and the DMARC1 value is case-sensitive."""
+    if type(record) is not str:return False
+    first=record.split(";",1)[0]
+    name,sep,value=first.partition("=")
+    return bool(sep and name.strip().lower()=="v" and value.strip()=="DMARC1")
 def dmarc_reject_policy_advertised(records):
     """Advisory DNS policy, not proof that recipients enforce DMARC."""
-    if len(records)!=1:return False
+    if len(records)!=1 or not dmarc_version_first(records[0]):return False
     tags={}
     for part in records[0].split(";"):
         part=part.strip()
@@ -239,7 +245,7 @@ def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     # A prior 'all', regardless of qualifier, prevents terminal -all from
     # being the effective fallback. This flag remains policy advice only.
     no_earlier_all=all(term.lstrip("+~-?")!="all" for term in spf_terms[:-1])
-    dmarc_records=[x for x in txt_lines(dmarc) if x.lower().startswith("v=dmarc1;")]
+    dmarc_records=[x for x in txt_lines(dmarc) if dmarc_version_first(x)]
     # DNS response must explicitly include a successful AAAA lookup. A missing
     # observation is not evidence that IPv6 delivery can't reach another MTA.
     return {"mail_a_exact":addrs=={IP},
