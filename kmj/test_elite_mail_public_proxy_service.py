@@ -53,6 +53,15 @@ class ProxyServiceTests(unittest.TestCase):
             self.assertIn(("127.0.0.1:"+str(private)+" send-proxy-v2").encode(),m.config())
         with patch.object(fence,"ACCOUNT","haproxy"):
             with self.assertRaisesRegex(m.Refused,"DEPENDENCY_DRIFT"):m.plan(front,registry,fence)
+    def test_plan_must_read_real_reviewed_frontdoor_blob_not_assume_pin(self):
+        self.assertEqual(m.reviewed_frontdoor_blob(),m.ORIGINAL_FRONTDOOR_BLOB)
+        with patch.object(m.Path,"read_bytes",return_value=b"mutated source"):
+            with self.assertRaisesRegex(m.Refused,"FRONTDOOR_PIN"):
+                m.plan(front,registry,fence)
+        with patch.object(m.Path,"read_bytes",return_value=b""):
+            with self.assertRaisesRegex(m.Refused,"FRONTDOOR_PIN"):
+                m.reviewed_frontdoor_blob()
+
     def test_effective_unit_rejects_generic_root_and_unreviewed_override(self):
         d=fixture_state();self.assertEqual(m.validate_state(d),PID)
         for k,v in (("User","root"),("Group","haproxy"),("DropInPaths","/tmp/other"),
