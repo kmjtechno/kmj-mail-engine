@@ -62,10 +62,12 @@ def locked_shadow():
 def identity():
     root_scope()
     u=pwd.getpwnam(ACCOUNT);g=grp.getgrnam(ACCOUNT)
-    need(u.pw_name==g.gr_name==ACCOUNT and valid_uid(u.pw_uid)==u.pw_gid==g.gr_gid
+    need(u.pw_name==g.gr_name==ACCOUNT and valid_uid(u.pw_uid)==u.pw_uid
+         and valid_uid(g.gr_gid)==u.pw_gid
          and u.pw_dir=="/nonexistent" and u.pw_shell in ("/usr/sbin/nologin","/usr/bin/false")
          and g.gr_mem in ([],[ACCOUNT])
-         and all(x.gr_name==ACCOUNT for x in grp.getgrall() if ACCOUNT in x.gr_mem)
+         and all(x.gr_name==ACCOUNT for x in grp.getgrall()
+                 if ACCOUNT in x.gr_mem or x.gr_gid==g.gr_gid)
          and pwd.getpwuid(u.pw_uid).pw_name==ACCOUNT
          and grp.getgrgid(g.gr_gid).gr_name==ACCOUNT
          and locked_shadow(),
