@@ -101,4 +101,24 @@ class FenceTests(unittest.TestCase):
             run.assert_not_called()
             with self.assertRaisesRegex(m.Refused,"INTENT"):m.install(lambda:True,lambda _:False)
             self.assertEqual(run.call_count,1)
+    def test_named_dedicated_account_allows_distinct_uid_gid_but_no_sharing(self):
+        from types import SimpleNamespace
+        u=SimpleNamespace(pw_name=m.ACCOUNT,pw_uid=987,pw_gid=986,
+            pw_dir="/nonexistent",pw_shell="/usr/sbin/nologin")
+        g=SimpleNamespace(gr_name=m.ACCOUNT,gr_gid=986,gr_mem=[])
+        with patch.object(m,"root_scope"),patch.object(m,"locked_shadow",return_value=True), \
+             patch.object(m.pwd,"getpwnam",return_value=u),patch.object(m.pwd,"getpwuid",return_value=u), \
+             patch.object(m.pwd,"getpwall",return_value=[u]),patch.object(m.grp,"getgrnam",return_value=g), \
+             patch.object(m.grp,"getgrgid",return_value=g),patch.object(m.grp,"getgrall",return_value=[g]):
+            self.assertEqual(m.identity(),987)
+            duplicate=SimpleNamespace(gr_name="foreign",gr_gid=986,gr_mem=[])
+            with patch.object(m.grp,"getgrall",return_value=[g,duplicate]):
+                with self.assertRaises(m.Refused):m.identity()
+            shared=SimpleNamespace(pw_name="foreign",pw_uid=985,pw_gid=986)
+            with patch.object(m.pwd,"getpwall",return_value=[u,shared]):
+                with self.assertRaisesRegex(m.Refused,"SHARED_IDENTITY"):m.identity()
+            supplemental=SimpleNamespace(gr_name="foreign",gr_gid=985,gr_mem=[m.ACCOUNT])
+            with patch.object(m.grp,"getgrall",return_value=[g,supplemental]):
+                with self.assertRaises(m.Refused):m.identity()
+
 if __name__=="__main__":unittest.main()
