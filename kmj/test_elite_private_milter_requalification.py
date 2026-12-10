@@ -144,6 +144,60 @@ class RequalificationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "SIGNATURE_FORMAT"):
             m.verify_quiescent_signature(a, b"owner key", b"exact grant", b"short")
 
+    def test_signed_quiescent_qa_rechecks_original_guard_not_helper(self):
+        i, a, g, q, d, p, boot, b, admission = [Mock() for _ in range(9)]
+        i.CONTRACT, i.GUARD, i.QA, i.BRIDGE = "contract", "guard", "qa", "bridge"
+        i.package.return_value = (
+            {"contract": (a,), "guard": (g,), "qa": (q,)},
+            {"guard": b"historical guard"})
+        a.original_authority.return_value = (d, p, boot, {}, 5000)
+        a.strict.return_value = {"not_after": 5000}
+        g.SELF, g.DROPIN, g.DROPIN_TEXT = Path("/guard"), Path("/drop"), "drop"
+        g.trusted.side_effect = lambda path, *args: (
+            b"historical guard" if path == g.SELF else b"drop")
+        key = b"owner key"
+        g.original_policy.return_value = ({}, key, {})
+        def complete_pins(contract, profile, pins, guard, drop):
+            self.assertEqual(guard, b"historical guard")
+            self.assertEqual(drop, b"drop")
+            return {"guard": guard}
+        g.complete_pins.side_effect = complete_pins
+        p.old.return_value.load_admission.return_value = admission
+        p.ETC, p.DOMAIN = Path("/private"), "example.test"
+        p.strict.return_value = {"domain": p.DOMAIN, "accounts": {}}
+        helper = Path("/root/private/helper.py")
+        i.sha.side_effect = lambda raw: hashlib.sha256(raw).hexdigest()
+        req = m.quiescent_request(i, b"new helper", 42, "b"*64, "a"*64,
+                                   b"grant", b"registry", b"history", 1000, 5000)
+        contents = {"grant.json": b"grant", "grant.sig": b"g"*64,
+                    "registry-receipt.json": b"registry", "activation.json": b"history",
+                    "helper.py": b"new helper",
+                    "quiescent-staging-grant.json": json.dumps(req).encode(),
+                    "quiescent-staging-grant.sig": b"s"*64}
+        i.read.side_effect = lambda path, *args: contents[path.name]
+        i.load.return_value = (b, b"bridge")
+        q.normal.side_effect = lambda profile, accounts, alive: (alive(), {})[1]
+        i.outage_test.side_effect = lambda bridge, profile, qa, accounts, alive: (
+            alive(), {"verified": True})[1]
+        with patch.object(m.os, "open", return_value=123), \
+             patch.object(m.os, "close"), patch.object(m.fcntl, "flock"), \
+             patch.object(m.time, "time", return_value=1000), \
+             patch.object(m, "verify_running", return_value=42), \
+             patch.object(m, "process_instance", return_value="b"*64), \
+             patch.object(m, "quiescent_incumbent", return_value=(("baseline",), "a"*64)), \
+             patch.object(m, "verify_quiescent_signature") as verify, \
+             patch.object(m.Path, "exists", return_value=False):
+            result = m.requalify(i, mode="quiescent", own_path=helper)
+        self.assertEqual(g.complete_pins.call_count, 2)
+        self.assertEqual(a.verify_signed_extension.call_count, 2)
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(result["scope"], "CURRENT_PRIVATE_SMTP_QUIESCENT_STAGING_ONLY")
+        self.assertFalse(result["production_ready"])
+        self.assertFalse(result["public_cutover"])
+        i.atomic_replace.assert_called_once()
+        self.assertEqual(i.atomic_replace.call_args.args[1].name,
+                         "private-requalification-quiescent.json")
+
     def test_lock_failure_prevents_qualification(self):
         i = Mock()
         with patch.object(m.os, "open", return_value=123), \
