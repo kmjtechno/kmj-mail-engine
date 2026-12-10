@@ -30,6 +30,50 @@ class Refused(RuntimeError):pass
 def need(ok,code):
     if not ok:raise Refused(code)
 
+def clean_auth_results(value):
+    """Strip RFC comments and quoted strings before reading method results.
+
+    Comments may nest and contain semicolons, quotes or method-like text;
+    counting those as DKIM/SPF/DMARC methods would produce false PASS evidence.
+    Malformed comments/quotes fail closed for this advisory MIME header.
+    """
+    output=[]
+    depth=0
+    quoted=False
+    escaped=False
+    for char in value:
+        if escaped:
+            escaped=False
+            continue
+        if depth:
+            if char=="\\":
+                escaped=True
+            elif char=="(":
+                depth+=1
+                if depth>8:return None
+            elif char==")":
+                depth-=1
+            continue
+        if quoted:
+            if char=="\\":
+                escaped=True
+            elif char=='"':
+                quoted=False
+            continue
+        if char=="(":
+            depth=1
+            output.append(" ")
+        elif char=='"':
+            quoted=True
+            output.append(" ")
+        elif char==")":
+            return None
+        else:
+            output.append(char)
+    if escaped or depth or quoted:
+        return None
+    return "".join(output)
+
 def parse_eml(raw, direction, challenge):
     need(direction in DIRECTION and type(raw) is bytes and 0<len(raw)<=MAX_BYTES,
          "WITNESS_INPUT_BOUND")
@@ -69,22 +113,37 @@ def parse_eml(raw, direction, challenge):
         for value in results:
             val=str(value).lower()
             need(len(val)<=2048,"WITNESS_AUTH_RESULTS_BOUND")
-            parts=val.split(";")
+            clean=clean_auth_results(val)
+            if clean is None:
+                continue
+            parts=clean.split(";")
             if not 2<=len(parts)<=32 or re.fullmatch(
                     r"[a-z0-9][a-z0-9.-]{0,252}",parts[0].strip()) is None:
                 continue
             seen={name:set() for name in authenticated}
+            ambiguous=False
             for part in parts[1:]:
-                # Collect *every* method-looking token in the clause, not
-                # just the first. A nested "spf=fail" cannot hide behind
-                # an otherwise passing "dkim=pass" result.
-                for outcome in re.finditer(
-                        r"(?<![a-z0-9._-])(dkim|spf|dmarc)=([a-z]+)(?![a-z0-9._-])",
-                        part):
-                    seen[outcome.group(1)].add(outcome.group(2))
-            if all(seen[name]=={"pass"} for name in authenticated):
+                # RFC method=result belongs at the start of its own
+                # semicolon-delimited clause. An incidental method token in
+                # a property value must never upgrade a reported PASS.
+                all_methods=list(re.finditer(
+                    r"(?<![a-z0-9._-])(dkim|spf|dmarc)=([a-z]+)(?![a-z0-9._-])",
+                    part))
+                if not all_methods:
+                    continue
+                first=re.match(
+                    r"\s*(dkim|spf|dmarc)=([a-z]+)(?![a-z0-9._-])",
+                    part)
+                if first is None or len(all_methods)!=1 or (
+                        all_methods[0].start()!=first.start(1)):
+                    ambiguous=True
+                    break
+                seen[first.group(1)].add(first.group(2))
+            if not ambiguous and all(
+                    seen[name]=={"pass"} for name in authenticated):
                 authenticated={name:True for name in authenticated}
                 break
+
     return {"direction":direction,"message_id_sha256":
         hashlib.sha256(str(message_id[0]).encode("ascii")).hexdigest(),
         "mime_sha256":hashlib.sha256(raw).hexdigest(),
