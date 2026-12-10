@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 def load(name):
     spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
     mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
@@ -151,6 +152,32 @@ class PublicPreflightTests(unittest.TestCase):
         self.assertFalse(valid(doc=dict(current,production_ready=True)))
         self.assertFalse(valid(historical=dict(old,fresh_backup_restore_verified=False)))
         self.assertFalse(m.valid_requalification_receipt(current,789,old,"a"*64,"b"*64,"c"*64,1000))
+
+    def test_historical_pid_receipt_cannot_claim_fresh_smtp_without_requalification(self):
+        pid=123
+        state={name:{"LoadState":"loaded","ActiveState":"active",
+                     "SubState":"running","MainPID":str(pid if name==m.CANDIDATE else 0)}
+               for name in m.UNITS}
+        observed={"private_candidate_listeners_exact":True,
+                  "public_port25_observed":False}
+        def receipt(path):
+            if path==m.RECEIPT:return ({"historical_only":True},"a"*64)
+            raise FileNotFoundError("synthetic no fresh receipt")
+        with patch.object(m,"installed",return_value=False), \
+             patch.object(m,"unit",side_effect=lambda name:state[name]), \
+             patch.object(m,"run",return_value=""), \
+             patch.object(m,"listeners",return_value=()), \
+             patch.object(m,"listener_report",return_value=observed), \
+             patch.object(m,"candidate_identity",return_value=True), \
+             patch.object(m,"trusted_receipt",side_effect=receipt), \
+             patch.object(m,"valid_private_receipt",return_value=True):
+            report=m.collect()
+        self.assertTrue(report["historical_private_receipt_pid_match_only"])
+        self.assertEqual(report["historical_private_receipt_sha256"],"a"*64)
+        self.assertFalse(report["private_smtp_receipt_verified"])
+        self.assertFalse(report["public_cutover"])
+        self.assertFalse(report["production_ready"])
+        self.assertFalse(report["host_mutation"])
 
     def test_public_preflight_strict_json_and_bad_signature(self):
         with self.assertRaisesRegex(m.Refused,"DUPLICATE_JSON"):
