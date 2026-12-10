@@ -203,7 +203,9 @@ def aaaa_empty_dns_confirmed(raw):
     # to a syntactically valid header which could describe a different host.
     question=re.findall(r"(?im)^;\s*"+re.escape(HOST)+
                         r"\.\s+IN\s+AAAA\s*$",raw)
-    return status==["NOERROR"] and counts==[("1","0")] and len(question)==1
+    section=re.findall(r"(?m)^;; QUESTION SECTION:\s*$",raw)
+    return (status==["NOERROR"] and counts==[("1","0")]
+            and len(section)==1 and len(question)==1)
 
 def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     addrs=set()
