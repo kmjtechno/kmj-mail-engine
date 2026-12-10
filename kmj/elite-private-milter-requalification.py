@@ -141,14 +141,26 @@ def quiescent_incumbent(b, p):
             config, pid, identity), stage_sha
 
 
-def quiescent_request(i, own, pid, stage_sha, grant, receipt, historical, now):
+def process_instance(pid):
+    raw = (Path("/proc") / str(pid) / "stat").read_bytes()
+    fields = raw.rsplit(b")", 1)[-1].split()
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    import re
+    need(len(raw) <= 8192 and len(fields) > 19 and fields[19].isdigit()
+         and re.fullmatch("[a-f0-9-]{36}", boot_id), "REQUAL_PROCESS_INSTANCE")
+    return hashlib.sha256(boot_id.encode() + b":" + fields[19]).hexdigest()
+
+
+def quiescent_request(i, own, pid, instance, stage_sha, grant, receipt, historical, now, until):
+    need(type(until) is int and until > now, "REQUAL_QUIESCENT_ORIGINAL_GRANT_EXPIRED")
     return {"schema": 1, "scope": QUIESCENT_SCOPE, "host": "KMJ-elite",
-            "candidate_pid": pid, "staging_state_sha256": stage_sha,
+            "candidate_pid": pid, "candidate_instance_sha256": instance,
+            "staging_state_sha256": stage_sha,
             "staging_unit_sha256": STAGING_UNIT_SHA, "helper_sha256": i.sha(own),
             "historical_grant_sha256": i.sha(grant),
             "historical_registry_sha256": i.sha(receipt),
             "historical_activation_sha256": i.sha(historical),
-            "issued_at": now, "expires_at": now + QUIESCENT_WINDOW}
+            "issued_at": now, "expires_at": min(now + QUIESCENT_WINDOW, until)}
 
 
 def check_quiescent_grant(raw, expected, now, until):
@@ -220,8 +232,10 @@ def requalify(i, *, mode="legacy", own_path=None):
         if scoped:
             baseline, stage_sha = quiescent_incumbent(b, p)
             own = i.read(own_path, 0o600)
-            expected = quiescent_request(i, own, pid, stage_sha, grant, receipt, historical,
-                                         int(time.time()))
+            instance = process_instance(pid)
+            quiescent_until = min(until, a.strict(grant)["not_after"])
+            expected = quiescent_request(i, own, pid, instance, stage_sha, grant, receipt,
+                                         historical, int(time.time()), quiescent_until)
             if mode == "prepare":
                 # Request only. No scanner outage, SMTP QA, receipt, or signature.
                 return expected
@@ -229,7 +243,7 @@ def requalify(i, *, mode="legacy", own_path=None):
             sig_path = own_path.with_name("quiescent-staging-grant.sig")
             signed = i.read(grant_path, 0o400, 8192)
             signature = i.read(sig_path, 0o400, 64)
-            signed_doc = check_quiescent_grant(signed, expected, int(time.time()), until)
+            signed_doc = check_quiescent_grant(signed, expected, int(time.time()), quiescent_until)
             verify_quiescent_signature(admission, key, signed, signature)
         else:
             need(mode == "legacy", "REQUAL_MODE")
@@ -242,7 +256,8 @@ def requalify(i, *, mode="legacy", own_path=None):
         def alive():
             need(verify_running(i, g, p, boot, pid) == pid, "REQUAL_PID_DRIFT")
             if scoped:
-                check_quiescent_grant(signed, expected, int(time.time()), until)
+                check_quiescent_grant(signed, expected, int(time.time()), quiescent_until)
+                need(process_instance(pid) == instance, "REQUAL_QUIESCENT_PROCESS_DRIFT")
                 current, current_sha = quiescent_incumbent(b, p)
                 need(current == baseline and current_sha == stage_sha,
                      "REQUAL_QUIESCENT_PROTECTED_DRIFT")
@@ -275,6 +290,7 @@ def requalify(i, *, mode="legacy", own_path=None):
         if scoped:
             result.update(scope="CURRENT_PRIVATE_SMTP_QUIESCENT_STAGING_ONLY",
                           staging_state_sha256=stage_sha,
+                          candidate_instance_sha256=instance,
                           quiescent_grant_sha256=i.sha(signed),
                           quiescent_signature_sha256=i.sha(signature),
                           quiescent_authorization_expires_at=signed_doc["expires_at"])
