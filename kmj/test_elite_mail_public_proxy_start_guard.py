@@ -169,4 +169,17 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(h["proxy_fence_readback_sha256"],m.sha(b"fixed-fence"))
         self.assertEqual(d["start_grant"]["expires_at"],NOW+600)
 
+    def test_persistent_fence_receipt_binds_live_rule_pins_and_never_claims_live(self):
+        d={"schema":"KMJ_PERSISTENT_FENCE_READBACK_V1","proxy_restored":True,
+           "egress_restored":False,"proxy_readback_sha256":"a"*64,"egress_rules_sha256":"b"*64,
+           "both_exact_fences_verified":True,"actual_native_restart_verified":False,
+           "actual_egress_qualification":False,"external_delivery_verified":False,
+           "public_cutover":False,"production_ready":False}
+        self.assertEqual(m.validate_fence_receipt(m.canonical(d),"a"*64,"b"*64),d)
+        for change in ({"both_exact_fences_verified":False},{"proxy_restored":1},
+                       {"public_cutover":True},{"external_delivery_verified":True},
+                       {"actual_native_restart_verified":True},{"proxy_readback_sha256":"c"*64},
+                       {"egress_rules_sha256":"c"*64}):
+            with self.assertRaises(m.Refused):m.validate_fence_receipt(m.canonical(d|change),"a"*64,"b"*64)
+
 if __name__=="__main__":unittest.main()
