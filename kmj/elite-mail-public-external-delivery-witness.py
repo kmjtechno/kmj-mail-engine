@@ -127,12 +127,12 @@ def parse_eml(raw, direction, challenge):
                 # semicolon-delimited clause. An incidental method token in
                 # a property value must never upgrade a reported PASS.
                 all_methods=list(re.finditer(
-                    r"(?<![a-z0-9._-])(dkim|spf|dmarc)=([a-z]+)(?![a-z0-9._-])",
+                    r"(?<![a-z0-9._-])(dkim|spf|dmarc)\s*=\s*([a-z]+)(?![a-z0-9._-])",
                     part))
                 if not all_methods:
                     continue
                 first=re.match(
-                    r"\s*(dkim|spf|dmarc)=([a-z]+)(?![a-z0-9._-])",
+                    r"\s*(dkim|spf|dmarc)\s*=\s*([a-z]+)(?![a-z0-9._-])",
                     part)
                 if first is None or len(all_methods)!=1 or (
                         all_methods[0].start()!=first.start(1)):
