@@ -20,7 +20,7 @@ REHEARSAL={"scope":"ACTUAL_TRANSIENT_SYSTEMD_CREDENTIAL_ACCESS_ONLY",
     "native_restart_verified":False,"public_cutover":False,"production_ready":False}
 class Registry:
     def __init__(self):
-        self.state=1;self.calls=[];self.writes=[];self.logs=[];self.fail_cert=False
+        self.state=1;self.calls=[];self.writes=[];self.logs=[];self.fail_cert=False;self.rollback=None
         self.rows={
             "NetworkListener":[dict({"id":"l"+str(i),"overrideProxyTrustedNetworks":None},**r)
                                for i,r in enumerate(proxy.private_specs().values())],
@@ -31,11 +31,17 @@ class Registry:
             "MtaStageData":[{"id":"singleton","maxMessageSize":{"else":str(20*1024*1024),"match":{}}}]}
     def call(self,obj,op,args):
         self.calls.append((obj,op,copy.deepcopy(args)))
-        m.allowed(obj,op,args,proxy,tls,milter,"cert1",write=True)
+        if self.rollback is None:m.allowed(obj,op,args,proxy,tls,milter,"cert1",write=True)
+        else:m.allowed_rollback(obj,op,args,proxy,tls,milter,"cert1",self.rollback)
         state="s"+str(self.state)
         if op=="get":return {"state":state,"list":copy.deepcopy(self.rows[obj])}
         assert args["ifInState"]==state
         self.writes.append(obj)
+        if obj=="NetworkListener" and "destroy" in args:
+            destroyed=args["destroy"]
+            self.rows[obj]=[r for r in self.rows[obj] if r["id"] not in destroyed]
+            self.state+=1
+            return {"oldState":state,"newState":"s"+str(self.state),"destroyed":destroyed}
         if obj=="NetworkListener":
             created={}
             for i,(name,row) in enumerate(args["create"].items()):
@@ -151,4 +157,43 @@ class TransportTests(unittest.TestCase):
             with patch.object(boot,"socket_rows",return_value=[]),patch.object(m.time,"sleep"):
                 with self.assertRaisesRegex(m.Refused,"READ_REFUSED"):t.call("Certificate","get",{"properties":["id","certificate"]})
             self.assertEqual(len(sent),1);self.assertEqual(len(connects),2)
+    def test_completed_rollback_uses_fresh_cas_after_certificate_revision(self):
+        r=Registry();before=copy.deepcopy(r.rows);receipt=r.transition()
+        pin=m.sha(m.canonical(receipt));pem=before["Certificate"][0]["certificate"]["value"]
+        key="synthetic-test-key"
+        with patch.object(tls,"leaf",return_value=tls.OLD_LEAF), \
+             patch.object(tls,"old_observation",side_effect=r.old):
+            r.rollback=m.rollback_plan(receipt,pin,pem,key,tls,proxy)
+            out=m.rollback_completed(r.call,lambda:True,lambda d:r.logs.append(copy.deepcopy(d)) is None,
+                prebind,proxy,tls,milter,receipt,expected_record_sha256=pin,
+                old_pem=pem,old_key=key,rollback_material_verified=True)
+        self.assertEqual(r.rows,before)
+        self.assertEqual(r.writes,["NetworkListener","Certificate","Certificate","NetworkListener"])
+        self.assertTrue(out["owned_only_listener_restore_verified"])
+        self.assertTrue(out["old_certificate_registry_restored"])
+        self.assertFalse(out["old_private_tls_handshake_verified"])
+        self.assertFalse(out["production_ready"])
+        self.assertNotIn(key,json.dumps(r.logs))
+        destroy=[args for obj,op,args in r.calls if op=="set" and "destroy" in args]
+        self.assertEqual(destroy,[{"ifInState":"s4","destroy":["p0","p1","p2","p3"]}])
+    def test_rollback_refuses_partial_or_drifted_receipts_and_foreign_destroy(self):
+        r=Registry();receipt=r.transition();pin=m.sha(m.canonical(receipt))
+        pem="synthetic-old-certificate";key="synthetic-test-key"
+        with patch.object(tls,"leaf",return_value=tls.OLD_LEAF):
+            r.rollback=m.rollback_plan(receipt,pin,pem,key,tls,proxy)
+            for obj,args in (
+                ("NetworkListener",{"ifInState":"s3","destroy":["l0","p1","p2","p3"]}),
+                ("Certificate",{"ifInState":"s3","update":{"cert1":{"privateKey":{"@type":"Text","secret":"foreign"}}}})):
+                with self.assertRaises(m.Refused):
+                    m.allowed_rollback(obj,"set",args,proxy,tls,milter,"cert1",r.rollback)
+            with self.assertRaises(m.Refused):
+                m.rollback_plan(receipt,"0"*64,pem,key,tls,proxy)
+            with self.assertRaises(m.Refused):
+                m.rollback_plan({"schema":"KMJ_PROXY_REGISTRY_OWNED_V1"},pin,pem,key,tls,proxy)
+            r.state+=1
+            with self.assertRaisesRegex(m.Refused,"COMPLETE_READBACK_DRIFT"):
+                m.rollback_completed(r.call,lambda:True,lambda _:True,prebind,proxy,tls,milter,
+                    receipt,expected_record_sha256=pin,old_pem=pem,old_key=key,rollback_material_verified=True)
+        self.assertEqual(r.writes,["NetworkListener","Certificate"])
+
 if __name__=="__main__":unittest.main()
