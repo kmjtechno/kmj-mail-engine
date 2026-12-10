@@ -27,7 +27,7 @@ RECOVERY="kmj-mail-engine-production-candidate-recovery.service"
 CANDIDATE="kmj-mail-engine-production-candidate.service"
 PINS={
     "elite-private-milter-install.py":"3d3ab5029d5e07fe11bb94cdca542595bf72acb1",
-    "elite-mail-public-native-prebind.py":"414123a88ae9d117f40dab35f73573fdc8022622",
+    "elite-mail-public-native-prebind.py":"a0955587aaa3425df2ac4a40705f984efe685ab8",
     "elite-mail-public-proxy-registry-transaction.py":"9ff91c6aa9b7949123730bf4fb27747f714a580b",
     "elite-mail-public-tls-registry-transaction.py":"9536b98fb7fc308dbbee8f164a3fbdc0fdfc4410",
     "elite-private-milter-registry-transaction.py":"4347b46d2b19c19ed9ac923a2ba337dd38ef5099",
