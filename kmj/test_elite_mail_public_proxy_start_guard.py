@@ -157,6 +157,7 @@ class GuardTests(unittest.TestCase):
         with patch.object(m,"root_context",return_value=(s,fence,egress,pf,gate,admission,key,NOW+3600)), \
              patch.object(m,"read",side_effect=lambda p,*args:files[p]), \
              patch.object(m,"exact_artifacts",return_value=artifacts),patch.object(m,"fence_unit"), \
+             patch.object(m,"qualified_delivery",return_value={k:"a"*64 for k in m.HASHES if k.startswith("delivery_")}), \
              patch.object(m.time,"time",return_value=NOW),patch.object(m,"claim") as claim:
             d=m.prepare();claim.assert_not_called()
         self.assertEqual(d["scope"],"UNSIGNED_OWNER_REVIEW_REQUEST_ONLY")
@@ -181,5 +182,52 @@ class GuardTests(unittest.TestCase):
                        {"actual_native_restart_verified":True},{"proxy_readback_sha256":"c"*64},
                        {"egress_rules_sha256":"c"*64}):
             with self.assertRaises(m.Refused):m.validate_fence_receipt(m.canonical(d|change),"a"*64,"b"*64)
+
+    def test_delivery_qualification_binds_every_required_check_and_current_instance(self):
+        d={"schema":"KMJ_NATIVE_DELIVERY_QUALIFICATION_V1",
+           "scope":"ACTUAL_NATIVE_DELIVERY_PRECUTOVER_ONLY","host":"KMJ-elite","source_sha":m.SOURCE,
+           "candidate_pid":123,"candidate_instance_sha256":"a"*64,"candidate_invocation":"1"*32,
+           "launcher_sha256":"b"*64,"dropin_sha256":"c"*64,
+           "certificate_leaf_sha256":"d"*64,"egress_blocks_sha256":"e"*64,"egress_rules_sha256":"f"*64,
+           "verified_at":NOW-10,"expires_at":NOW+500,"checks":dict.fromkeys(m.DELIVERY_CHECKS,True),
+           "public_cutover":False,"external_inbound_verified":False,"production_ready":False}
+        def validate(x):
+            return m.delivery_evidence(m.canonical(x),NOW,123,"a"*64,"d"*64,
+                "e"*64,"f"*64,"b"*64,"c"*64)
+        self.assertEqual(validate(d),d)
+        for edit in ({"candidate_pid":124},{"candidate_invocation":"0"*32},
+                     {"candidate_instance_sha256":"0"*64},{"launcher_sha256":"0"*64},
+                     {"dropin_sha256":"0"*64},{"certificate_leaf_sha256":"0"*64},
+                     {"egress_blocks_sha256":"0"*64},{"egress_rules_sha256":"0"*64},
+                     {"expires_at":NOW},{"expires_at":NOW+1801},
+                     {"verified_at":NOW+1},{"public_cutover":True},
+                     {"external_inbound_verified":True},{"production_ready":True}):
+            with self.subTest(edit=edit):
+                with self.assertRaises(m.Refused):validate(d|edit)
+        for k in m.DELIVERY_CHECKS:
+            with self.assertRaises(m.Refused):validate(d|{"checks":dict(d["checks"],**{k:False})})
+        with self.assertRaises(m.Refused):validate(d|{"checks":{}})
+    def test_current_native_delivery_unit_refuses_prebind_and_unknown_extra_command(self):
+        drops=" ".join(str(m.DELIVERY_DROPIN.with_name(n)) for n in (
+            "90-kmj-durable-start.conf","95-kmj-native-milter-start.conf",
+            "98-kmj-public-prebind.conf","99-kmj-public-delivery.conf"))
+        argv="/usr/bin/python3 -I -B "+str(m.DELIVERY_LAUNCHER)
+        d={"Id":m.CANDIDATE,"LoadState":"loaded","ActiveState":"active","SubState":"running",
+           "MainPID":"123","InvocationID":"1"*32,"DropInPaths":drops,"NeedDaemonReload":"no",
+           "User":"kmjmailprd","Group":"kmjmailprd","ExecStart":"{ argv[]="+argv+" --delivery-child ; }",
+           "ExecStartPre":"{ argv[]="+argv+" --authorize-systemd-start ; }","NoNewPrivileges":"yes"}
+        with patch.object(m,"systemd",return_value=d):self.assertEqual(m.delivery_unit(123,"1"*32),d)
+        for edit in ({"DropInPaths":drops.rsplit(" ",1)[0]},
+                     {"ExecStart":"{ argv[]=/usr/bin/python3 -I -B /usr/local/libexec/kmj-mail-engine/elite-mail-public-native-prebind.py --prebind-child ; }"},
+                     {"ExecStart":d["ExecStart"]+" { argv[]=/bin/true ; }"},
+                     {"NeedDaemonReload":"yes"},{"MainPID":"124"},{"InvocationID":"2"*32}):
+            with patch.object(m,"systemd",return_value=d|edit):
+                with self.assertRaises(m.Refused):m.delivery_unit(123,"1"*32)
+    def test_missing_delivery_evidence_blocks_unsigned_preparation_and_cannot_be_assumed(self):
+        with patch.object(m,"read",side_effect=FileNotFoundError),patch.object(m,"delivery_unit") as unit:
+            with self.assertRaises(FileNotFoundError):
+                m.qualified_delivery(None,b"key",pid=123,instance="a"*64,
+                    leaf="b"*64,blocks="c"*64,rules="d"*64)
+            unit.assert_not_called()
 
 if __name__=="__main__":unittest.main()
