@@ -56,6 +56,15 @@ class HealthTests(unittest.TestCase):
             d=states();d[name]=replacement
             with self.assertRaises(m.Refused):m.check_units(d)
 
+    def test_staging_failure_is_explicit_and_fail_closed(self):
+        for active, sub in (("failed", "failed"), ("inactive", "dead")):
+            d=states();d[m.STAGING]=service(0,active,sub)
+            with self.assertRaisesRegex(m.Refused,"HEALTH_STAGING_RUNNING_REQUIRED"):
+                m.check_units(d)
+        d=states();d[m.CANDIDATE]=service(0,"failed","failed")
+        with self.assertRaisesRegex(m.Refused,"HEALTH_RUNNING_UNIT_REQUIRED"):
+            m.check_units(d)
+
     def test_listener_scope_rejects_wrong_pid_wildcard_duplicate_and_missing(self):
         original=sockets()
         cases=[

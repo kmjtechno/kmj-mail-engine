@@ -92,7 +92,12 @@ def running_pid(state):
 def check_units(states):
     pid=running_pid(states[CANDIDATE])
     pgpid=running_pid(states[PG])
-    running_pid(states[STAGING])
+    # Staging is an explicit protected dependency of this legacy receipt.
+    # Surface its own blocker rather than misdiagnosing the live candidate.
+    try:
+        running_pid(states[STAGING])
+    except Refused as exc:
+        raise Refused("HEALTH_STAGING_RUNNING_REQUIRED") from exc
     running_pid(states[DKIM])
     rec=states[RECOVERY]
     need(rec["LoadState"]=="loaded" and rec["ActiveState"]=="inactive" and
