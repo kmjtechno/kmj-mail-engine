@@ -15,6 +15,8 @@ on:
       - 'kmj/test_elite_mail_public_proxy_fence.py'
       - 'kmj/elite-mail-public-proxy-service.py'
       - 'kmj/test_elite_mail_public_proxy_service.py'
+      - 'kmj/elite-public-proxy-start-guard.py'
+      - 'kmj/test_elite_mail_public_proxy_start_guard.py'
       - 'kmj/elite-mail-public-egress-registry.py'
       - 'kmj/test_elite_mail_public_egress_registry.py'
       - 'kmj/elite-mail-public-egress-fence.py'
@@ -43,6 +45,8 @@ on:
       - 'kmj/test_elite_mail_public_proxy_fence.py'
       - 'kmj/elite-mail-public-proxy-service.py'
       - 'kmj/test_elite_mail_public_proxy_service.py'
+      - 'kmj/elite-public-proxy-start-guard.py'
+      - 'kmj/test_elite_mail_public_proxy_start_guard.py'
       - 'kmj/elite-mail-public-egress-registry.py'
       - 'kmj/test_elite_mail_public_egress_registry.py'
       - 'kmj/elite-mail-public-egress-fence.py'
@@ -77,4 +81,4 @@ jobs:
           python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_public_frontdoor_host_preflight.py' -v
           echo 'KMJ_MAIL_CUTOVER=OFFLINE_POLICY_ONLY_NO_HOST_MUTATION'
       - name: Compile pure gate
-        run: python3 -B -m py_compile kmj/elite-mail-public-egress-fence.py kmj/elite-mail-public-egress-registry.py kmj/elite-mail-public-proxy-service.py kmj/elite-mail-public-proxy-fence.py kmj/elite-mail-public-proxy-registry-transaction.py kmj/elite-mail-public-cutover-gate.py kmj/elite-mail-public-frontdoor-contract.py kmj/elite-mail-clamav-loopback-bridge-contract.py kmj/elite-mail-clamav-loopback-bridge-install.py kmj/elite-mail-clamav-confined-probe.py
+        run: python3 -B -m py_compile kmj/elite-public-proxy-start-guard.py kmj/elite-mail-public-egress-fence.py kmj/elite-mail-public-egress-registry.py kmj/elite-mail-public-proxy-service.py kmj/elite-mail-public-proxy-fence.py kmj/elite-mail-public-proxy-registry-transaction.py kmj/elite-mail-public-cutover-gate.py kmj/elite-mail-public-frontdoor-contract.py kmj/elite-mail-clamav-loopback-bridge-contract.py kmj/elite-mail-clamav-loopback-bridge-install.py kmj/elite-mail-clamav-confined-probe.py
