@@ -67,7 +67,7 @@ class DedicatedProxyIdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(m.Refused,"ACCOUNT_DRIFT"):
                 m.plan()
         with patch.object(m,"PAIRS",m.PAIRS+(("bad",25,3599),)):
-            with self.assertRaisesRegex(m.Refused,"ACCOUNT_DRIFT"):
+            with self.assertRaisesRegex(m.Refused,"BIND_DRIFT"):
                 m.plan()
         with patch.object(m,"PAIRS",(("smtp25",25,3527),)+m.PAIRS[1:]):
             with self.assertRaisesRegex(m.Refused,"BIND_DRIFT"):
