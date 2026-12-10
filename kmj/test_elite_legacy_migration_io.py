@@ -65,8 +65,19 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             doc=json.loads(raw)
             method,args,tag=doc["methodCalls"][0]
             if method=="Mailbox/get":
-                result={"accountId":"acct","notFound":[],"state":"m1","list":[
-                    {"id":"inbox","role":"inbox","myRights":{"mayAddItems":True}}]}
+                result={"accountId":"acct","notFound":[],"state":self.server.mailbox_state,
+                        "list":self.server.mailboxes}
+            elif method=="Mailbox/set":
+                self.server.folder_writes.append(args)
+                self.server.mailboxes.append({"id":"archive","name":"Legacy Internal Archive",
+                    "role":None,"parentId":None,"myRights":{"mayAddItems":True,"mayReadItems":True}})
+                self.server.mailbox_state="m2"
+                result={"accountId":"acct","oldState":"m1","newState":
+                    "bad" if self.server.bad_folder_receipt else "m2",
+                    "created":{"legacy":{"id":"archive"}}}
+            elif method=="Email/query":
+                result={"accountId":"acct","ids":self.server.email_ids,"position":0,
+                        "total":len(self.server.email_ids)}
             elif method=="Email/import":
                 self.server.imports.append(args)
                 result={"accountId":"acct","oldState":"s1","newState":"s2","created":{"legacy":{"id":"email"}}}
@@ -91,6 +102,10 @@ class MigrationIOTests(unittest.TestCase):
         server=http.server.ThreadingHTTPServer(("127.0.0.1",0),Fixture)
         server.socket=ctx.wrap_socket(server.socket,server_side=True)
         server.session=session();server.seen=[];server.raw=RAW;server.imports=[]
+        server.mailbox_state="m1";server.folder_writes=[];server.email_ids=[]
+        server.bad_folder_receipt=False
+        server.mailboxes=[{"id":"inbox","name":"Inbox","role":"inbox","parentId":None,
+                           "myRights":{"mayAddItems":True,"mayReadItems":True}}]
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         def stop():
             server.shutdown();server.server_close();thread.join(3)
@@ -186,6 +201,38 @@ class MigrationIOTests(unittest.TestCase):
             with self.subTest(method=method,args=args):
                 with self.assertRaises(m.Refused):t.call(method,args)
         self.assertEqual(server.seen,[("GET","/jmap/session")])
+
+    def test_fixed_archive_creation_is_conditional_and_idempotent(self):
+        m=self.impl();server,pem,pin=self.fixture(m)
+        contract=load("elite-legacy-mail-migration-contract")
+        t=m.PrivateTransport(contract,"fixture-only",pem,pin,lambda:True,lambda:True,"archive")
+        t.session()
+        self.assertEqual(t.ensure_legacy_archive(),{"mailbox_id":"archive","created":True})
+        self.assertEqual(server.folder_writes,[{"accountId":"acct","ifInState":"m1",
+            "create":{"legacy":{"name":"Legacy Internal Archive","parentId":None,"role":None}}}])
+        self.assertEqual(t.ensure_legacy_archive(),{"mailbox_id":"archive","created":False})
+        self.assertEqual(len(server.folder_writes),1)
+        with self.assertRaises(m.Refused):t.call("Mailbox/set",{"accountId":"acct","destroy":["archive"]})
+
+    def test_archive_creation_refuses_nonempty_target_and_wrong_mode(self):
+        m=self.impl();server,pem,pin=self.fixture(m)
+        t=self.transport(m,pem,pin);t.session()
+        with self.assertRaises(m.Refused):t.ensure_legacy_archive()
+        contract=load("elite-legacy-mail-migration-contract")
+        t=m.PrivateTransport(contract,"fixture-only",pem,pin,lambda:True,lambda:True,"archive")
+        t.session();server.email_ids=["existing"]
+        with self.assertRaisesRegex(m.Refused,"ARCHIVE_CREATE_NONEMPTY"):t.ensure_legacy_archive()
+        self.assertEqual(server.folder_writes,[])
+
+    def test_archive_ambiguous_write_cannot_retry(self):
+        m=self.impl();server,pem,pin=self.fixture(m)
+        contract=load("elite-legacy-mail-migration-contract")
+        t=m.PrivateTransport(contract,"fixture-only",pem,pin,lambda:True,lambda:True,"archive")
+        t.session();server.bad_folder_receipt=True
+        with self.assertRaisesRegex(m.Refused,"ARCHIVE_CREATE_READBACK"):t.ensure_legacy_archive()
+        with self.assertRaises(m.Refused):t.ensure_legacy_archive()
+        with self.assertRaises(m.Refused):t.session()
+        self.assertEqual(len(server.folder_writes),1)
 
     def scan_fixture(self,m,answer,lease=lambda:True,peer=lambda pid,uid,gid:True):
         td=tempfile.TemporaryDirectory();self.addCleanup(td.cleanup)
