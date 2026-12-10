@@ -15,9 +15,12 @@ account, no daemon fork, no incumbent service edit, and no TLS termination.
 import hashlib
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import socket
+import ssl
+import struct
 import stat
 import subprocess
 import sys
@@ -243,6 +246,207 @@ def verify_running(fence,guard,*,expected_guard_sha256):
             "proxy_fence_exact_readback":True,"tls_passthrough_qa_verified":False,
             "actual_proxy_v2_source_ip_verified":False,"external_delivery_verified":False,
             "production_ready":False,"public_cutover_authorized":False}
+SELF=Path("/usr/local/libexec/kmj-mail-engine/elite-mail-public-proxy-service.py")
+HOST="mail.kmjtechno.com"
+CA="/etc/ssl/certs/ca-certificates.crt"
+PROXY_SIGNATURE=b"\r\n\r\n\x00\r\nQUIT\n"
+EHLO=b"EHLO kmj-public-proxy-qa.invalid\r\n"
+def hex_digest(value):
+    need(type(value) is str and re.fullmatch("[a-f0-9]{64}",value),
+         "PROXY_BACKEND_CERTIFICATE_PIN")
+    return value
+def proxy_header(backend):
+    need(type(backend) is int and backend in PORTS,"PROXY_BACKEND_PORT")
+    # RFC 5737 documentation address; only EHLO/QUIT or a greeting is
+    # exchanged. Actual Internet client attribution requires a real witness.
+    return struct.pack("!12sBBH4s4sHH",PROXY_SIGNATURE,0x21,0x11,12,
+                       socket.inet_aton("198.51.100.17"),
+                       socket.inet_aton("127.0.0.1"),44137,backend)
+def smtp_reply(stream):
+    first=None;lines=[]
+    for _ in range(32):
+        raw=stream.readline(1025)
+        need(type(raw) is bytes and 5<=len(raw)<=1024,"PROXY_BACKEND_SMTP_FRAME")
+        match=re.fullmatch(rb"([0-9]{3})([- ])([^\r\n]*)\r\n",raw)
+        need(match is not None,"PROXY_BACKEND_SMTP_FRAME")
+        code,sep,message=match.groups()
+        if first is None:first=code
+        need(code==first,"PROXY_BACKEND_SMTP_CODE_DRIFT")
+        lines.append(message)
+        if sep==b" ":return int(code),lines
+    raise Refused("PROXY_BACKEND_SMTP_BOUND")
+def hostname_ok(cert):
+    san=cert.get("subjectAltName") if type(cert) is dict else None
+    need(type(san) in (tuple,list) and 0<len(san)<=128,"PROXY_BACKEND_SAN")
+    for row in san:
+        if type(row) not in (tuple,list) or len(row)!=2 or row[0]!="DNS":continue
+        value=row[1]
+        if type(value) is not str or not re.fullmatch("[A-Za-z0-9*.-]{1,253}",value):continue
+        name=value.lower()
+        if name==HOST:return True
+        if name.startswith("*.") and name.count("*")==1:
+            suffix=name[2:]
+            if HOST.endswith("."+suffix) and HOST.count(".")==suffix.count(".")+1:return True
+    raise Refused("PROXY_BACKEND_HOSTNAME")
+def peer(tls,expected):
+    hostname_ok(tls.getpeercert())
+    der=tls.getpeercert(binary_form=True)
+    need(type(der) is bytes and 0<len(der)<=65536 and sha(der)==hex_digest(expected)
+         and tls.version() in ("TLSv1.2","TLSv1.3"),"PROXY_BACKEND_TLS_IDENTITY")
+    return {"public_ca_and_hostname_verified":True,"expected_leaf_sha256":expected,
+            "tls_version":tls.version()}
+def smtp_greeting(sock):
+    with sock.makefile("rb",buffering=0) as stream:
+        code,_=smtp_reply(stream);need(code==220,"PROXY_BACKEND_SMTP_GREETING")
+def smtp_hello(sock,*,starttls=False):
+    with sock.makefile("rb",buffering=0) as stream:
+        sock.sendall(EHLO);code,caps=smtp_reply(stream)
+        need(code==250,"PROXY_BACKEND_SMTP_EHLO")
+        if starttls:
+            need(any(x.split(b" ",1)[0].upper()==b"STARTTLS" for x in caps),
+                 "PROXY_BACKEND_STARTTLS_MISSING")
+            sock.sendall(b"STARTTLS\r\n");code,_=smtp_reply(stream)
+            need(code==220,"PROXY_BACKEND_STARTTLS_REFUSED")
+        else:
+            sock.sendall(b"QUIT\r\n");code,_=smtp_reply(stream)
+            need(code==221,"PROXY_BACKEND_SMTP_QUIT")
+def probe(backend,sni,expected):
+    need(type(sni) is bool and backend in PORTS,"PROXY_BACKEND_SCOPE")
+    ctx=ssl.create_default_context(ssl.Purpose.SERVER_AUTH,cafile=CA)
+    ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+    if not sni:ctx.check_hostname=False
+    need(ctx.verify_mode==ssl.CERT_REQUIRED,"PROXY_BACKEND_PUBLIC_CA_REQUIRED")
+    with socket.create_connection(("127.0.0.1",backend),timeout=6) as sock:
+        sock.settimeout(6);sock.sendall(proxy_header(backend))
+        starttls=backend in (3528,3530)
+        if starttls:
+            smtp_greeting(sock);smtp_hello(sock,starttls=True)
+        with ctx.wrap_socket(sock,server_hostname=HOST if sni else None) as tls:
+            result=peer(tls,expected)
+            if backend==3994:
+                with tls.makefile("rb",buffering=0) as stream:
+                    raw=stream.readline(1025)
+                    need(0<len(raw)<=1024 and raw.startswith(b"* OK ") and
+                         raw.endswith(b"\r\n") and b"\r" not in raw[:-2] and
+                         b"\n" not in raw[:-2],"PROXY_BACKEND_IMAP_GREETING")
+            else:
+                if not starttls:smtp_greeting(tls)
+                smtp_hello(tls)
+    return dict(result,backend_port=backend,sni_sent=sni,
+                protocol="imap" if backend==3994 else "smtp")
+def child_probe(expected):
+    # This process is intentionally not root: the firewall admits only the
+    # dedicated service UID. No user-controlled peer, message or credential.
+    need(Path(__file__)==SELF and socket.gethostname().split(".")[0]=="KMJ-elite",
+         "PROXY_BACKEND_INSTALLED_CHILD")
+    account=pwd.getpwnam(ACCOUNT)
+    need(os.getuid()==os.geteuid()==account.pw_uid!=0 and
+         os.getgid()==os.getegid()==account.pw_gid and
+         set(os.getgroups())<={account.pw_gid},"PROXY_BACKEND_DEDICATED_CHILD")
+    expected=hex_digest(expected)
+    return {"scope":"DEDICATED_UID_PROXY_BACKEND_TLS_ONLY",
+            "probes":[probe(port,sni,expected) for port in PORTS for sni in (False,True)],
+            "mail_submitted":False,"auth_attempted":False,"public_cutover":False}
+def validate_probe_result(raw,expected):
+    need(type(raw) is bytes and 0<len(raw)<=16384,"PROXY_BACKEND_RESULT_BOUND")
+    def unique(items):
+        d={}
+        for k,v in items:
+            need(k not in d,"PROXY_BACKEND_DUPLICATE_JSON");d[k]=v
+        return d
+    def invalid(_):raise Refused("PROXY_BACKEND_NONFINITE_JSON")
+    d=json.loads(raw,object_pairs_hook=unique,parse_constant=invalid)
+    need(type(d) is dict and set(d)=={"scope","probes","mail_submitted",
+             "auth_attempted","public_cutover"} and
+         d["scope"]=="DEDICATED_UID_PROXY_BACKEND_TLS_ONLY" and
+         all(d[k] is False for k in ("mail_submitted","auth_attempted","public_cutover")),
+         "PROXY_BACKEND_RESULT_SCOPE")
+    rows=d["probes"]
+    need(type(rows) is list and len(rows)==8,"PROXY_BACKEND_RESULT_COUNT")
+    seen=set()
+    for r in rows:
+        need(type(r) is dict and set(r)=={"backend_port","sni_sent","protocol",
+             "public_ca_and_hostname_verified","expected_leaf_sha256","tls_version"}
+             and type(r["backend_port"]) is int and r["backend_port"] in PORTS
+             and type(r["sni_sent"]) is bool and r["public_ca_and_hostname_verified"] is True
+             and r["expected_leaf_sha256"]==hex_digest(expected)
+             and r["tls_version"] in ("TLSv1.2","TLSv1.3")
+             and r["protocol"]==("imap" if r["backend_port"]==3994 else "smtp"),
+             "PROXY_BACKEND_RESULT_ROW")
+        key=r["backend_port"],r["sni_sent"]
+        need(key not in seen,"PROXY_BACKEND_RESULT_DUPLICATE");seen.add(key)
+    need(seen=={(p,s) for p in PORTS for s in (False,True)},"PROXY_BACKEND_RESULT_COVERAGE")
+    return d
+def prebind_observation(preflight):
+    state=preflight.unit(preflight.CANDIDATE)
+    recovery=preflight.unit(preflight.RECOVERY)
+    need(state["LoadState"]=="loaded" and state["ActiveState"]=="active"
+         and state["SubState"]=="running" and recovery["ActiveState"]=="inactive"
+         and recovery["MainPID"]=="0","PROXY_BACKEND_CANDIDATE_STATE")
+    pid=int(state["MainPID"])
+    need(pid>1 and preflight.candidate_identity(pid) and
+         (Path("/proc")/str(pid)/"cgroup").read_text()==
+         "0::/system.slice/"+preflight.CANDIDATE+"\n","PROXY_BACKEND_CANDIDATE_IDENTITY")
+    pin=preflight.process_instance(pid)
+    rows=preflight.listeners(preflight.run([preflight.TOOLS["ss"],"-H","-ltnp"]))
+    validate_prebind_rows(rows,pid)
+    proof=preflight.verified_postfix_owner(rows)
+    need(proof is not None,"PROXY_BACKEND_INCUMBENT_OWNER")
+    # Private candidate owns seven exact loopback listeners; legacy
+    # Postfix still owns public port25. No public proxy binds yet.
+    return state,recovery,pin,proof[0],proof[1][proof[0]]
+def validate_prebind_rows(rows,pid):
+    wanted={(("127.0.0.1"),p,frozenset({pid})) for p in (*PRIVATE_PORTS,*PORTS)}
+    observed=[r for r in rows if r[1] in (*PRIVATE_PORTS,*PORTS) or pid in r[2]]
+    need(len(observed)==7 and set(observed)==wanted,"PROXY_BACKEND_LISTENER_SCOPE")
+    need(any(r[1]==25 and r[0] not in ("127.0.0.1","::1") for r in rows)
+         and not any(r[1] in (465,587,993) for r in rows),
+         "PROXY_BACKEND_PUBLIC_PREBIND_SCOPE")
+def verify_backends(fence,preflight,guard,*,expected_helper_sha256,expected_leaf_sha256):
+    """Signed driver calls only after a separately approved native restart.
+
+    The existing root-only native TLS probe would fail under the exclusive
+    fence. This adapter runs the fixed read-only probe as the dedicated UID,
+    refuses drift and additionally proves that actual backend sockets deny
+    root/unrelated UIDs. Not actual external source-IP or delivery evidence.
+    """
+    root_scope()
+    need(callable(guard) and guard() is True and
+         sha(fixed_file(SELF,0o444))==hex_digest(expected_helper_sha256),
+         "PROXY_BACKEND_SIGNED_HELPER")
+    need(fence.ACCOUNT==ACCOUNT and tuple(fence.PORTS)==PORTS,
+         "PROXY_BACKEND_FENCE_SCOPE")
+    uid=fence.identity();fence.verify_dedicated_idle(uid)
+    nft=fence.observe(uid);before=prebind_observation(preflight)
+    fence.root_denied()
+    need(fence.run(["/usr/sbin/runuser","-u","nobody","--","/usr/bin/python3",
+         "-I","-B","-c",fence.PROBE,"denied"],"PROXY_BACKEND_UNRELATED_DENIAL",
+         timeout=20)==b"DENIED\n","PROXY_BACKEND_UNRELATED_DENIAL")
+    need(guard() is True,"PROXY_BACKEND_LEASE_LOST")
+    result=subprocess.run(["/usr/sbin/runuser","-u",ACCOUNT,"--","/usr/bin/python3","-I","-B",
+         str(SELF),"--probe-as-dedicated-account",hex_digest(expected_leaf_sha256)],
+         stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+         timeout=150,env=ENV,check=False)
+    need(result.returncode==0,"PROXY_BACKEND_CHILD_FAILED")
+    data=validate_probe_result(result.stdout,expected_leaf_sha256)
+    need(prebind_observation(preflight)==before and fence.identity()==uid and
+         fence.observe(uid)==nft and guard() is True and
+         sha(fixed_file(SELF,0o444))==expected_helper_sha256,
+         "PROXY_BACKEND_FINAL_DRIFT")
+    fence.verify_dedicated_idle(uid)
+    return {"scope":"ACTUAL_PRIVATE_FENCED_NATIVE_BACKEND_TLS_ONLY",
+            "native_four_proxy_listeners_and_three_private_listeners_verified":True,
+            "native_public_tls_sni_and_no_sni_verified":True,
+            "root_and_unrelated_uid_denied":True,"incumbent_port25_preserved":True,
+            "probes":data["probes"],"actual_external_client_ip_verified":False,
+            "external_delivery_verified":False,"public_cutover":False,"production_ready":False}
 if __name__=="__main__":
-    print("KMJ_PUBLIC_PROXY_SERVICE=LIBRARY_ONLY_SIGNED_HOST_DRIVER_REQUIRED")
-    sys.exit(2)
+    try:
+        need(len(sys.argv)==3 and sys.argv[1]=="--probe-as-dedicated-account",
+             "PROXY_SERVICE_SIGNED_HOST_DRIVER_REQUIRED")
+        print(json.dumps(child_probe(sys.argv[2]),sort_keys=True),flush=True)
+    except Exception as e:
+        reason=str(e) if type(e) is Refused else type(e).__name__.upper()
+        if not re.fullmatch("[A-Z0-9_]{1,100}",reason):reason="PROXY_SERVICE_REFUSED"
+        print("KMJ_PUBLIC_PROXY_SERVICE_BLOCKED="+reason,flush=True)
+        sys.exit(2)
