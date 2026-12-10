@@ -218,16 +218,27 @@ def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
         if match:targets.append((int(match.group(1)),match.group(2).rstrip(".").lower()))
     targets.sort()
     spf_records=[x for x in txt_lines(spf) if x.lower().startswith("v=spf1 ")]
-    explicit=False
-    if len(spf_records)==1:
-        for item in spf_records[0].lower().split()[1:]:
-            if item.startswith("+"):item=item[1:]
-            if item.startswith("ip4:"):
-                try:explicit=explicit or ipaddress.IPv4Address(IP) in ipaddress.IPv4Network(item[4:],strict=False)
-                except ValueError:pass
-    # SPF evaluates mechanisms in order. An earlier all (even +all) would
-    # match first, so a decorative terminal -all is not hardfail protection.
     spf_terms=spf_records[0].lower().split()[1:] if len(spf_records)==1 else []
+    # RFC 7208: a matching '-'/'~'/'?' ip4 mechanism does NOT authorize the
+    # Elite sender; neither does a blanket /0 or a broad unverified CIDR.
+    # Only an explicit, positive /32 reached before a matching earlier
+    # ip4/all mechanism counts as our *advertised* host authorization.
+    # Other DNS-backed mechanisms can still precede it: this is not proof
+    # of a real SPF pass or of DKIM/DMARC recipient alignment.
+    explicit=False;static_match=False;elite=ipaddress.IPv4Address(IP)
+    for term in spf_terms:
+        mechanism=term[1:] if term[:1] in "+~-?" else term
+        qualifier=term[:1] if term[:1] in "+~-?" else "+"
+        if mechanism=="all":
+            static_match=True;break
+        if not mechanism.startswith("ip4:"):continue
+        try:network=ipaddress.IPv4Network(mechanism[4:],strict=False)
+        except ValueError:continue
+        if elite in network:
+            explicit=(qualifier=="+" and network.prefixlen==32)
+            static_match=True;break
+    # A prior 'all', regardless of qualifier, prevents terminal -all from
+    # being the effective fallback. This flag remains policy advice only.
     no_earlier_all=all(term.lstrip("+~-?")!="all" for term in spf_terms[:-1])
     dmarc_records=[x for x in txt_lines(dmarc) if x.lower().startswith("v=dmarc1;")]
     # DNS response must explicitly include a successful AAAA lookup. A missing
