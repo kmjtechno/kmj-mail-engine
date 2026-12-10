@@ -225,18 +225,17 @@ def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     # ip4/all mechanism counts as our *advertised* host authorization.
     # Other DNS-backed mechanisms can still precede it: this is not proof
     # of a real SPF pass or of DKIM/DMARC recipient alignment.
-    explicit=False;static_match=False;elite=ipaddress.IPv4Address(IP)
+    explicit=False;elite=ipaddress.IPv4Address(IP)
     for term in spf_terms:
         mechanism=term[1:] if term[:1] in "+~-?" else term
         qualifier=term[:1] if term[:1] in "+~-?" else "+"
-        if mechanism=="all":
-            static_match=True;break
+        if mechanism=="all":break
         if not mechanism.startswith("ip4:"):continue
         try:network=ipaddress.IPv4Network(mechanism[4:],strict=False)
         except ValueError:continue
         if elite in network:
             explicit=(qualifier=="+" and network.prefixlen==32)
-            static_match=True;break
+            break
     # A prior 'all', regardless of qualifier, prevents terminal -all from
     # being the effective fallback. This flag remains policy advice only.
     no_earlier_all=all(term.lstrip("+~-?")!="all" for term in spf_terms[:-1])
