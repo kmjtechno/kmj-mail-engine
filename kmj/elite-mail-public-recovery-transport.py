@@ -207,6 +207,34 @@ def verify_predecessor(call,guard,proxy,tls,milter,cert_id,milter_id,expected_ba
          and sha(canonical(observed))==expected_baseline and guard() is True,
          "PUBLIC_RECOVERY_SIGNED_BASELINE")
     return observed
+def stage_tls_reference(call,guard,journal,tls,*,expected_cert_id,expected_public_leaf_sha256):
+    """Stage the exact target's File references, not a visibility claim.
+
+    The prebind transaction already proved source material access in a
+    networkless real transient unit, and bound the reviewed native drop-in.
+    The final native namespace cannot exist while that unit is stopped.
+    Do not pass a fabricated credential_visible=True to the historical
+    TLS helper. Actual access is enforced by the separate signed launcher.
+    """
+    guard_ok(guard)
+    state,cid=tls.old_observation(call,guard,tls.OLD_LEAF)
+    need(cid==expected_cert_id and HEX.fullmatch(expected_public_leaf_sha256)
+         and expected_public_leaf_sha256!=tls.OLD_LEAF,"PUBLIC_RECOVERY_TLS_BASELINE")
+    intent={"schema":"KMJ_PUBLIC_TLS_STAGED_REFERENCE_INTENT_V1","certificate_id":cid,
+        "old_state":state,"old_leaf_sha256":tls.OLD_LEAF,
+        "expected_public_leaf_sha256":expected_public_leaf_sha256,
+        "actual_candidate_credentials_verified":False,"public_cutover":False}
+    need(journal(intent) is True and guard() is True and
+         tls.old_observation(call,guard,tls.OLD_LEAF)==(state,cid),
+         "PUBLIC_RECOVERY_TLS_INTENT_OR_DRIFT")
+    new=tls.update(call,guard,state,cid,tls.public_fields())
+    need(tls.public_observation(call,guard)==(new,cid) and guard() is True,
+         "PUBLIC_RECOVERY_TLS_READBACK")
+    return {"scope":"RECOVERY_REGISTRY_STAGED_REFERENCES_ONLY","certificate_id":cid,
+        "old_leaf_sha256":tls.OLD_LEAF,"expected_public_leaf_sha256":expected_public_leaf_sha256,
+        "certificate_file_readback":True,"private_key_registry_readback_verified":False,
+        "actual_candidate_credentials_verified":False,"native_restart_verified":False,
+        "public_tls_handshake_verified":False,"public_cutover":False,"production_ready":False}
 def transition(call,guard,journal,prebind,proxy,tls,milter,*,expected_baseline_sha256,
                expected_cert_id,expected_milter_id,expected_public_leaf_sha256,
                backup_restore_verified,private_trust_rehearsed,credential_rehearsal,
@@ -239,9 +267,8 @@ def transition(call,guard,journal,prebind,proxy,tls,milter,*,expected_baseline_s
     owned=proxy.create(call,guard,journal,uid_fence_verified=True,bind_profile_verified=True,
                        rollback_restore_verified=True)
     # Readback and owned IDs were journaled before the independent TLS write.
-    tls_receipt=tls.apply(call,guard,journal,old_digest=tls.OLD_LEAF,
-        public_digest=expected_public_leaf_sha256,expected_id=expected_cert_id,
-        private_trust_rehearsed=True,credential_visible=True,rollback_verified=True)
+    tls_receipt=stage_tls_reference(call,guard,journal,tls,expected_cert_id=expected_cert_id,
+        expected_public_leaf_sha256=expected_public_leaf_sha256)
     readback=prebind.registry_readback(call,guard,proxy,tls,milter,
         expected_milter_id=expected_milter_id,expected_cert_id=expected_cert_id)
     need(readback["milter_row_sha256"]==before["milter_row_sha256"] and
