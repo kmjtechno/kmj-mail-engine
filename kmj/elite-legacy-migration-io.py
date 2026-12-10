@@ -5,7 +5,7 @@ an actually held exclusive writer lease, observed target process/listener
 identity, the trusted private CA and exact server certificate SHA-256, the
 single mailbox's password, and the actual ClamAV peer identity. No standalone
 entry point, credential-file access, public DNS, SMTP, registry methods,
-mailbox creation, deletion, shell execution or service changes.
+arbitrary mailbox creation, deletion, shell execution or service changes.
 
 Transport scope is a second boundary; existing migration orchestration still
 must scan every pending source, check target state, and reconcile every byte.
@@ -206,6 +206,78 @@ class PrivateTransport:
             mid=identifier(found[0]["id"])
         need(self._mailbox is None or self._mailbox==mid,"MIGRATION_IO_MAILBOX_CHANGED")
         self._mailbox=mid
+
+    def ensure_legacy_archive(self):
+        """Create only the fixed inert owner archive, under the caller's real lease.
+
+        General Mailbox/set remains forbidden. Existing archive is admitted
+        without mutation. Creation is allowed only for an empty account, with
+        a conditional state write and exact post-write readback. No rename,
+        reparent, role, delete, flags, or arbitrary folder name is accepted.
+        An ambiguous result poisons this transport; no automatic retry.
+        """
+        self._ready()
+        need(self._mode=="archive" and self._pending is None,"MIGRATION_IO_ARCHIVE_CREATE_SCOPE")
+        props=["id","name","role","parentId","myRights"]
+
+        def fixed(method,args):
+            raw=json.dumps({"using":[CORE,MAIL],"methodCalls":[[method,args,TAG]]},
+                           separators=(",",":"),allow_nan=False).encode()
+            doc=strict_json(self._request("POST","/jmap/",raw,"application/json",MAX_JSON))
+            rows=doc.get("methodResponses")
+            need(type(rows) is list and len(rows)==1 and type(rows[0]) is list
+                 and len(rows[0])==3 and rows[0][0]==method and rows[0][2]==TAG
+                 and type(rows[0][1]) is dict
+                 and rows[0][1].get("accountId")==self._aid,
+                 "MIGRATION_IO_ARCHIVE_CREATE_RESPONSE")
+            return rows[0][1]
+
+        def observe():
+            doc=fixed("Mailbox/get",{"accountId":self._aid,"properties":props})
+            rows=doc.get("list")
+            need(doc.get("notFound")==[] and type(rows) is list
+                 and 0<len(rows)<=MAX_IDS and all(type(row) is dict for row in rows),
+                 "MIGRATION_IO_ARCHIVE_CREATE_INVENTORY")
+            by_id={identifier(row.get("id")):row for row in rows}
+            need(len(by_id)==len(rows) and len([r for r in rows if r.get("role")=="inbox"])==1,
+                 "MIGRATION_IO_ARCHIVE_CREATE_INVENTORY")
+            matches=[r for r in rows if r.get("name")==ARCHIVE]
+            need(len(matches)<=1,"MIGRATION_IO_ARCHIVE_DUPLICATE")
+            if matches:
+                row=matches[0];rights=row.get("myRights")
+                need("role" in row and row["role"] is None and "parentId" in row
+                     and row["parentId"] is None and type(rights) is dict
+                     and rights.get("mayReadItems") is True and rights.get("mayAddItems") is True,
+                     "MIGRATION_IO_ARCHIVE_FOLDER")
+            return identifier(doc.get("state")),by_id,matches[0]["id"] if matches else None
+
+        state,rows,existing=observe()
+        if existing is not None:
+            need(observe()==(state,rows,existing),"MIGRATION_IO_ARCHIVE_CREATE_DRIFT")
+            self._mailbox=existing
+            return {"mailbox_id":existing,"created":False}
+        empty=fixed("Email/query",{"accountId":self._aid,"limit":129,"calculateTotal":True})
+        need(empty.get("ids")==[] and type(empty.get("total")) is int
+             and empty["total"]==0 and type(empty.get("position")) is int
+             and empty["position"]==0,"MIGRATION_IO_ARCHIVE_CREATE_NONEMPTY")
+        need(observe()==(state,rows,None),"MIGRATION_IO_ARCHIVE_CREATE_DRIFT")
+        self._poisoned=True
+        doc=fixed("Mailbox/set",{"accountId":self._aid,"ifInState":state,
+                  "create":{"legacy":{"name":ARCHIVE,"parentId":None,"role":None}}})
+        created=doc.get("created")
+        need(doc.get("oldState")==state and type(created) is dict and set(created)=={"legacy"}
+             and type(created["legacy"]) is dict and not any(doc.get(k) for k in
+             ("notCreated","notUpdated","notDestroyed","updated","destroyed")),
+             "MIGRATION_IO_ARCHIVE_CREATE_REJECTED")
+        mid=identifier(created["legacy"].get("id"));new=identifier(doc.get("newState"))
+        need(new!=state and mid not in rows,"MIGRATION_IO_ARCHIVE_CREATE_STATE")
+        actual,after,archive=observe()
+        need(actual==new and archive==mid and set(after)==set(rows)|{mid}
+             and all(after[k]==v for k,v in rows.items()),
+             "MIGRATION_IO_ARCHIVE_CREATE_READBACK")
+        need(observe()==(actual,after,archive),"MIGRATION_IO_ARCHIVE_CREATE_DRIFT")
+        self._mailbox=mid;self._poisoned=False
+        return {"mailbox_id":mid,"created":True}
 
     def call(self,method,args):
         self._ready()
