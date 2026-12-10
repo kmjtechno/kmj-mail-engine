@@ -183,7 +183,12 @@ def dmarc_reject_policy_advertised(records):
         if (not sep or not re.fullmatch("[a-z][a-z0-9]*",key)
             or key in tags or not value or len(value)>1024):return False
         tags[key]=value
-    return tags.get("v")=="dmarc1" and tags.get("p")=="reject"
+    # RFC 9989 testing mode does not request ordinary rejection. RFC 7489
+    # receivers can still honor historical sampling: no partial pct counts as
+    # a full enforcement policy, even though pct is now historical.
+    return (tags.get("v")=="dmarc1" and tags.get("p")=="reject"
+            and tags.get("t","n")=="n"
+            and tags.get("pct","100")=="100")
 
 def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     addrs=set()
@@ -203,6 +208,10 @@ def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
             if item.startswith("ip4:"):
                 try:explicit=explicit or ipaddress.IPv4Address(IP) in ipaddress.IPv4Network(item[4:],strict=False)
                 except ValueError:pass
+    # SPF evaluates mechanisms in order. An earlier all (even +all) would
+    # match first, so a decorative terminal -all is not hardfail protection.
+    spf_terms=spf_records[0].lower().split()[1:] if len(spf_records)==1 else []
+    no_earlier_all=all(term.lstrip("+~-?")!="all" for term in spf_terms[:-1])
     dmarc_records=[x for x in txt_lines(dmarc) if x.lower().startswith("v=dmarc1;")]
     # DNS response must explicitly include a successful AAAA lookup. A missing
     # observation is not evidence that IPv6 delivery can't reach another MTA.
@@ -211,8 +220,8 @@ def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
             "mx_only_native_hostname":bool(targets) and all(name==HOST for _,name in targets),
             "ptr_matches_mail_hostname":{x.rstrip(".").lower() for x in ptr.splitlines()}=={HOST},
             "spf_explicit_elite_ip":explicit,
-            "spf_hardfail_policy_advertised":explicit and len(spf_records)==1 and
-                spf_records[0].lower().split()[-1]=="-all",
+            "spf_hardfail_policy_advertised":explicit and no_earlier_all
+                and len(spf_terms)>=2 and spf_terms[-1]=="-all",
             "dmarc_record_present":len(dmarc_records)==1,
             "dmarc_reject_policy_advertised":dmarc_reject_policy_advertised(dmarc_records),
             "external_delivery_verified":False}
