@@ -135,4 +135,38 @@ class GuardTests(unittest.TestCase):
         for change in ({"ActiveState":"active"},{"SubState":"failed"},{"MainPID":"999"}):
             with patch.object(m,"systemd",side_effect=lambda n,f:result(n,f)|change):
                 with self.assertRaises(m.Refused):m.stopped_postfix()
+    def test_prepare_unsigned_request_binds_real_prebind_qa_without_claim(self):
+        import types
+        g=fixture();r=report();rb=rollback(g);backend=witness(g)["result"]
+        key=b"test owner key";leaf="a"*64;blocks=("127.0.0.0/8",)
+        pf=object();admission=object();artifacts={k:"a"*64 for k in
+            ("guard_sha256","unit_sha256","config_sha256","haproxy_binary_sha256","fence_unit_sha256")}
+        s=types.SimpleNamespace(SELF=Path("/fixed/proxy-service"),prebind_observation=lambda _:
+            ({"MainPID":"123"},{"MainPID":"0"},"a"*64,100,
+             ("master",1,(0,0,0,0),"a"*64,1,2)),
+            validate_probe_result=service.validate_probe_result,
+            verify_backends=lambda f,p,guard,**kw:backend if guard() else None)
+        fence=types.SimpleNamespace(identity=lambda:987,observe=lambda uid:b"fixed-fence")
+        egress=types.SimpleNamespace(read_blocks=lambda:blocks,identity=lambda:988,
+            canonical=m.canonical,rules=lambda uid,blocks:b"egress",
+            verify_existing=lambda guard,**kw:guard())
+        files={m.DIR/"precutover-report.json":m.canonical(r),
+               m.DIR/"rollback-witness.json":m.canonical(rb),
+               m.DIR/"expected-leaf.sha256":(leaf+"\n").encode(),
+               s.SELF:b"fixed helper"}
+        with patch.object(m,"root_context",return_value=(s,fence,egress,pf,gate,admission,key,NOW+3600)), \
+             patch.object(m,"read",side_effect=lambda p,*args:files[p]), \
+             patch.object(m,"exact_artifacts",return_value=artifacts),patch.object(m,"fence_unit"), \
+             patch.object(m.time,"time",return_value=NOW),patch.object(m,"claim") as claim:
+            d=m.prepare();claim.assert_not_called()
+        self.assertEqual(d["scope"],"UNSIGNED_OWNER_REVIEW_REQUEST_ONLY")
+        self.assertFalse(d["signature_created"]);self.assertFalse(d["host_mutation"])
+        self.assertFalse(d["public_cutover"]);self.assertFalse(d["production_ready"])
+        h=d["start_grant"]["hashes"]
+        self.assertEqual(h["owner_public_key_sha256"],m.sha(key))
+        self.assertEqual(h["native_backend_qa_sha256"],m.sha(m.canonical(d["native_backend_qa"])))
+        self.assertEqual(h["rollback_witness_sha256"],m.sha(m.canonical(rb)))
+        self.assertEqual(h["proxy_fence_readback_sha256"],m.sha(b"fixed-fence"))
+        self.assertEqual(d["start_grant"]["expires_at"],NOW+600)
+
 if __name__=="__main__":unittest.main()
