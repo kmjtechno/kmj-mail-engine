@@ -15,6 +15,7 @@ account, no daemon fork, no incumbent service edit, and no TLS termination.
 import hashlib
 import json
 import os
+import grp
 import pwd
 from pathlib import Path
 import re
@@ -177,7 +178,30 @@ def instance(pid):
     need(len(raw)<=8192 and len(fields)>19 and fields[19].isdigit() and
          re.fullmatch("[a-f0-9-]{36}",boot),"PROXY_SERVICE_INSTANCE")
     return sha(boot.encode()+b":"+fields[19])
+def dedicated_group(uid):
+    """Check named dedicated service account/group without assuming uid==gid."""
+    need(type(uid) is int and 1<=uid<2**32-1 and uid!=65534,
+         "PROXY_SERVICE_UID_SCOPE")
+    account=pwd.getpwnam(ACCOUNT)
+    group=grp.getgrnam(ACCOUNT)
+    gid=group.gr_gid
+    need(type(gid) is int and 1<=gid<2**32-1 and gid!=65534
+         and account.pw_uid==uid and account.pw_gid==gid
+         and grp.getgrgid(gid).gr_name==ACCOUNT,
+         "PROXY_SERVICE_GROUP_SCOPE")
+    return gid
+def check_process_credentials(values,uid,gid):
+    wanted={"Uid","Gid","Groups","CapEff","CapPrm","CapBnd","CapAmb","NoNewPrivs"}
+    need(type(values) is dict and set(values)==wanted
+         and values["Uid"]==[str(uid)]*4
+         and values["Gid"]==[str(gid)]*4
+         and type(values["Groups"]) is list
+         and set(values["Groups"])<={str(gid)}
+         and values["NoNewPrivs"]==["1"],
+         "PROXY_SERVICE_PROCESS_IDENTITY")
+    return True
 def process(pid,uid):
+    gid=dedicated_group(uid)
     p=Path("/proc")/str(pid);pin=instance(pid)
     binary=BINARY.stat();actual=(p/"exe").stat()
     need(stat.S_ISREG(binary.st_mode) and binary.st_uid==0 and not binary.st_mode&0o022
@@ -191,9 +215,7 @@ def process(pid,uid):
         k,_,v=line.partition(":")
         if k in wanted:
             need(k not in values,"PROXY_SERVICE_PROCESS_FIELDS");values[k]=v.split()
-    need(set(values)==set(wanted) and values["Uid"]==values["Gid"]==[str(uid)]*4
-         and set(values["Groups"])<={str(uid)} and values["NoNewPrivs"]==["1"],
-         "PROXY_SERVICE_PROCESS_IDENTITY")
+    check_process_credentials(values,uid,gid)
     # Only CAP_NET_BIND_SERVICE (10) may be effective, permitted, ambient,
     # or in the bounding set. No general root or network administration.
     for key in ("CapEff","CapPrm","CapBnd","CapAmb"):
