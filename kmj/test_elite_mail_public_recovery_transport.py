@@ -100,8 +100,10 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(receipt["readback"]["certificate_id"],"cert1")
         self.assertEqual([x["schema"] for x in r.logs],[
             "KMJ_PUBLIC_PREBIND_RECOVERY_INTENT_V1","KMJ_PROXY_REGISTRY_CREATE_INTENT_V1",
-            "KMJ_PROXY_REGISTRY_OWNED_V1","KMJ_PUBLIC_TLS_INPLACE_INTENT_V1",
+            "KMJ_PROXY_REGISTRY_OWNED_V1","KMJ_PUBLIC_TLS_STAGED_REFERENCE_INTENT_V1",
             "KMJ_PUBLIC_PREBIND_RECOVERY_COMPLETE_V1"])
+        self.assertFalse(receipt["tls_registry_receipt"]["actual_candidate_credentials_verified"])
+        self.assertFalse(receipt["tls_registry_receipt"]["public_tls_handshake_verified"])
         self.assertFalse(receipt["actual_candidate_credentials_verified"])
         self.assertFalse(receipt["native_restart_verified"])
         self.assertFalse(receipt["production_ready"])
@@ -109,7 +111,7 @@ class TransportTests(unittest.TestCase):
         r=Registry();r.fail_cert=True
         with self.assertRaises(ValueError):r.transition()
         self.assertEqual(r.writes,["NetworkListener","Certificate"])
-        self.assertEqual(r.logs[-1]["schema"],"KMJ_PUBLIC_TLS_INPLACE_INTENT_V1")
+        self.assertEqual(r.logs[-1]["schema"],"KMJ_PUBLIC_TLS_STAGED_REFERENCE_INTENT_V1")
         self.assertFalse(any(x["schema"]=="KMJ_PUBLIC_PREBIND_RECOVERY_COMPLETE_V1" for x in r.logs))
         for change in ({"backup_restore_verified":False},{"private_trust_rehearsed":False},
                        {"uid_fence_verified":False},{"bind_profile_verified":False},
