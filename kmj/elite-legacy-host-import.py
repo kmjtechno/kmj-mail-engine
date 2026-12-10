@@ -356,6 +356,12 @@ def verify_fence_shape(raw):
          and all(x.get("family")=="inet" and x.get("table")==TABLE for x in chains+rules)
          and [r.get("chain") for r in rules]==["out"]*4+["inbound"],
          "IMPORT_FENCE_CHAIN")
+    expressions=[r.get("expr") for r in rules]
+    need(all(type(e) is list and len(e)>=2 and all(type(x) is dict and len(x)==1 for x in e)
+             for e in expressions),"IMPORT_FENCE_EXPRESSION")
+    need([list(e[-1])[0] for e in expressions]==["accept","reject","accept","reject","drop"]
+         and all(e[-1].get("reject")=={"type":"tcp reset"} for e in (expressions[1],expressions[3])),
+         "IMPORT_FENCE_VERDICT")
     return sha(raw)
 class WriterFence:
     def __init__(self,attempt,pid,uid):
@@ -545,13 +551,17 @@ def main():
                 arch=io.PrivateTransport(mail,password,ca.decode("ascii"),leaf_sha,lease,target,"archive")
                 scanner_pid,_=av.process(av.CLAMD,"/usr/sbin/clamd")
                 scanner_instance=r.process_instance(scanner_pid)
+                scanned=set()
                 def scan(payload):
                     need(lease() and av.process(av.CLAMD,"/usr/sbin/clamd")[0]==scanner_pid
                          and r.process_instance(scanner_pid)==scanner_instance,"IMPORT_SCANNER_DRIFT")
-                    need(av.scan(scanner_pid,payload)==b"stream: OK","IMPORT_SCAN_NOT_CLEAN")
-                    need(lease() and av.process(av.CLAMD,"/usr/sbin/clamd")[0]==scanner_pid
-                         and r.process_instance(scanner_pid)==scanner_instance,"IMPORT_SCANNER_DRIFT")
-                    return {"status":"CLEAN","sha256":sha(payload)}
+                    h=sha(payload)
+                    if h not in scanned:
+                        need(av.scan(scanner_pid,payload)==b"stream: OK","IMPORT_SCAN_NOT_CLEAN")
+                        need(lease() and av.process(av.CLAMD,"/usr/sbin/clamd")[0]==scanner_pid
+                             and r.process_instance(scanner_pid)==scanner_instance,"IMPORT_SCANNER_DRIFT")
+                        scanned.add(h)
+                    return {"status":"CLEAN","sha256":h}
                 # All bytes pass strict native scan before any mailbox mutation.
                 for item in (*bundle.inbox.messages,*bundle.archive.messages):scan(item.mime)
                 need(lease(),"IMPORT_WRITER_LEASE")
@@ -575,6 +585,11 @@ def main():
                     public_cutover=False)
                 write_new(attempt/"import-result.json",canonical(result))
         # Do not print success until both source locks and the fence are gone.
+        write_new(attempt/"import-completion.json",canonical({
+            "schema":"KMJ_LEGACY_PRIVATE_IMPORT_COMPLETE_V1",
+            "result_sha256":sha(canonical(result)),"grant_sha256":sha(raw),
+            "source_locks_released":True,"private_writer_fence_released":True,
+            "public_cutover":False,"production_ready":False}))
         print(json.dumps(result,sort_keys=True))
         print("LEGACY_PRIVATE_IMPORT=PASS")
     finally:os.close(lock)
