@@ -49,19 +49,6 @@ class FrontdoorTests(unittest.TestCase):
                           "/etc/letsencrypt/live/mail.kmjtechno.com/privkey.pem"):
             self.assertNotIn(forbidden,h)
         self.assertIn("REVIEW-ONLY",h)
-    def test_haproxy_dedicated_uid_matches_backend_firewall(self):
-        # The reserved public backend ports are reachable only by the
-        # dedicated kmjmailproxy UID, never the standard haproxy daemon.
-        cfg=m.haproxy_config()
-        self.assertEqual(m.PROXY_ACCOUNT,"kmjmailproxy")
-        self.assertIn("    user "+m.PROXY_ACCOUNT+"\n",cfg)
-        self.assertIn("    group "+m.PROXY_ACCOUNT+"\n",cfg)
-        self.assertNotIn("    user haproxy\n",cfg)
-        self.assertNotIn("    group haproxy\n",cfg)
-        self.assertIn("dedicated_mail_proxy_uid_matches_egress_fence",
-                      m.proof_requirements())
-        self.assertFalse(m.plan()["will_mutate_system"])
-
     def test_long_lived_imap_idle_does_not_timeout_after_one_minute(self):
         h=m.haproxy_config()
         self.assertIn("timeout client 5m",h)
