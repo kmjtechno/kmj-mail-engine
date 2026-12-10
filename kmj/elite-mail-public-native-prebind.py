@@ -131,7 +131,7 @@ def registry_readback(call,guard,proxy,tls,milter,*,expected_milter_id,expected_
     """
     need(callable(call) and callable(guard) and guard() is True,"NATIVE_PREBIND_REGISTRY_LEASE")
     def read(obj,op,args):
-        # proxy.observe uses a listener-only method signature.
+        # All three registry modules use the same object/op/args shape.
         need(op=="get" and obj in ("NetworkListener","Certificate","SystemSettings",
              "MtaMilter","MtaStageData") and guard() is True,
              "NATIVE_PREBIND_REGISTRY_READ_ONLY")
@@ -142,7 +142,7 @@ def registry_readback(call,guard,proxy,tls,milter,*,expected_milter_id,expected_
         need(guard() is True,"NATIVE_PREBIND_REGISTRY_LEASE_LOST")
         return r
     def once():
-        state,rows=proxy.observe(lambda op,args:read("NetworkListener",op,args),guard)
+        state,rows=proxy.observe(read,guard)
         need(len(rows)==7 and {r["name"] for r in rows.values()}==
              set(proxy.private_specs())|set(proxy.proxy_specs()),"NATIVE_PREBIND_REGISTRY_LISTENERS")
         cert_state,cid=tls.public_observation(read,guard)
@@ -218,22 +218,23 @@ def certificate_pins(cert,key):
          "NATIVE_PREBIND_CERTIFICATE_DRIFT")
     return {"cert_sha256":sha(cert),"key_sha256":sha(key),"leaf_sha256":sha(der)}
 def startup(g,p):
-    raw=p.checked([p.SC,"show","--all","--no-pager","--property="+",".join(g.FIELDS),"--",UNIT],
+    fields=(*g.FIELDS,"BindsTo","Type")
+    raw=p.checked([p.SC,"show","--all","--no-pager","--property="+",".join(fields),"--",UNIT],
                   "NATIVE_PREBIND_SYSTEMD",timeout=8)
     d={}
     for line in raw.decode("utf-8","strict").splitlines():
         k,sep,v=line.partition("=")
-        need(sep and k in g.FIELDS and k not in d,"NATIVE_PREBIND_UNIT_FIELDS");d[k]=v
+        need(sep and k in fields and k not in d,"NATIVE_PREBIND_UNIT_FIELDS");d[k]=v
     inv=g.invocation()
     expected={"LoadState":"loaded","FragmentPath":str(p.STEADY_PATH),
         "DropInPaths":" ".join(map(str,(g.OLD_DROP,g.DROPIN,DROPIN))),"NeedDaemonReload":"no",
         "User":p.USER,"Group":p.USER,"ActiveState":"activating","SubState":"start-pre",
         "MainPID":"0","ControlPID":str(os.getpid()),"Restart":"no","NoNewPrivileges":"yes",
-        "InvocationID":inv}
-    need(set(d)==set(g.FIELDS) and all(d[k]==v for k,v in expected.items())
+        "InvocationID":inv,"Type":"notify"}
+    need(set(d)==set(fields) and all(d[k]==v for k,v in expected.items())
          and d["UnitFileState"] in ("static","disabled","enabled")
          and all(x in d[k].split() for k in ("Requires","After") for x in (g.PG,g.BRIDGE))
-         and FENCE in d["After"].split()
+         and FENCE in d["After"].split() and FENCE in d["BindsTo"].split()
          and g.exact_argv(d["ExecStartPre"],"/usr/bin/python3 -I -B "+str(SELF)+" --authorize-systemd-start")
          and g.exact_argv(d["ExecStart"],"/usr/bin/python3 -I -B "+str(SELF)+" --prebind-child")
          and Path("/proc/self/cgroup").read_text()=="0::"+CGROUP+"\n",
@@ -248,6 +249,9 @@ def verify_incumbent(pf,h):
     return proof
 def marker(own,raw,g,inv,now):
     h=g["hashes"]
+    need(type(now) is int and g["issued_at"]<=now<g["expires_at"] and
+         type(inv) is str and re.fullmatch("[a-f0-9]{32}",inv) and inv!="0"*32,
+         "NATIVE_PREBIND_MARKER_WINDOW")
     return {"schema":"KMJ_NATIVE_PREBIND_INVOCATION_V1","scope":"NATIVE_LOOPBACK_PREBIND_ONLY",
         "helper_sha256":sha(own),"grant_sha256":sha(raw),"invocation":inv,
         "issued_at":now,"expires_at":min(now+300,g["expires_at"]),
