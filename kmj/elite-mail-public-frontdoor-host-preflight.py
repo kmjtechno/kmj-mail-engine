@@ -211,7 +211,7 @@ def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
             "mx_only_native_hostname":bool(targets) and all(name==HOST for _,name in targets),
             "ptr_matches_mail_hostname":{x.rstrip(".").lower() for x in ptr.splitlines()}=={HOST},
             "spf_explicit_elite_ip":explicit,
-            "spf_hardfail_policy_advertised":len(spf_records)==1 and
+            "spf_hardfail_policy_advertised":explicit and len(spf_records)==1 and
                 spf_records[0].lower().split()[-1]=="-all",
             "dmarc_record_present":len(dmarc_records)==1,
             "dmarc_reject_policy_advertised":dmarc_reject_policy_advertised(dmarc_records),
