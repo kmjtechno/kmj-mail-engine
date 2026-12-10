@@ -1,0 +1,322 @@
+#!/usr/bin/python3
+"""Single-use owner-signed public proxy *start* guard.
+
+Never stops Postfix, starts services, changes DNS/registry, signs grants or
+claims external delivery. The separately reviewed root handoff driver must
+produce the pre-cutover evidence, then explicitly authorize a bounded outage
+and stop the old listener. Only systemd may consume the signed start grant
+while the exact native candidate is still running. Root claim is one-shot
+even if the following HAProxy start fails; a new owner grant is then needed.
+The historic private launch/admission files remain unchanged.
+
+This is not the full host handoff transaction, persistent firewall installer,
+or post-cutover QA. Missing evidence is a refusal, not a recovery shortcut.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import types
+
+BASE=Path("/usr/local/libexec/kmj-mail-engine")
+SELF=BASE/"elite-public-proxy-start-guard.py"
+DIR=Path("/etc/kmj-mail-engine/public-proxy")
+CLAIMS=Path("/run/kmj-mail-public-proxy-claims")
+UNIT="kmj-mail-public-proxy.service"
+FENCE_UNIT="kmj-mail-public-proxy-fence.service"
+FENCE_PATH=Path("/etc/systemd/system")/FENCE_UNIT
+CANDIDATE="kmj-mail-engine-production-candidate.service"
+RECOVERY="kmj-mail-engine-production-candidate-recovery.service"
+SOURCE="052c22c7e25eb66057a0c99593dc7804e4aadf2a"
+PORTS=(3527,3528,3529,3530,3993,3994,38443)
+PUBLIC=(25,465,587,993)
+PINS={
+    "elite-private-milter-admission-contract.py":"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
+    "elite-mail-public-proxy-service.py":"41695648d27cc7a1a57f1f52a99e68e7447657d8",
+    "elite-mail-public-proxy-fence.py":"497cbcdd0016884074f8f614811c04cb77e9b36f",
+    "elite-mail-public-egress-fence.py":"3dd76a02e1f0cac8581a5cd6fec1e30ff78f7493",
+    # Copy the exact reviewed preflight and gate as distinct immutable
+    # public-proxy package inputs; later preflight PRs cannot change them.
+    "public-proxy-pinned-preflight.py":"134efd65e8a27b321a458a13e93a427c34612773",
+    "public-proxy-pinned-cutover-gate.py":"58c104fd2cb18ac12e30ff887806ae5d157a9ccd",
+}
+HASHES=frozenset(("owner_public_key_sha256","guard_sha256","unit_sha256",
+    "config_sha256","haproxy_binary_sha256","fence_unit_sha256",
+    "precutover_report_sha256","rollback_witness_sha256",
+    "candidate_instance_sha256","postfix_instance_sha256",
+    "proxy_fence_readback_sha256","egress_blocks_sha256","egress_rules_sha256",
+    "certificate_leaf_sha256","native_backend_qa_sha256"))
+WINDOW=600
+HEX=re.compile("[a-f0-9]{64}")
+ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","LANG":"C",
+     "SYSTEMD_PAGER":"cat"}
+class Refused(ValueError):pass
+def need(ok,code):
+    if not ok:raise Refused(code)
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+def canonical(doc):return (json.dumps(doc,sort_keys=True,separators=(",",":"))+"\n").encode()
+def strict(raw,bound=65536):
+    need(type(raw) is bytes and 0<len(raw)<=bound,"PUBLIC_PROXY_JSON_BOUND")
+    def unique(items):
+        d={}
+        for k,v in items:
+            need(k not in d,"PUBLIC_PROXY_JSON_DUPLICATE");d[k]=v
+        return d
+    def invalid(_):raise Refused("PUBLIC_PROXY_JSON_NONFINITE")
+    return json.loads(raw,object_pairs_hook=unique,parse_constant=invalid)
+def parents(path):
+    for p in reversed(path.parents):
+        s=p.lstat()
+        need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,
+             "PUBLIC_PROXY_FILE_PARENT")
+def read(path,mode,bound=262144):
+    parents(path)
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as f:
+        s=os.fstat(f.fileno())
+        need(stat.S_ISREG(s.st_mode) and s.st_uid==s.st_gid==0 and s.st_nlink==1
+             and stat.S_IMODE(s.st_mode)==mode and 0<s.st_size<=bound,
+             "PUBLIC_PROXY_FILE_IDENTITY")
+        raw=f.read(bound+1)
+        need(len(raw)==s.st_size,"PUBLIC_PROXY_FILE_DRIFT")
+    return raw
+def blob(raw):return hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+def module(name):
+    need(name in PINS,"PUBLIC_PROXY_MODULE_SCOPE")
+    p=BASE/name;raw=read(p,0o444)
+    need(blob(raw)==PINS[name],"PUBLIC_PROXY_MODULE_PIN")
+    m=types.ModuleType(name);m.__file__=str(p)
+    exec(compile(raw,str(p),"exec"),m.__dict__)
+    return m
+def hashes_valid(d):
+    return type(d) is dict and set(d)==HASHES and all(
+        type(v) is str and HEX.fullmatch(v) for v in d.values())
+def grant(raw,now,owner_key_hash):
+    d=strict(raw,8192)
+    need(type(d) is dict and set(d)=={"schema","scope","host","source_sha",
+         "issued_at","expires_at","nonce","candidate_pid","hashes","module_git_blobs",
+         "planned_incoming_outage_authorized","start_only_no_retirement"},
+         "PUBLIC_PROXY_GRANT_FIELDS")
+    need(d["schema"]=="KMJ_PUBLIC_PROXY_START_GRANT_V1" and
+         d["scope"]=="OWNER_SIGNED_SINGLE_PUBLIC_PROXY_START_ONLY" and
+         d["host"]=="KMJ-elite" and d["source_sha"]==SOURCE and
+         d["planned_incoming_outage_authorized"] is True and
+         d["start_only_no_retirement"] is True and d["module_git_blobs"]==PINS,
+         "PUBLIC_PROXY_GRANT_SCOPE")
+    need(type(now) is int and type(d["issued_at"]) is int and type(d["expires_at"]) is int
+         and 0<d["issued_at"]<=now<d["expires_at"]<=d["issued_at"]+WINDOW
+         and type(d["candidate_pid"]) is int and d["candidate_pid"]>1
+         and type(d["nonce"]) is str and re.fullmatch("[a-f0-9]{32}",d["nonce"])
+         and d["nonce"]!="0"*32 and hashes_valid(d["hashes"])
+         and d["hashes"]["owner_public_key_sha256"]==owner_key_hash,
+         "PUBLIC_PROXY_GRANT_WINDOW_OR_PIN")
+    return d
+def bound_evidence(raw,expected):
+    need(sha(raw)==expected,"PUBLIC_PROXY_EVIDENCE_PIN")
+    return strict(raw)
+def preconditions(raw,expected,gate):
+    d=bound_evidence(raw,expected)
+    r=gate.review_report(raw)
+    need(d["phase"]=="pre_cutover" and d["handoff_mode"]=="planned_incoming_outage"
+         and d["incoming_outage_owner_authorized"] is True
+         and d["new_candidate_state"]=="private_qualified"
+         and not r["missing_cutover_checks"]
+         and r["private_candidate_handoff"]=="REPORTED_READY_FOR_GUARDED_HANDOFF_NOT_AUTHORIZED"
+         and r["authority_to_stop_postfix"] is False
+         and all(v is False for v in d["retirement_checks"].values()),
+         "PUBLIC_PROXY_PRECUTOVER_REPORT")
+    # Report is advisory. It is one digest in the separate signed grant;
+    # it never becomes authority without independent owner review.
+    return d
+def backend_evidence(raw,g,service):
+    h=g["hashes"];d=bound_evidence(raw,h["native_backend_qa_sha256"])
+    need(type(d) is dict and set(d)=={"schema","candidate_pid","candidate_instance_sha256",
+         "postfix_instance_sha256","observed_at","result"} and
+         d["schema"]=="KMJ_PUBLIC_PROXY_PREBIND_WITNESS_V1" and
+         d["candidate_pid"]==g["candidate_pid"] and type(d["candidate_pid"]) is int
+         and d["candidate_instance_sha256"]==h["candidate_instance_sha256"]
+         and d["postfix_instance_sha256"]==h["postfix_instance_sha256"]
+         and type(d["observed_at"]) is int
+         and g["issued_at"]-300<=d["observed_at"]<=g["issued_at"],
+         "PUBLIC_PROXY_PREBIND_WITNESS")
+    r=d["result"]
+    expected={"scope":"ACTUAL_PRIVATE_FENCED_NATIVE_BACKEND_TLS_ONLY",
+        "native_four_proxy_listeners_and_three_private_listeners_verified":True,
+        "native_public_tls_sni_and_no_sni_verified":True,"root_and_unrelated_uid_denied":True,
+        "incumbent_port25_preserved":True,"actual_external_client_ip_verified":False,
+        "external_delivery_verified":False,"public_cutover":False,"production_ready":False}
+    need(type(r) is dict and set(r)==set(expected)|{"probes"}
+         and all(type(r[k]) is type(v) and r[k]==v for k,v in expected.items()),
+         "PUBLIC_PROXY_PREBIND_RESULT")
+    service.validate_probe_result(canonical({"scope":"DEDICATED_UID_PROXY_BACKEND_TLS_ONLY",
+        "probes":r["probes"],"mail_submitted":False,"auth_attempted":False,
+        "public_cutover":False}),h["certificate_leaf_sha256"])
+def run(args,code,timeout=15):
+    p=subprocess.run(args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,env=ENV,timeout=timeout,check=False)
+    need(p.returncode==0 and len(p.stdout)<=1048576,code)
+    return p.stdout
+def systemd(name,fields):
+    need(name in (UNIT,FENCE_UNIT,CANDIDATE,RECOVERY,"postfix.service","postfix@-.service"),
+         "PUBLIC_PROXY_UNIT_SCOPE")
+    raw=run(["/usr/bin/systemctl","show","--all","--no-pager",
+             "--property="+",".join(fields),"--",name],"PUBLIC_PROXY_SYSTEMD")
+    d={}
+    for line in raw.decode("utf-8","strict").splitlines():
+        k,sep,v=line.partition("=")
+        need(sep and k in fields and k not in d,"PUBLIC_PROXY_UNIT_FIELDS")
+        d[k]=v
+    need(set(d)==set(fields),"PUBLIC_PROXY_UNIT_FIELDS")
+    return d
+def stopped_postfix():
+    for name in ("postfix.service","postfix@-.service"):
+        d=systemd(name,("Id","LoadState","ActiveState","SubState","MainPID","NeedDaemonReload"))
+        need(d=={"Id":name,"LoadState":"loaded","ActiveState":"inactive",
+            "SubState":"dead","MainPID":"0","NeedDaemonReload":"no"},
+            "PUBLIC_PROXY_INCUMBENT_NOT_STOPPED")
+def startup_unit(service):
+    d=systemd(UNIT,("Id","LoadState","ActiveState","SubState","MainPID","ControlPID",
+        "ControlGroup","FragmentPath","DropInPaths","NeedDaemonReload","User","Group",
+        "InvocationID","ExecStartPre","ExecStart","Type"))
+    inv=os.environ.get("INVOCATION_ID","")
+    need(re.fullmatch("[a-f0-9]{32}",inv) and inv!="0"*32 and
+         d["Id"]==UNIT and d["LoadState"]=="loaded" and d["ActiveState"]=="activating"
+         and d["SubState"]=="start-pre" and d["MainPID"]=="0"
+         and d["ControlPID"]==str(os.getpid()) and d["InvocationID"]==inv
+         and d["ControlGroup"]==service.CGROUP and d["FragmentPath"]==str(service.UNIT_PATH)
+         and d["DropInPaths"]=="" and d["NeedDaemonReload"]=="no"
+         and d["User"]==d["Group"]==service.ACCOUNT and d["Type"]=="exec",
+         "PUBLIC_PROXY_SYSTEMD_INVOCATION")
+    need(Path("/proc/self/cgroup").read_text()=="0::"+service.CGROUP+"\n",
+         "PUBLIC_PROXY_SYSTEMD_CGROUP")
+    # Exact on-disk unit and no drop-ins were verified separately. Match
+    # the live argv too, instead of trusting only the unit name.
+    for field,argv in (("ExecStart",str(service.BINARY)+" -db -f "+str(service.CONFIG)),
+                       ("ExecStartPre","/usr/bin/python3 -I -B "+str(SELF)+" --authorize-systemd-start")):
+        need("argv[]="+argv+" ;" in d[field] or "argv[]= "+argv+" ;" in d[field],
+             "PUBLIC_PROXY_SYSTEMD_ARGV")
+    return inv
+def fence_unit(expected):
+    need(sha(read(FENCE_PATH,0o644,65536))==expected,"PUBLIC_PROXY_FENCE_UNIT_PIN")
+    d=systemd(FENCE_UNIT,("Id","LoadState","ActiveState","SubState","MainPID",
+                         "FragmentPath","DropInPaths","NeedDaemonReload"))
+    need(d=={"Id":FENCE_UNIT,"LoadState":"loaded","ActiveState":"active",
+        "SubState":"exited","MainPID":"0","FragmentPath":str(FENCE_PATH),
+        "DropInPaths":"","NeedDaemonReload":"no"},"PUBLIC_PROXY_PERSISTENT_FENCE_UNIT")
+def candidate(preflight,g):
+    s=preflight.unit(CANDIDATE);r=preflight.unit(RECOVERY);pid=g["candidate_pid"]
+    need(s["LoadState"]=="loaded" and s["ActiveState"]=="active" and s["SubState"]=="running"
+         and s["MainPID"]==str(pid) and r["ActiveState"]=="inactive" and r["MainPID"]=="0"
+         and preflight.candidate_identity(pid)
+         and preflight.process_instance(pid)==g["hashes"]["candidate_instance_sha256"]
+         and (Path("/proc")/str(pid)/"cgroup").read_text()=="0::/system.slice/"+CANDIDATE+"\n",
+         "PUBLIC_PROXY_CANDIDATE_DRIFT")
+    rows=preflight.listeners(preflight.run([preflight.TOOLS["ss"],"-H","-ltnp"]))
+    validate_socket_scope(rows,pid)
+def validate_socket_scope(rows,pid):
+    expected={("127.0.0.1",p,frozenset({pid})) for p in PORTS}
+    observed=[r for r in rows if r[1] in PORTS or pid in r[2]]
+    need(len(observed)==7 and set(observed)==expected
+         and not any(r[1] in PUBLIC for r in rows),"PUBLIC_PROXY_SOCKET_SCOPE")
+def binary_hash(path):
+    parents(path)
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as f:
+        s=os.fstat(f.fileno())
+        need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022
+             and s.st_nlink==1 and 0<s.st_size<=67108864,"PUBLIC_PROXY_BINARY")
+        return hashlib.file_digest(f,"sha256").hexdigest()
+def claim(nonce,inv,raw):
+    parents(CLAIMS)
+    st=CLAIMS.lstat()
+    need(stat.S_ISDIR(st.st_mode) and st.st_uid==st.st_gid==0
+         and stat.S_IMODE(st.st_mode)==0o700,"PUBLIC_PROXY_CLAIM_DIRECTORY")
+    p=CLAIMS/(nonce+".json")
+    fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o400)
+    with os.fdopen(fd,"wb") as f:
+        f.write(canonical({"schema":"KMJ_PUBLIC_PROXY_START_CLAIM_V1","invocation":inv,
+                           "grant_sha256":sha(raw),"consumed_at":int(time.time())}))
+        f.flush();os.fsync(f.fileno())
+    fd=os.open(CLAIMS,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+def authorize():
+    need(os.getuid()==os.geteuid()==0 and Path(__file__)==SELF
+         and socket.gethostname().split(".")[0]=="KMJ-elite","PUBLIC_PROXY_ELITE_ROOT")
+    a=module("elite-private-milter-admission-contract.py")
+    service=module("elite-mail-public-proxy-service.py")
+    fence=module("elite-mail-public-proxy-fence.py")
+    egress=module("elite-mail-public-egress-fence.py")
+    pf=module("public-proxy-pinned-preflight.py")
+    gate=module("public-proxy-pinned-cutover-gate.py")
+    # Verify historic owner authority through the immutable original signed
+    # private admission; no trust in a newly supplied public key.
+    d,p,_,pins,old_until=a.original_authority()
+    admission=p.old("elite-private-runtime-install.py").load_admission()
+    with admission.trusted_file(admission.KEY,4096) as f:key=f.read(4097)
+    need(sha(key)==pins["owner_public_key_sha256"],"PUBLIC_PROXY_OWNER_KEY")
+    raw=read(DIR/"start-grant.json",0o400,8192)
+    sig=read(DIR/"start-grant.sig",0o400,64)
+    g=grant(raw,int(time.time()),sha(key));h=g["hashes"]
+    need(len(sig)==64 and g["expires_at"]<=old_until,"PUBLIC_PROXY_SIGNATURE_WINDOW")
+    with tempfile.TemporaryFile() as k,tempfile.TemporaryFile() as doc,tempfile.TemporaryFile() as s:
+        for stream,data in ((k,key),(doc,raw),(s,sig)):
+            stream.write(data);stream.flush();stream.seek(0)
+        admission.verify_signature(k,doc,s)
+    need(sha(read(SELF,0o444))==h["guard_sha256"] and
+         read(service.UNIT_PATH,0o644)==service.unit() and sha(service.unit())==h["unit_sha256"]
+         and read(service.CONFIG,0o644)==service.config() and sha(service.config())==h["config_sha256"]
+         and binary_hash(service.BINARY)==h["haproxy_binary_sha256"],"PUBLIC_PROXY_ARTIFACT_PIN")
+    preconditions(read(DIR/"precutover-report.json",0o400,65536),h["precutover_report_sha256"],gate)
+    # A separately reviewed driver must provide the exact rollback witness.
+    # This guard binds it; it cannot infer successful restore from a digest.
+    rollback=bound_evidence(read(DIR/"rollback-witness.json",0o400,65536),h["rollback_witness_sha256"])
+    need(type(rollback) is dict and rollback.get("scope")=="ACTUAL_PUBLIC_HANDOFF_ROLLBACK_REHEARSAL"
+         and rollback.get("source_sha")==SOURCE and rollback.get("incumbent_preserved") is True
+         and rollback.get("restore_verified") is True and rollback.get("public_cutover") is False,
+         "PUBLIC_PROXY_ROLLBACK_WITNESS")
+    backend_evidence(read(DIR/"native-backend-qa.json",0o400,65536),g,service)
+    inv=startup_unit(service);stopped_postfix();candidate(pf,g);fence_unit(h["fence_unit_sha256"])
+    uid=fence.identity();fence.verify_dedicated_idle(uid)
+    need(sha(fence.observe(uid))==h["proxy_fence_readback_sha256"],"PUBLIC_PROXY_FENCE_DRIFT")
+    def current():
+        grant(raw,int(time.time()),sha(key))
+        return read(DIR/"start-grant.json",0o400,8192)==raw and read(DIR/"start-grant.sig",0o400,64)==sig
+    need(current(),"PUBLIC_PROXY_GRANT_DRIFT")
+    egress.verify_existing(current,expected_blocks_sha256=h["egress_blocks_sha256"],
+                           expected_rules_sha256=h["egress_rules_sha256"])
+    # Actual backend sockets must still reject unrelated UIDs and deliver
+    # the expected CA/hostname/leaf on all SNI/no-SNI TLS modes.
+    fence.root_denied()
+    need(fence.run(["/usr/sbin/runuser","-u","nobody","--","/usr/bin/python3","-I","-B","-c",
+        fence.PROBE,"denied"],"PUBLIC_PROXY_UNRELATED_DENIAL",timeout=20)==b"DENIED\n",
+        "PUBLIC_PROXY_UNRELATED_DENIAL")
+    probe=run(["/usr/sbin/runuser","-u",service.ACCOUNT,"--","/usr/bin/python3","-I","-B",
+               str(service.SELF),"--probe-as-dedicated-account",h["certificate_leaf_sha256"]],
+              "PUBLIC_PROXY_BACKEND_RECHECK",timeout=150)
+    service.validate_probe_result(probe,h["certificate_leaf_sha256"])
+    need(current() and startup_unit(service)==inv,"PUBLIC_PROXY_FINAL_GRANT_DRIFT")
+    stopped_postfix();candidate(pf,g);fence_unit(h["fence_unit_sha256"])
+    need(fence.identity()==uid and sha(fence.observe(uid))==h["proxy_fence_readback_sha256"],
+         "PUBLIC_PROXY_FINAL_FENCE_DRIFT")
+    fence.verify_dedicated_idle(uid)
+    egress.verify_existing(current,expected_blocks_sha256=h["egress_blocks_sha256"],
+                           expected_rules_sha256=h["egress_rules_sha256"])
+    need(current(),"PUBLIC_PROXY_EXPIRED_BEFORE_CLAIM")
+    claim(g["nonce"],inv,raw)
+    print("KMJ_PUBLIC_PROXY_START=SIGNED_ONE_SHOT_GUARD_ONLY",flush=True)
+if __name__=="__main__":
+    try:
+        need(sys.argv[1:]==["--authorize-systemd-start"],"PUBLIC_PROXY_FIXED_OPERATION")
+        authorize()
+    except Exception as e:
+        code=str(e) if type(e) is Refused else type(e).__name__.upper()
+        if not re.fullmatch("[A-Z0-9_]{1,120}",code):code="PUBLIC_PROXY_REFUSED"
+        print("KMJ_PUBLIC_PROXY_START_BLOCKED="+code,flush=True)
+        sys.exit(2)
