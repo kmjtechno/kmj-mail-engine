@@ -20,6 +20,9 @@ import sys
 
 PUBLIC_IP="150.242.200.81"
 MAIL_HOST="mail.kmjtechno.com"
+# Must match the fenced dedicated UID in elite-mail-public-proxy-fence.py.
+# Never reuse the system-wide HAProxy identity or instance for public mail.
+PROXY_ACCOUNT="kmjmailproxy"
 API_BACKEND="127.0.0.1:38443"
 # Each HAProxy backend has its own Stalwart listener. The existing direct
 # private SMTP3527/IMAP3993 are deliberately NOT used for PROXY protocol.
@@ -64,11 +67,13 @@ def haproxy_config():
     lines=[
         "# REVIEW-ONLY. Not installed, not an activation authorization.",
         "# Requires verified PROXY-only Stalwart backend and source-UID firewall.",
+        "# Dedicated isolated HAProxy instance must drop to kmjmailproxy;",
+        "# never retarget the existing system HAProxy service.",
         "global",
         "    log /dev/log local0",
         "    maxconn 512",
-        "    user haproxy",
-        "    group haproxy",
+        "    user "+PROXY_ACCOUNT,
+        "    group "+PROXY_ACCOUNT,
         "    daemon",
         "",
         "defaults",
@@ -391,6 +396,7 @@ def proof_requirements():
         "dedicated_registry_listeners_exact_readback",
         "reviewed_nonroot_landlock_extra_bind_ports",
         "trusted_proxy_only_uid_firewall_confirmed",
+        "dedicated_mail_proxy_uid_matches_egress_fence",
         "real_client_ip_spf_antiabuse_preservation",
         "public_mail_hostname_certificate_pinned_and_renewal_verified",
         "public_no_sni_default_certificate_verified",
@@ -424,6 +430,9 @@ def plan():
     need(all("bind "+PUBLIC_IP+":"+str(spec[1]) in cfg and
              "server stalwart 127.0.0.1:"+str(spec[2])+" send-proxy-v2" in cfg
              for spec in TCP.values()),"EXACT_HAPROXY_PEERS")
+    need("    user "+PROXY_ACCOUNT in cfg and "    group "+PROXY_ACCOUNT in cfg
+         and "    user haproxy" not in cfg and "    group haproxy" not in cfg,
+         "PROXY_UID_FENCE_ACCOUNT_DRIFT")
     need("proxy_ssl_verify on;" in ng and
          "proxy_ssl_name "+MAIL_HOST+";" in ng,"JMAP_TLS_VERIFY")
     need(av["host"]=="127.0.0.1" and av["port"]==7357 and
