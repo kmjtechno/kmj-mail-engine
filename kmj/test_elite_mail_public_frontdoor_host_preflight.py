@@ -10,6 +10,7 @@ def load(name):
     spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
     mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
 m=load("elite-mail-public-frontdoor-host-preflight")
+EMPTY_AAAA_OK=";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 12345\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1\n;; QUESTION SECTION:\n;mail.kmjtechno.com. IN AAAA\n"
 
 class PublicPreflightTests(unittest.TestCase):
     def test_unit_identity_handles_socket_and_missing_haproxy(self):
@@ -46,6 +47,112 @@ class PublicPreflightTests(unittest.TestCase):
         r=m.dns_report(m.IP+"\n192.0.2.1\n","10 "+m.HOST+".\n20 other.example.\n",
              "other.example.\n",'"v=spf1 -ip4:'+m.IP+' -all"\n',"")
         self.assertFalse(any(r.values()))
+    def test_public_dns_current_softfail_monitor_is_not_advertised_as_enforcement(self):
+        # Current advertised public policy is not proof of strict DNS auth.
+        out=m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+            '"v=spf1 ip4:'+m.IP+' include:_spf.mx.cloudflare.net ~all"\n',
+            '"v=DMARC1; p=none; rua=mailto:rua@dmarc.example.test"\n',EMPTY_AAAA_OK)
+        self.assertTrue(out["mail_a_exact"])
+        self.assertTrue(out["mail_aaaa_absent"])
+        self.assertTrue(out["spf_explicit_elite_ip"])
+        self.assertTrue(out["dmarc_record_present"])
+        self.assertFalse(out["spf_hardfail_policy_advertised"])
+        self.assertFalse(out["dmarc_reject_policy_advertised"])
+        self.assertFalse(out["external_delivery_verified"])
+
+    def test_strict_dns_policy_never_substitutes_for_external_mailbox_proof(self):
+        out=m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+            '"v=spf1 ip4:'+m.IP+' -all"\n',
+            '"v=DMARC1; p=reject; rua=mailto:rua@dmarc.example.test"\n',EMPTY_AAAA_OK)
+        self.assertTrue(out["spf_hardfail_policy_advertised"])
+        self.assertTrue(out["dmarc_reject_policy_advertised"])
+        self.assertFalse(out["external_delivery_verified"])
+        self.assertTrue(out["mail_aaaa_absent"])
+        self.assertFalse(m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",
+            m.HOST+".\n",'"v=spf1 ip4:'+m.IP+' -all"\n',
+            '"v=DMARC1; p=reject"\n',None)["mail_aaaa_absent"])
+
+    def test_rogue_aaaa_and_duplicate_dmarc_policy_are_not_pass(self):
+        base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+              '"v=spf1 ip4:'+m.IP+' -all"\n')
+        out=m.dns_report(*base,'"v=DMARC1; p=reject"\n',"2001:db8::1\n")
+        self.assertFalse(out["mail_aaaa_absent"])
+        self.assertTrue(out["dmarc_reject_policy_advertised"])
+        forged=m.dns_report(*base,'"v=DMARC1; p=none; p=reject"\n',"")
+        self.assertTrue(forged["dmarc_record_present"])
+        self.assertFalse(forged["dmarc_reject_policy_advertised"])
+        duplicate=m.dns_report(*base,'"v=DMARC1; p=reject"\n"v=DMARC1; p=reject"\n',"")
+        self.assertFalse(duplicate["dmarc_record_present"])
+        self.assertFalse(duplicate["dmarc_reject_policy_advertised"])
+
+    def test_dmarc_rfc9989_testing_mode_and_historical_pct_are_not_reject(self):
+        base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+              '"v=spf1 ip4:'+m.IP+' -all"\n')
+        for policy in (
+            '"v=DMARC1; p=reject; t=y"\n',
+            '"v=DMARC1; p=reject; pct=0"\n',
+            '"v=DMARC1; p=reject; pct=50"\n',
+            '"v=DMARC1; p=reject; t=bogus"\n',
+            '"v=DMARC1; p=reject; t=n; t=y"\n',
+        ):
+            with self.subTest(policy=policy):
+                out=m.dns_report(*base,policy,"")
+                self.assertTrue(out["dmarc_record_present"])
+                self.assertFalse(out["dmarc_reject_policy_advertised"])
+        for policy in (
+            '"v=DMARC1; p=reject; t=n"\n',
+            '"v=DMARC1; p=reject; pct=100"\n',
+        ):
+            with self.subTest(policy=policy):
+                out=m.dns_report(*base,policy,"")
+                self.assertTrue(out["dmarc_reject_policy_advertised"])
+                self.assertFalse(out["external_delivery_verified"])
+
+    def test_spf_early_all_cannot_be_disguised_by_terminal_minus_all(self):
+        base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n")
+        for spf in (
+            '"v=spf1 ip4:'+m.IP+' +all -all"\n',
+            '"v=spf1 all ip4:'+m.IP+' -all"\n',
+            '"v=spf1 ip4:'+m.IP+' ~all -all"\n',
+        ):
+            with self.subTest(spf=spf):
+                out=m.dns_report(*base,spf,'"v=DMARC1; p=reject"\n',"")
+                self.assertTrue(out["spf_explicit_elite_ip"])
+                self.assertFalse(out["spf_hardfail_policy_advertised"])
+        good=m.dns_report(*base,'"v=spf1 ip4:'+m.IP+' -all"\n',
+                          '"v=DMARC1; p=reject"\n',"")
+        self.assertTrue(good["spf_hardfail_policy_advertised"])
+        self.assertFalse(good["external_delivery_verified"])
+
+    def test_silent_aaaa_is_not_proven_when_dns_rcode_is_unknown(self):
+        good=EMPTY_AAAA_OK
+        self.assertTrue(m.aaaa_empty_dns_confirmed(good))
+        for invalid in (
+            "", None,
+            good.replace("status: NOERROR","status: SERVFAIL"),
+            good.replace("status: NOERROR","status: REFUSED"),
+            good.replace("ANSWER: 0","ANSWER: 1"),
+            good+good,
+            "2001:db8::1\n",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(m.aaaa_empty_dns_confirmed(invalid))
+        self.assertFalse(m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",
+            m.HOST+".\n",'"v=spf1 ip4:'+m.IP+' -all"\n',
+            '"v=DMARC1; p=reject"\n',"")["mail_aaaa_absent"])
+
+    def test_public_aaaa_nodata_must_be_bound_to_exact_hostname_and_type(self):
+        self.assertTrue(m.aaaa_empty_dns_confirmed(EMPTY_AAAA_OK))
+        for tampered in (
+            EMPTY_AAAA_OK.replace("mail.kmjtechno.com.","other.example."),
+            EMPTY_AAAA_OK.replace(" IN AAAA"," IN A"),
+            EMPTY_AAAA_OK.replace(";; QUESTION SECTION:\n",""),
+            EMPTY_AAAA_OK.replace(";mail.kmjtechno.com. IN AAAA\n",""),
+            EMPTY_AAAA_OK+";mail.kmjtechno.com. IN AAAA\n",
+        ):
+            with self.subTest(tampered=tampered):
+                self.assertFalse(m.aaaa_empty_dns_confirmed(tampered))
+
     def test_queue_reports_counts_not_mail_addresses(self):
         raw=json.dumps({"queue_id":"TEST123","sender":"sender@example.test",
                         "recipients":[{"address":"recipient@example.test"}]})
