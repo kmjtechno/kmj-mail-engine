@@ -42,6 +42,7 @@ PINS={
     "elite-mail-public-proxy-service.py":"6e8c038aaee1ae7479e1a4902bffe22c8264e27b",
     "elite-mail-public-proxy-fence.py":"b1b9f9538b0dea802ccfceef15de4b550da92ede",
     "elite-mail-public-egress-fence.py":"3dd76a02e1f0cac8581a5cd6fec1e30ff78f7493",
+    "elite-mail-public-persistent-fence.py":"d76cfe5ac29eb6d12be2144b34c3777f12e25547",
     # Copy the exact reviewed preflight and gate as distinct immutable
     # public-proxy package inputs; later preflight PRs cannot change them.
     "public-proxy-pinned-preflight.py":"a3764cf201006cec8b503e2c632f080871444c56",
@@ -219,13 +220,48 @@ def startup_unit(service):
         need("argv[]="+argv+" ;" in d[field] or "argv[]= "+argv+" ;" in d[field],
              "PUBLIC_PROXY_SYSTEMD_ARGV")
     return inv
-def fence_unit(expected):
-    need(sha(read(FENCE_PATH,0o644,65536))==expected,"PUBLIC_PROXY_FENCE_UNIT_PIN")
+def validate_fence_receipt(raw,proxy_hash=None,egress_hash=None):
+    d=strict(raw)
+    need(type(d) is dict and set(d)=={"schema","proxy_restored","egress_restored",
+         "proxy_readback_sha256","egress_rules_sha256","both_exact_fences_verified",
+         "actual_native_restart_verified","actual_egress_qualification","external_delivery_verified",
+         "public_cutover","production_ready"} and d["schema"]=="KMJ_PERSISTENT_FENCE_READBACK_V1"
+         and type(d["proxy_restored"]) is bool and type(d["egress_restored"]) is bool
+         and d["both_exact_fences_verified"] is True
+         and all(d[k] is False for k in ("actual_native_restart_verified","actual_egress_qualification",
+            "external_delivery_verified","public_cutover","production_ready"))
+         and all(type(d[k]) is str and HEX.fullmatch(d[k]) for k in
+             ("proxy_readback_sha256","egress_rules_sha256"))
+         and (proxy_hash is None or d["proxy_readback_sha256"]==proxy_hash)
+         and (egress_hash is None or d["egress_rules_sha256"]==egress_hash),
+         "PUBLIC_PROXY_PERSISTENT_FENCE_RECEIPT")
+    return d
+def fence_unit(expected,proxy_hash=None,egress_hash=None):
+    persistent=module("elite-mail-public-persistent-fence.py")
+    raw=read(FENCE_PATH,0o644,65536)
+    need(raw==persistent.unit() and sha(raw)==expected,"PUBLIC_PROXY_FENCE_UNIT_PIN")
     d=systemd(FENCE_UNIT,("Id","LoadState","ActiveState","SubState","MainPID",
-                         "FragmentPath","DropInPaths","NeedDaemonReload"))
+                         "FragmentPath","DropInPaths","NeedDaemonReload","InvocationID",
+                         "Result","ExecMainStatus"))
+    inv=d.pop("InvocationID")
     need(d=={"Id":FENCE_UNIT,"LoadState":"loaded","ActiveState":"active",
         "SubState":"exited","MainPID":"0","FragmentPath":str(FENCE_PATH),
-        "DropInPaths":"","NeedDaemonReload":"no"},"PUBLIC_PROXY_PERSISTENT_FENCE_UNIT")
+        "DropInPaths":"","NeedDaemonReload":"no","Result":"success","ExecMainStatus":"0"}
+        and re.fullmatch("[a-f0-9]{32}",inv) and inv!="0"*32,
+        "PUBLIC_PROXY_PERSISTENT_FENCE_UNIT")
+    journal=persistent.RUNTIME/inv;parents(journal)
+    s=journal.lstat()
+    need(stat.S_ISDIR(s.st_mode) and s.st_uid==s.st_gid==0 and
+         stat.S_IMODE(s.st_mode)==0o700,"PUBLIC_PROXY_PERSISTENT_FENCE_JOURNAL")
+    names=sorted(p.name for p in journal.iterdir())
+    need(1<=len(names)<=64 and names==[str(i).zfill(3)+".json" for i in range(1,len(names)+1)],
+         "PUBLIC_PROXY_PERSISTENT_FENCE_JOURNAL")
+    receipt=validate_fence_receipt(read(journal/names[-1],0o400,65536),proxy_hash,egress_hash)
+    need(systemd(FENCE_UNIT,("InvocationID","ActiveState","Result"))==
+         {"InvocationID":inv,"ActiveState":"active","Result":"success"},
+         "PUBLIC_PROXY_PERSISTENT_FENCE_INVOCATION_DRIFT")
+    return receipt
+
 def candidate(preflight,g):
     s=preflight.unit(CANDIDATE);r=preflight.unit(RECOVERY);pid=g["candidate_pid"]
     need(s["LoadState"]=="loaded" and s["ActiveState"]=="active" and s["SubState"]=="running"
@@ -340,7 +376,7 @@ def prepare():
            egress_rules_sha256=rules_sha,certificate_leaf_sha256=leaf,
            native_backend_qa_sha256=sha(witness_raw))
     egress.verify_existing(stable,expected_blocks_sha256=blocks_sha,expected_rules_sha256=rules_sha)
-    fence_unit(h["fence_unit_sha256"])
+    fence_unit(h["fence_unit_sha256"],h["proxy_fence_readback_sha256"],h["egress_rules_sha256"])
     need(stable(),"PUBLIC_PROXY_PREPARE_FINAL_DRIFT")
     issued=int(time.time())
     need(issued+WINDOW<=old_until,"PUBLIC_PROXY_PREPARE_HISTORICAL_WINDOW")
@@ -378,7 +414,7 @@ def authorize():
     # This guard binds it; it cannot infer successful restore from a digest.
     rollback_evidence(read(DIR/"rollback-witness.json",0o400,65536),g)
     backend_evidence(read(DIR/"native-backend-qa.json",0o400,65536),g,service)
-    inv=startup_unit(service);stopped_postfix();candidate(pf,g);fence_unit(h["fence_unit_sha256"])
+    inv=startup_unit(service);stopped_postfix();candidate(pf,g);fence_unit(h["fence_unit_sha256"],h["proxy_fence_readback_sha256"],h["egress_rules_sha256"])
     uid=fence.identity();fence.verify_dedicated_idle(uid)
     need(sha(fence.observe(uid))==h["proxy_fence_readback_sha256"],"PUBLIC_PROXY_FENCE_DRIFT")
     def current():
@@ -398,7 +434,7 @@ def authorize():
               "PUBLIC_PROXY_BACKEND_RECHECK",timeout=150)
     service.validate_probe_result(probe,h["certificate_leaf_sha256"])
     need(current() and startup_unit(service)==inv,"PUBLIC_PROXY_FINAL_GRANT_DRIFT")
-    stopped_postfix();candidate(pf,g);fence_unit(h["fence_unit_sha256"])
+    stopped_postfix();candidate(pf,g);fence_unit(h["fence_unit_sha256"],h["proxy_fence_readback_sha256"],h["egress_rules_sha256"])
     need(fence.identity()==uid and sha(fence.observe(uid))==h["proxy_fence_readback_sha256"],
          "PUBLIC_PROXY_FINAL_FENCE_DRIFT")
     fence.verify_dedicated_idle(uid)
