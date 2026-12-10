@@ -19,7 +19,10 @@ concurrency:
 jobs:
   linux-community:
     if: github.repository == 'kmjtechno/kmj-mail-engine'
-    runs-on: ubuntu-latest
+    # Keep the candidate ABI aligned with the Elite Ubuntu 24.04 LTS host.
+    # ubuntu-latest moved to 26.04; exact-head job 149318523470 failed apt
+    # before compilation (no build-essential/clang/cmake/nasm candidate).
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CARGO_NET_RETRY: '3'
