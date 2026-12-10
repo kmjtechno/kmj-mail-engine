@@ -36,6 +36,7 @@ CERT=DIR/"kmj-public-fullchain.pem"
 KEY=DIR/"kmj-public-privkey.pem"
 CERT_NAME=CERT.name
 KEY_NAME=KEY.name
+REHEARSAL_UNIT="kmj-mail-public-credential-rehearsal.service"
 SOURCE="052c22c7e25eb66057a0c99593dc7804e4aadf2a"
 BIND=(3527,3528,3529,3530,3993,3994,38443)
 CONNECT=(55433,7357)
@@ -346,9 +347,10 @@ def authorize():
     # a new attempt. No automatic retries or removal of stale evidence.
     p.write(out,canonical(marker(own,raw,doc,g.invocation(),int(time.time()))),0o440,acct.pw_gid)
     print("KMJ_NATIVE_PREBIND_START=SIGNED_LOOPBACK_ONLY",flush=True)
-def credential(p,acct,name):
-    need(name in (CERT_NAME,KEY_NAME),"NATIVE_PREBIND_CREDENTIAL_SCOPE")
-    directory=Path("/run/credentials")/UNIT
+def credential(p,acct,name,unit=UNIT):
+    need(name in (CERT_NAME,KEY_NAME) and unit in (UNIT,REHEARSAL_UNIT),
+         "NATIVE_PREBIND_CREDENTIAL_SCOPE")
+    directory=Path("/run/credentials")/unit
     need(os.environ.get("CREDENTIALS_DIRECTORY")==str(directory),"NATIVE_PREBIND_CREDENTIAL_DIRECTORY")
     guard=p.old("elite-private-recovery-launch.py")
     fd=os.open(directory/name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -359,6 +361,66 @@ def credential(p,acct,name):
         raw=f.read(65537)
     need(len(raw)==s.st_size,"NATIVE_PREBIND_CREDENTIAL_DRIFT")
     return raw
+def credential_rehearsal_child(expected_cert,expected_key):
+    need(Path(__file__)==SELF and socket.gethostname().split(".")[0]=="KMJ-elite"
+         and type(expected_cert) is str and HEX.fullmatch(expected_cert)
+         and type(expected_key) is str and HEX.fullmatch(expected_key),
+         "NATIVE_PREBIND_REHEARSAL_CHILD_SCOPE")
+    acct=pwd.getpwnam("kmjmailprd")
+    need(os.getuid()==os.geteuid()==acct.pw_uid!=0 and os.getgid()==os.getegid()==acct.pw_gid
+         and Path("/proc/self/cgroup").read_text()=="0::/system.slice/"+REHEARSAL_UNIT+"\n",
+         "NATIVE_PREBIND_REHEARSAL_CHILD_IDENTITY")
+    g=module("elite-private-milter-durable-start.py")
+    profile=trusted(g.PROFILE,0o444)
+    need(sha(profile)==g.PROFILE_SHA,"NATIVE_PREBIND_PROFILE_PIN")
+    p=g.module(g.PROFILE,profile)
+    need(sha(credential(p,acct,CERT_NAME,REHEARSAL_UNIT))==expected_cert and
+         sha(credential(p,acct,KEY_NAME,REHEARSAL_UNIT))==expected_key,
+         "NATIVE_PREBIND_REHEARSAL_CREDENTIAL_DRIFT")
+    return b"KMJ_CREDENTIAL_REHEARSAL=EXACT_READ_ONLY_ACCESS\n"
+def rehearsal_argv(cert_hash,key_hash):
+    need(type(cert_hash) is str and HEX.fullmatch(cert_hash) and
+         type(key_hash) is str and HEX.fullmatch(key_hash),"NATIVE_PREBIND_REHEARSAL_HASH")
+    return ["/usr/bin/systemd-run","--quiet","--wait","--pipe","--collect","--unit="+REHEARSAL_UNIT,
+        "--property=Type=exec","--property=User=kmjmailprd","--property=Group=kmjmailprd",
+        "--property=NoNewPrivileges=yes","--property=CapabilityBoundingSet=",
+        "--property=AmbientCapabilities=","--property=PrivateNetwork=yes",
+        "--property=IPAddressDeny=any","--property=SocketBindDeny=any",
+        "--property=RestrictAddressFamilies=AF_UNIX","--property=PrivateTmp=yes",
+        "--property=PrivateDevices=yes","--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes","--property=ProtectKernelTunables=yes",
+        "--property=ProtectKernelModules=yes","--property=ProtectControlGroups=yes",
+        "--property=UMask=0077","--property=RuntimeMaxSec=30s",
+        "--property=LoadCredential="+CERT_NAME+":"+str(CERT),
+        "--property=LoadCredential="+KEY_NAME+":"+str(KEY),
+        "/usr/bin/python3","-I","-B",str(SELF),"--credential-rehearsal-child",cert_hash,key_hash]
+def rehearse_credentials(guard,*,expected_helper_sha256,expected_cert_sha256,expected_key_sha256):
+    """Actual transient systemd credential-access QA, not a native restart.
+
+    Invoked by the signed root maintenance driver. It cannot start mail,
+    open a network socket, read registry secrets or prove that the final
+    candidate's credential namespace already exists. The actual launcher
+    independently verifies the final unit's credential paths and contents.
+    """
+    need(os.getuid()==os.geteuid()==0 and Path(__file__)==SELF
+         and socket.gethostname().split(".")[0]=="KMJ-elite"
+         and callable(guard) and guard() is True,"NATIVE_PREBIND_REHEARSAL_AUTHORITY")
+    cert=trusted(CERT,0o400,65536);key=trusted(KEY,0o400,65536);own=trusted(SELF,0o444)
+    need(sha(own)==expected_helper_sha256 and sha(cert)==expected_cert_sha256
+         and sha(key)==expected_key_sha256,"NATIVE_PREBIND_REHEARSAL_PINS")
+    # Unique fixed transient unit; systemd rejects any existing collision.
+    # No external data or key bytes passed as args. Child output is fixed.
+    result=run(rehearsal_argv(expected_cert_sha256,expected_key_sha256),
+               "NATIVE_PREBIND_REHEARSAL_SYSTEMD",timeout=45)
+    need(result==b"KMJ_CREDENTIAL_REHEARSAL=EXACT_READ_ONLY_ACCESS\n"
+         and guard() is True and trusted(SELF,0o444)==own
+         and trusted(CERT,0o400,65536)==cert and trusted(KEY,0o400,65536)==key,
+         "NATIVE_PREBIND_REHEARSAL_DRIFT")
+    return {"scope":"ACTUAL_TRANSIENT_SYSTEMD_CREDENTIAL_ACCESS_ONLY",
+            "service_uid_read_only_credentials_verified":True,
+            "candidate_unit_credentials_verified":False,"native_restart_verified":False,
+            "public_cutover":False,"production_ready":False}
+
 def launch():
     need(Path(__file__)==SELF and socket.gethostname().split(".")[0]=="KMJ-elite","NATIVE_PREBIND_INSTALLED_CHILD")
     acct=pwd.getpwnam("kmjmailprd")
@@ -391,6 +453,8 @@ if __name__=="__main__":
         if sys.argv[1:]==["--render-dropin"]:print(dropin().decode("ascii"),end="")
         elif sys.argv[1:]==["--authorize-systemd-start"]:authorize()
         elif sys.argv[1:]==["--prebind-child"]:launch()
+        elif len(sys.argv)==4 and sys.argv[1]=="--credential-rehearsal-child":
+            sys.stdout.buffer.write(credential_rehearsal_child(sys.argv[2],sys.argv[3]));sys.stdout.buffer.flush()
         else:raise Refused("NATIVE_PREBIND_FIXED_OPERATION")
     except Exception as e:
         reason=str(e) if type(e) is Refused else type(e).__name__.upper()
