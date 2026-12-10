@@ -1,6 +1,8 @@
 """Offline public-frontdoor inventory tests. No real mail/host calls."""
 import importlib.util
 import json
+import subprocess
+import tempfile
 from pathlib import Path
 import unittest
 def load(name):
@@ -157,5 +159,20 @@ class PublicPreflightTests(unittest.TestCase):
             m.strict(b'{"scope":NaN}')
         with self.assertRaisesRegex(m.Refused,"SIGNATURE_FORMAT"):
             m.verify_owner_signature(b"key",b"grant",b"short")
+
+    def test_real_ed25519_signature_and_tamper_rejection(self):
+        # Disposable synthetic key only, no host credentials.
+        with tempfile.TemporaryDirectory() as tmp:
+            key=Path(tmp)/"key.pem"; msg=Path(tmp)/"grant.json"
+            msg.write_bytes(b'{"scope":"test-only"}')
+            def openssl(*args):
+                return subprocess.run(["/usr/bin/openssl",*map(str,args)],check=True,
+                    stdout=subprocess.PIPE,stderr=subprocess.PIPE).stdout
+            openssl("genpkey","-algorithm","ED25519","-out",key)
+            public=openssl("pkey","-in",key,"-pubout")
+            signature=openssl("pkeyutl","-sign","-inkey",key,"-rawin","-in",msg)
+            m.verify_owner_signature(public,msg.read_bytes(),signature)
+            with self.assertRaisesRegex(m.Refused,"OWNER_SIGNATURE"):
+                m.verify_owner_signature(public,b"changed",signature)
 
 if __name__=="__main__":unittest.main()
