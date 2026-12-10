@@ -10,7 +10,7 @@ def load(name):
     spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
     mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
 m=load("elite-mail-public-frontdoor-host-preflight")
-EMPTY_AAAA_OK=";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 12345\\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1\\n"
+EMPTY_AAAA_OK=";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 12345\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1\n"
 
 class PublicPreflightTests(unittest.TestCase):
     def test_unit_identity_handles_socket_and_missing_haproxy(self):
