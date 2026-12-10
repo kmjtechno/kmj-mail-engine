@@ -103,4 +103,59 @@ class PublicPreflightTests(unittest.TestCase):
         self.assertFalse(valid(dict(new,fresh_registry_readback_verified=True)))
         self.assertFalse(valid(dict(new,smtp=dict(smtp,eicar_data_code=250))))
         self.assertFalse(valid(new,old_doc=dict(old,public_cutover=True)))
+    def test_quiescent_receipt_requires_fresh_exact_signed_scope(self):
+        smtp={k:True for k in ("clean_mailbox_witness","rejected_mail_absent",
+            "jmap_clean_witness","jmap_rejected_mail_absent",
+            "actual_oversize_body_verified","oversize_declared_size_denied",
+            "unauthenticated_relay_denied","authenticated_relay_denied","unknown_recipient_denied",
+            "outage_verified")}
+        smtp.update(clean_data_code=250,eicar_data_code=503,oversize_data_code=552,public_cutover=False)
+        outage={"outage_data_code":451,"deferred_message_not_delivered":True,
+                "post_outage_clean_data_code":250,"post_outage_mailbox_verified":True,"public_cutover":False}
+        old={"scope":"ACTUAL_PRIVATE_NATIVE_MILTER_START_AND_SMTP","candidate_pid":456,
+             "durable_signed_restart_verified":True,"registry_readback_verified":True,
+             "fresh_backup_restore_verified":True,"smtp":smtp,"scanner_outage":outage,"public_cutover":False}
+        signed={"schema":1,"scope":m.QUIESCENT_GRANT_SCOPE,"host":"KMJ-elite","candidate_pid":789,
+                "candidate_instance_sha256":"d"*64,"staging_state_sha256":"e"*64,
+                "staging_unit_sha256":"f"*64,"helper_sha256":"0"*64,
+                "historical_activation_sha256":"a"*64,"historical_grant_sha256":"b"*64,
+                "historical_registry_sha256":"c"*64,"issued_at":900,"expires_at":1800}
+        signature=b"s"*64
+        raw=json.dumps(signed).encode()
+        current={"scope":m.QUIESCENT_SCOPE,"candidate_pid":789,"verified_at":1000,
+                 "historical_activation_sha256":"a"*64,"grant_sha256":"b"*64,
+                 "registry_receipt_sha256":"c"*64,"smtp":smtp,"scanner_outage":outage,
+                 "public_cutover":False,"production_ready":False,"fresh_registry_readback_verified":False,
+                 "staging_state_sha256":"e"*64,"candidate_instance_sha256":"d"*64,
+                 "quiescent_grant_sha256":m.sha(raw),"quiescent_signature_sha256":m.sha(signature),
+                 "quiescent_authorization_expires_at":1800}
+        def valid(doc=current,grant=signed,expected=signed,now=1000,pid=789,historical=old):
+            return m.valid_quiescent_receipt(doc,grant,raw,signature,expected,
+                historical,"a"*64,"b"*64,"c"*64,pid,now)
+        self.assertTrue(valid())
+        self.assertFalse(valid(now=1301))
+        self.assertFalse(valid(now=1800))
+        self.assertFalse(valid(pid=790))
+        self.assertFalse(valid(expected=dict(signed,candidate_instance_sha256="1"*64)))
+        self.assertFalse(valid(expected=dict(signed,staging_state_sha256="1"*64)))
+        self.assertFalse(valid(expected=dict(signed,helper_sha256="1"*64)))
+        self.assertFalse(valid(expected=dict(signed,expires_at=1700)))
+        self.assertFalse(valid(grant=dict(signed,issued_at=1001)))
+        self.assertFalse(valid(grant=dict(signed,schema=True)))
+        self.assertFalse(valid(doc=dict(current,quiescent_signature_sha256="1"*64)))
+        self.assertFalse(valid(doc=dict(current,quiescent_grant_sha256="1"*64)))
+        self.assertFalse(valid(doc=dict(current,public_cutover=True)))
+        self.assertFalse(valid(doc=dict(current,fresh_registry_readback_verified=True)))
+        self.assertFalse(valid(doc=dict(current,production_ready=True)))
+        self.assertFalse(valid(historical=dict(old,fresh_backup_restore_verified=False)))
+        self.assertFalse(m.valid_requalification_receipt(current,789,old,"a"*64,"b"*64,"c"*64,1000))
+
+    def test_public_preflight_strict_json_and_bad_signature(self):
+        with self.assertRaisesRegex(m.Refused,"DUPLICATE_JSON"):
+            m.strict(b'{"scope":1,"scope":2}')
+        with self.assertRaisesRegex(m.Refused,"NONFINITE_JSON"):
+            m.strict(b'{"scope":NaN}')
+        with self.assertRaisesRegex(m.Refused,"SIGNATURE_FORMAT"):
+            m.verify_owner_signature(b"key",b"grant",b"short")
+
 if __name__=="__main__":unittest.main()
