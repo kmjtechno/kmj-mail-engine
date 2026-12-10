@@ -135,6 +135,22 @@ def preconditions(raw,expected,gate):
     # Report is advisory. It is one digest in the separate signed grant;
     # it never becomes authority without independent owner review.
     return d
+def rollback_evidence(raw,g):
+    h=g["hashes"];d=bound_evidence(raw,h["rollback_witness_sha256"])
+    need(type(d) is dict and set(d)=={"schema","scope","source_sha","incumbent_preserved",
+         "restore_verified","public_cutover","postfix_instance_sha256","candidate_instance_sha256",
+         "backup_restore_receipt_sha256","incumbent_configuration_sha256","rollback_executor_sha256",
+         "verified_at"} and d["schema"]=="KMJ_PUBLIC_PROXY_ROLLBACK_WITNESS_V1"
+         and d["scope"]=="ACTUAL_PUBLIC_HANDOFF_ROLLBACK_REHEARSAL" and d["source_sha"]==SOURCE
+         and d["incumbent_preserved"] is True and d["restore_verified"] is True
+         and d["public_cutover"] is False
+         and d["postfix_instance_sha256"]==h["postfix_instance_sha256"]
+         and d["candidate_instance_sha256"]==h["candidate_instance_sha256"]
+         and type(d["verified_at"]) is int and g["issued_at"]-3600<=d["verified_at"]<=g["issued_at"]
+         and all(type(d[k]) is str and HEX.fullmatch(d[k]) for k in
+            ("backup_restore_receipt_sha256","incumbent_configuration_sha256","rollback_executor_sha256")),
+         "PUBLIC_PROXY_ROLLBACK_WITNESS")
+    return d
 def backend_evidence(raw,g,service):
     h=g["hashes"];d=bound_evidence(raw,h["native_backend_qa_sha256"])
     need(type(d) is dict and set(d)=={"schema","candidate_pid","candidate_instance_sha256",
@@ -276,11 +292,7 @@ def authorize():
     preconditions(read(DIR/"precutover-report.json",0o400,65536),h["precutover_report_sha256"],gate)
     # A separately reviewed driver must provide the exact rollback witness.
     # This guard binds it; it cannot infer successful restore from a digest.
-    rollback=bound_evidence(read(DIR/"rollback-witness.json",0o400,65536),h["rollback_witness_sha256"])
-    need(type(rollback) is dict and rollback.get("scope")=="ACTUAL_PUBLIC_HANDOFF_ROLLBACK_REHEARSAL"
-         and rollback.get("source_sha")==SOURCE and rollback.get("incumbent_preserved") is True
-         and rollback.get("restore_verified") is True and rollback.get("public_cutover") is False,
-         "PUBLIC_PROXY_ROLLBACK_WITNESS")
+    rollback_evidence(read(DIR/"rollback-witness.json",0o400,65536),g)
     backend_evidence(read(DIR/"native-backend-qa.json",0o400,65536),g,service)
     inv=startup_unit(service);stopped_postfix();candidate(pf,g);fence_unit(h["fence_unit_sha256"])
     uid=fence.identity();fence.verify_dedicated_idle(uid)
