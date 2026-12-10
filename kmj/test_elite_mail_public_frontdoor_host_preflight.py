@@ -84,6 +84,45 @@ class PublicPreflightTests(unittest.TestCase):
         self.assertFalse(duplicate["dmarc_record_present"])
         self.assertFalse(duplicate["dmarc_reject_policy_advertised"])
 
+    def test_dmarc_rfc9989_testing_mode_and_historical_pct_are_not_reject(self):
+        base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+              '"v=spf1 ip4:'+m.IP+' -all"\n')
+        for policy in (
+            '"v=DMARC1; p=reject; t=y"\n',
+            '"v=DMARC1; p=reject; pct=0"\n',
+            '"v=DMARC1; p=reject; pct=50"\n',
+            '"v=DMARC1; p=reject; t=bogus"\n',
+            '"v=DMARC1; p=reject; t=n; t=y"\n',
+        ):
+            with self.subTest(policy=policy):
+                out=m.dns_report(*base,policy,"")
+                self.assertTrue(out["dmarc_record_present"])
+                self.assertFalse(out["dmarc_reject_policy_advertised"])
+        for policy in (
+            '"v=DMARC1; p=reject; t=n"\n',
+            '"v=DMARC1; p=reject; pct=100"\n',
+        ):
+            with self.subTest(policy=policy):
+                out=m.dns_report(*base,policy,"")
+                self.assertTrue(out["dmarc_reject_policy_advertised"])
+                self.assertFalse(out["external_delivery_verified"])
+
+    def test_spf_early_all_cannot_be_disguised_by_terminal_minus_all(self):
+        base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n")
+        for spf in (
+            '"v=spf1 ip4:'+m.IP+' +all -all"\n',
+            '"v=spf1 all ip4:'+m.IP+' -all"\n',
+            '"v=spf1 ip4:'+m.IP+' ~all -all"\n',
+        ):
+            with self.subTest(spf=spf):
+                out=m.dns_report(*base,spf,'"v=DMARC1; p=reject"\n',"")
+                self.assertTrue(out["spf_explicit_elite_ip"])
+                self.assertFalse(out["spf_hardfail_policy_advertised"])
+        good=m.dns_report(*base,'"v=spf1 ip4:'+m.IP+' -all"\n',
+                          '"v=DMARC1; p=reject"\n',"")
+        self.assertTrue(good["spf_hardfail_policy_advertised"])
+        self.assertFalse(good["external_delivery_verified"])
+
     def test_queue_reports_counts_not_mail_addresses(self):
         raw=json.dumps({"queue_id":"TEST123","sender":"sender@example.test",
                         "recipients":[{"address":"recipient@example.test"}]})
