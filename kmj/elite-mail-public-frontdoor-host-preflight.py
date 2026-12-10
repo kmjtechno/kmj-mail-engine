@@ -1,12 +1,15 @@
 #!/usr/bin/python3
 """Fixed, read-only public mail frontdoor inventory for ELITE.
 
-No DNS record change, SMTP submission, queue mutation, file write, private
-key read, service stop/start or public cutover. The private candidate cannot
+No DNS record change, SMTP submission, queue mutation, persistent file write,
+private TLS key export, service stop/start or public cutover. Explicit signed
+quiescent evidence mode revalidates root-only historical authority and read-only
+PG isolation using the pinned prepare helper (temporary root-only pgpass). The private candidate cannot
 be promoted by an inventory result. Explicit signed public admission,
 TLS handoff, native egress, history/queue reconciliation and Platform
 authority switch remain separate mandatory gates.
 """
+import argparse
 import hashlib
 import ipaddress
 import json
@@ -31,6 +34,16 @@ RECEIPT=Path("/etc/kmj-mail-engine/production-candidate/native-milter-admission/
 REQUAL=RECEIPT.with_name("private-requalification.json")
 GRANT=RECEIPT.with_name("grant.json")
 REGISTRY=RECEIPT.with_name("registry-receipt.json")
+QUIESCENT=RECEIPT.with_name("private-requalification-quiescent.json")
+OWNER_PUBLIC_KEY=Path("/etc/kmj-mail-engine/staging/owner-ed25519.pub")
+HELPER="elite-private-milter-requalification.py"
+INSTALLER="elite-private-milter-install.py"
+HELPER_BLOB="53f9772571e8f269c2ae5731227a09fd299e9081"
+INSTALLER_BLOB="3d3ab5029d5e07fe11bb94cdca542595bf72acb1"
+QUIESCENT_SCOPE="CURRENT_PRIVATE_SMTP_QUIESCENT_STAGING_ONLY"
+QUIESCENT_GRANT_SCOPE="OWNER_PRIVATE_SMTP_QA_WITH_QUIESCENT_STAGING_V1"
+HEX=re.compile("[a-f0-9]{64}")
+
 SOURCE="052c22c7e25eb66057a0c99593dc7804e4aadf2a"
 RUNTIME=Path("/opt/kmj-mail-engine/production-candidate/releases")/SOURCE/"kmj-mail-engine"
 BINARY="dba2b19755befab74ac06ff40c9930f1bde2b30bc3a2e4f0958c45cab8c82b33"
@@ -192,7 +205,8 @@ def queue_counts(raw):
         need(count<=10000 and recipients<=100000,"PREFLIGHT_QUEUE_BOUND")
     return {"messages":count,"recipients":recipients,"empty":count==recipients==0,
             "retry_window_reconciled":False}
-def trusted_receipt(path):
+def trusted_bytes(path,modes,maximum):
+    need(path.is_absolute(),"PREFLIGHT_ABSOLUTE_PATH")
     for parent in reversed(path.parents):
         s=parent.lstat()
         need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,
@@ -201,10 +215,157 @@ def trusted_receipt(path):
     with os.fdopen(fd,"rb") as f:
         s=os.fstat(f.fileno())
         need(stat.S_ISREG(s.st_mode) and s.st_uid==s.st_gid==0 and s.st_nlink==1 and
-             stat.S_IMODE(s.st_mode)==0o400 and 0<s.st_size<=16384,"PREFLIGHT_RECEIPT_FILE")
-        raw=f.read(16385)
+             stat.S_IMODE(s.st_mode) in modes and 0<s.st_size<=maximum,
+             "PREFLIGHT_RECEIPT_FILE")
+        raw=f.read(maximum+1)
         need(len(raw)==s.st_size,"PREFLIGHT_RECEIPT_SIZE")
-    return json.loads(raw),hashlib.sha256(raw).hexdigest()
+    return raw
+
+def strict(raw):
+    def unique(pairs):
+        result={}
+        for k,v in pairs:
+            need(k not in result,"PREFLIGHT_DUPLICATE_JSON")
+            result[k]=v
+        return result
+    def invalid(_):raise Refused("PREFLIGHT_NONFINITE_JSON")
+    return json.loads(raw,object_pairs_hook=unique,parse_constant=invalid)
+
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+def blob(raw):return hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+def trusted_receipt(path):
+    raw=trusted_bytes(path,(0o400,),16384)
+    return strict(raw),sha(raw)
+
+def process_instance(pid):
+    raw=(Path("/proc")/str(pid)/"stat").read_bytes()
+    fields=raw.rsplit(b")",1)[-1].split()
+    boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    need(len(raw)<=8192 and len(fields)>19 and fields[19].isdigit()
+         and re.fullmatch("[a-f0-9-]{36}",boot),"PREFLIGHT_PROCESS_INSTANCE")
+    return sha(boot.encode()+b":"+fields[19])
+
+def valid_quiescent_receipt(doc, signed, signed_raw, signature, expected,
+                            historical, old_digest, grant_digest, registry_digest, pid, now):
+    if type(doc) is not dict or type(signed) is not dict or type(expected) is not dict:
+        return False
+    grant_fields={"schema","scope","host","candidate_pid","candidate_instance_sha256",
+        "staging_state_sha256","staging_unit_sha256","helper_sha256",
+        "historical_grant_sha256","historical_registry_sha256","historical_activation_sha256",
+        "issued_at","expires_at"}
+    extra={"staging_state_sha256","candidate_instance_sha256","quiescent_grant_sha256",
+           "quiescent_signature_sha256","quiescent_authorization_expires_at"}
+    receipt_fields={"scope","candidate_pid","verified_at","historical_activation_sha256",
+        "registry_receipt_sha256","grant_sha256","smtp","scanner_outage","public_cutover",
+        "fresh_registry_readback_verified","production_ready"}|extra
+    if set(signed)!=grant_fields or set(expected)!=grant_fields or set(doc)!=receipt_fields:
+        return False
+    if (type(signed["schema"]) is not int or signed["schema"]!=1
+        or signed["scope"]!=QUIESCENT_GRANT_SCOPE or signed["host"]!="KMJ-elite"
+        or type(signed["candidate_pid"]) is not int or signed["candidate_pid"]!=pid
+        or doc["scope"]!=QUIESCENT_SCOPE):
+        return False
+    if any(type(signed[k]) is not str or not HEX.fullmatch(signed[k]) for k in
+           grant_fields-{"schema","scope","host","candidate_pid","issued_at","expires_at"}):
+        return False
+    if any(type(signed[k]) is not type(expected[k]) or signed[k]!=expected[k]
+           for k in grant_fields-{"issued_at","expires_at"}):
+        return False
+    issued,expires,observed=signed["issued_at"],signed["expires_at"],doc["verified_at"]
+    if not (all(type(v) is int for v in (issued,expires,observed,now,expected["issued_at"],expected["expires_at"]))
+            and 0<issued<=observed<=now+5 and now-300<=observed
+            and observed<expires and now<expires<=min(issued+900,expected["expires_at"])
+            and type(doc["quiescent_authorization_expires_at"]) is int
+            and doc["quiescent_authorization_expires_at"]==expires):
+        return False
+    if any(doc[k]!=v for k,v in (
+            ("staging_state_sha256",signed["staging_state_sha256"]),
+            ("candidate_instance_sha256",signed["candidate_instance_sha256"]),
+            ("quiescent_grant_sha256",sha(signed_raw)),
+            ("quiescent_signature_sha256",sha(signature)))):
+        return False
+    if any(signed[k]!=v for k,v in (
+            ("historical_grant_sha256",grant_digest),
+            ("historical_registry_sha256",registry_digest),
+            ("historical_activation_sha256",old_digest))):
+        return False
+    # Reuse only the existing historical + current SMTP evidence validation.
+    # This does not assert a fresh registry readback or fresh backup/restore.
+    legacy={k:v for k,v in doc.items() if k not in extra}
+    legacy["scope"]="CURRENT_PRIVATE_SMTP_REQUALIFICATION_ONLY"
+    return valid_requalification_receipt(legacy,pid,historical,old_digest,
+                                         grant_digest,registry_digest,now)
+
+def verify_owner_signature(key,raw,signature):
+    # Use anonymous memory descriptors, not persistent credential files or shell.
+    need(0<len(key)<=4096 and len(signature)==64,"PREFLIGHT_SIGNATURE_FORMAT")
+    fds=[]
+    try:
+        for data in (key,raw,signature):
+            fd=os.memfd_create("kmj-public-proof",os.MFD_CLOEXEC)
+            fds.append(fd)
+            with os.fdopen(os.dup(fd),"wb") as stream:
+                stream.write(data)
+            os.lseek(fd,0,os.SEEK_SET)
+        paths=["/proc/self/fd/"+str(fd) for fd in fds]
+        def openssl(args):
+            r=subprocess.run([TOOLS["openssl"],*args],stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=ENV,
+                timeout=10,pass_fds=tuple(fds),check=False)
+            need(r.returncode==0 and len(r.stdout)<=4096,"PREFLIGHT_OWNER_SIGNATURE")
+            return r.stdout
+        der=openssl(["pkey","-pubin","-in",paths[0],"-outform","DER"])
+        need(len(der)==44 and der.startswith(bytes.fromhex("302a300506032b6570032100")),
+             "PREFLIGHT_OWNER_ED25519")
+        for fd in fds:os.lseek(fd,0,os.SEEK_SET)
+        openssl(["pkeyutl","-verify","-pubin","-inkey",paths[0],"-rawin",
+                 "-in",paths[1],"-sigfile",paths[2]])
+    finally:
+        for fd in fds:os.close(fd)
+
+def quiescent_evidence(directory,pid):
+    # Explicit opt-in; only the exact reviewed root-local helper may run.
+    # Its prepare operation rechecks original signed authority, read-only PG
+    # isolation (temporary root-only pgpass), process and staging protection.
+    need(directory.parent==Path("/root") and re.fullmatch(
+        r"kmj-mail-requal-v3\.[A-Za-z0-9]{6,32}",directory.name),"PREFLIGHT_EVIDENCE_DIRECTORY")
+    ds=directory.lstat()
+    need(stat.S_ISDIR(ds.st_mode) and ds.st_uid==ds.st_gid==0 and
+         stat.S_IMODE(ds.st_mode)==0o700,"PREFLIGHT_EVIDENCE_DIRECTORY")
+    specs={directory/HELPER:((0o600,),262144),
+           directory/INSTALLER:((0o600,),262144),
+           directory/"quiescent-staging-grant.json":((0o400,),8192),
+           directory/"quiescent-staging-grant.sig":((0o400,),64),
+           RECEIPT:((0o400,),16384),GRANT:((0o400,),8192),
+           REGISTRY:((0o400,),8192),QUIESCENT:((0o400,),16384),
+           OWNER_PUBLIC_KEY:((0o400,0o444,0o600,0o644),4096)}
+    files={p:trusted_bytes(p,*spec) for p,spec in specs.items()}
+    need(blob(files[directory/HELPER])==HELPER_BLOB and
+         blob(files[directory/INSTALLER])==INSTALLER_BLOB,"PREFLIGHT_REQUAL_HELPER_PIN")
+    old=strict(files[RECEIPT]);grant=strict(files[GRANT]);doc=strict(files[QUIESCENT])
+    raw=files[directory/"quiescent-staging-grant.json"]
+    signature=files[directory/"quiescent-staging-grant.sig"]
+    signed=strict(raw)
+    need(type(grant) is dict and grant.get("owner_public_key_sha256")==sha(files[OWNER_PUBLIC_KEY]),
+         "PREFLIGHT_OWNER_KEY_PIN")
+    verify_owner_signature(files[OWNER_PUBLIC_KEY],raw,signature)
+    result=run(["/usr/bin/python3","-I","-B",str(directory/HELPER),
+                "--prepare-quiescent-staging-authorization","--confirm",
+                "OWNER_PREPARE_PRIVATE_QUIESCENT_QA"],timeout=120)
+    lines=result.splitlines()
+    need(len(lines)==2 and lines[0]=="KMJ_MAIL_PRODUCTION_CANDIDATE_PG_ISOLATION=PASS",
+         "PREFLIGHT_REQUAL_AUTHORITY")
+    expected=strict(lines[1])
+    need(type(expected) is dict and expected.get("helper_sha256")==sha(files[directory/HELPER])
+         and expected.get("candidate_instance_sha256")==process_instance(pid),
+         "PREFLIGHT_REQUAL_PROCESS_PIN")
+    need(valid_quiescent_receipt(doc,signed,raw,signature,expected,old,
+        sha(files[RECEIPT]),sha(files[GRANT]),sha(files[REGISTRY]),pid,int(time.time())),
+        "PREFLIGHT_QUIESCENT_RECEIPT_INVALID_OR_EXPIRED")
+    need(all(trusted_bytes(p,*specs[p])==raw for p,raw in files.items()),
+         "PREFLIGHT_REQUAL_EVIDENCE_DRIFT")
+    return sha(files[QUIESCENT]),doc["candidate_instance_sha256"],doc["verified_at"],signed["expires_at"]
+
 def valid_private_receipt(doc,pid):
     if not (type(doc) is dict and doc.get("scope")=="ACTUAL_PRIVATE_NATIVE_MILTER_START_AND_SMTP" and
         type(doc.get("candidate_pid")) is int and doc["candidate_pid"]==pid and pid>1 and
@@ -250,7 +411,7 @@ def incumbent_tls():
         cert=s.sock.getpeercert()
         return {"local_incumbent_smtp_tls_hostname_chain_verified":bool(cert),
                 "native_certificate_handoff_verified":False}
-def collect():
+def collect(quiescent_directory=None):
     tools={k:installed(v) for k,v in TOOLS.items()}
     states={n:unit(n) for n in UNITS}
     pid=int(states[CANDIDATE]["MainPID"])
@@ -299,6 +460,19 @@ def collect():
         except (OSError,ValueError,smtplib.SMTPException,Refused):
             report["incumbent_tls"]={"local_incumbent_smtp_tls_hostname_chain_verified":False,
                                       "native_certificate_handoff_verified":False}
+    if quiescent_directory is not None:
+        # Do not silently fall back to an old receipt when explicitly asked
+        # to verify the new evidence. Other public release gates stay closed.
+        need(report["candidate_binary_verified"] and observed["private_candidate_listeners_exact"],
+             "PREFLIGHT_QUIESCENT_CANDIDATE")
+        digest,instance,verified,expires=quiescent_evidence(quiescent_directory,pid)
+        report["private_smtp_receipt_verified"]=True
+        report["private_smtp_receipt_sha256"]=digest
+        report["private_smtp_receipt_kind"]="CURRENT_PID_SIGNED_QUIESCENT_STAGING"
+        report["fresh_registry_readback_verified"]=False
+        report["quiescent_staging_authorized"]=True
+        need(process_instance(pid)==instance and int(time.time())-300<=verified
+             and int(time.time())<expires,"PREFLIGHT_QUIESCENT_FINAL_DRIFT")
     need({n:unit(n) for n in UNITS}==states,"PREFLIGHT_UNIT_DRIFT")
     need(listener_report(listeners(run([TOOLS["ss"],"-H","-ltnp"])),pid,
          incumbent_pid(states))==observed,"PREFLIGHT_LISTENER_DRIFT")
@@ -314,9 +488,13 @@ def collect():
     return report
 if __name__=="__main__":
     try:
-        need(sys.argv[1:]==["--preflight"] and os.getuid()==os.geteuid()==0 and
+        parser=argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--preflight",action="store_true")
+        parser.add_argument("--quiescent-evidence-dir",type=Path)
+        args=parser.parse_args()
+        need(args.preflight and os.getuid()==os.geteuid()==0 and
              socket.gethostname().split(".")[0]=="KMJ-elite","PREFLIGHT_ELITE_ROOT")
-        print(json.dumps(collect(),sort_keys=True),flush=True)
+        print(json.dumps(collect(args.quiescent_evidence_dir),sort_keys=True),flush=True)
     except Exception as e:
         reason=str(e)
         if not re.fullmatch("[A-Z0-9_]{1,128}",reason):reason=type(e).__name__.upper()
