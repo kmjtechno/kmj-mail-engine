@@ -109,7 +109,9 @@ def file_digest(path,maximum):
     with trusted(path,(0o600,0o400),maximum) as f:
         st=os.fstat(f.fileno())
         digest=hashlib.file_digest(f,"sha256").hexdigest()
-        need(os.fstat(f.fileno())==st,"IMPORT_FILE_DRIFT")
+        after=os.fstat(f.fileno())
+        fields=("st_dev","st_ino","st_size","st_mtime_ns","st_ctime_ns","st_mode","st_uid","st_gid","st_nlink")
+        need(all(getattr(after,k)==getattr(st,k) for k in fields),"IMPORT_FILE_DRIFT")
         return digest
 def write_new(path,raw):
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
