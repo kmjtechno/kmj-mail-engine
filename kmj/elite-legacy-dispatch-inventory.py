@@ -82,13 +82,13 @@ def retry_policy(values):
 def read_retry():
     return retry_policy({k:run([POSTCONF,"-h",k],"DISPATCH_POSTCONF",maximum=256,
                                timeout=5).decode("ascii").strip() for k in RETRY_FIELDS})
-def queue_counts(raw,now,window):
+def queue_inventory(raw,now,window):
     need(type(raw) is bytes and len(raw)<=32*1024*1024 and type(now) is int and
          type(window) is int and 0<window<=MAX_AGE,"DISPATCH_QUEUE_SCOPE")
     counters={"messages":0,"recipients":0,"within_retry_window":0,
               "older_than_retry_window":0,"unknown_age":0,"active":0,
               "deferred":0,"hold":0,"other_queue":0}
-    seen=set()
+    seen=set();membership=[]
     for line in raw.splitlines():
         need(0<len(line)<=1048576,"DISPATCH_QUEUE_ROW_BOUND")
         d=strict(line)
@@ -104,12 +104,19 @@ def queue_counts(raw,now,window):
         key=name if type(name) is str and name in ("active","deferred","hold") else "other_queue"
         counters[key]+=1
         arrival=d.get("arrival_time")
+        # Keep queue IDs local. Compare membership/position internally so
+        # equal aggregate counts cannot hide a different delivery set.
+        membership.append((d["queue_id"],key,arrival if type(arrival) is int else None,
+                           len(d["recipients"])))
         if type(arrival) is not int or not 0<arrival<=now:
             counters["unknown_age"]+=1
         elif now-arrival>window:counters["older_than_retry_window"]+=1
         else:counters["within_retry_window"]+=1
     counters["empty"]=counters["messages"]==counters["recipients"]==0
-    return counters
+    pin=hashlib.sha256(json.dumps(sorted(membership),separators=(",",":")).encode()).digest()
+    return counters,pin
+def queue_counts(raw,now,window):
+    return queue_inventory(raw,now,window)[0]
 DB_KEYS=frozenset(("native_queued","native_submitting","native_failed",
     "native_blocked","native_mta_accepted","native_mta_accepted_recent",
     "native_mta_accepted_missing_timestamp","native_unknown_state",
@@ -201,8 +208,8 @@ def unit(name):
          ("active","inactive","failed","activating","deactivating")
          and re.fullmatch("[a-z-]{1,32}",d["SubState"]),"DISPATCH_UNIT_IDENTITY")
     return {"active":d["ActiveState"],"substate":d["SubState"]}
-def report(retry,first,second,db,units):
-    need(set(units)==set(UNITS),"DISPATCH_UNIT_SCOPE")
+def report(retry,first,second,db,units,membership_stable):
+    need(set(units)==set(UNITS) and type(membership_stable) is bool,"DISPATCH_UNIT_SCOPE")
     # Observations are not an exclusive drain or a freeze. Even if the
     # two queue observations match, in-flight and historic delivery still
     # require a signed reconciliation. Never auto-retry a failed submission.
@@ -210,7 +217,7 @@ def report(retry,first,second,db,units):
     review=[]
     for label,condition in (
         ("POSTFIX_QUEUE_PRESENT",not first["empty"] or not second["empty"]),
-        ("POSTFIX_QUEUE_CHANGED",first!=second),
+        ("POSTFIX_QUEUE_CHANGED",first!=second or not membership_stable),
         ("NATIVE_QUEUED_OR_SUBMITTING",db["native_queued"]+db["native_submitting"]>0),
         ("NATIVE_FAILURE_OR_UNKNOWN",db["native_failed"]+db["native_blocked"]+
           db["native_unknown_state"]+db["external_sent_missing_state"]>0),
@@ -225,7 +232,8 @@ def report(retry,first,second,db,units):
         "retry_policy_seconds":retry,"postfix_before":first,"postfix_after":second,
         "platform_database_counts":db,"known_units":units,
         "manual_reconciliation_reasons":review,
-        "observations_stable":first==second,
+        "aggregate_queue_counts_stable":first==second,
+        "queue_membership_stable":membership_stable,
         "all_queue_backends_and_schedulers_verified":False,
         "dispatch_workers_frozen":False,"retry_window_reconciled":False,
         "recipient_delivery_verified":False,"host_mutation":False,
@@ -238,11 +246,11 @@ def collect():
     window=max(retry["maximal_queue_lifetime"],retry["bounce_queue_lifetime"])
     def postfix():
         raw=run([POSTQUEUE,"-j"],"DISPATCH_POSTQUEUE",maximum=32*1024*1024,timeout=30)
-        return queue_counts(raw,int(time.time()),window)
-    first=postfix();db=read_database(window);second=postfix()
+        return queue_inventory(raw,int(time.time()),window)
+    first,pin1=postfix();db=read_database(window);second,pin2=postfix()
     need(read_retry()==retry and {name:unit(name) for name in UNITS}==initial_units,
          "DISPATCH_HOST_STATE_DRIFT")
-    return report(retry,first,second,db,initial_units)
+    return report(retry,first,second,db,initial_units,pin1==pin2)
 if __name__=="__main__":
     try:
         need(sys.argv[1:]==["--read-only"],"DISPATCH_FIXED_ARGUMENT")
