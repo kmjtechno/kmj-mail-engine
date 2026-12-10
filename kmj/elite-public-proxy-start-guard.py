@@ -44,7 +44,7 @@ PINS={
     "elite-mail-public-egress-fence.py":"3dd76a02e1f0cac8581a5cd6fec1e30ff78f7493",
     # Copy the exact reviewed preflight and gate as distinct immutable
     # public-proxy package inputs; later preflight PRs cannot change them.
-    "public-proxy-pinned-preflight.py":"134efd65e8a27b321a458a13e93a427c34612773",
+    "public-proxy-pinned-preflight.py":"a3764cf201006cec8b503e2c632f080871444c56",
     "public-proxy-pinned-cutover-gate.py":"58c104fd2cb18ac12e30ff887806ae5d157a9ccd",
 }
 HASHES=frozenset(("owner_public_key_sha256","guard_sha256","unit_sha256",
