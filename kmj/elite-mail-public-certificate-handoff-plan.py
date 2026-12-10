@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Source-only, fixed-name KMJ public TLS certificate handoff contract.
+"""Source-only preview of reviewed in-place KMJ public TLS certificate handoff.
 
 This module never opens a certificate, private key, socket or privileged
 process and never deploys or modifies Postfix, Stalwart, DNS or systemd.
@@ -12,7 +12,7 @@ import sys
 HOST="mail.kmjtechno.com"
 PUBLIC_FINGERPRINT="ba79b9022978bff73631bcd9586c768ec008811ddf9784a510560b230fc11e7d"
 PRIVATE_FINGERPRINT="286b125a88e17159c853ccebaad36ae2d4bbfe4b9e8ad3f08be9fd91d48c2a1a"
-PUBLIC_DIR="/etc/kmj-mail-engine/production-candidate/public-tls"
+CREDENTIALS="/run/credentials/kmj-mail-engine-production-candidate.service/"
 PRIVATE_CA="/etc/kmj-mail-engine/production-candidate/tls/ca.pem"
 
 class Refused(ValueError):pass
@@ -24,8 +24,8 @@ def plan():
              (PUBLIC_FINGERPRINT,PRIVATE_FINGERPRINT)) and
          PUBLIC_FINGERPRINT!=PRIVATE_FINGERPRINT,"CERT_FINGERPRINT_SCOPE")
     cert={
-        "certificate":{"@type":"File","filePath":PUBLIC_DIR+"/fullchain.pem"},
-        "privateKey":{"@type":"File","filePath":PUBLIC_DIR+"/privkey.pem"},
+        "certificate":{"@type":"File","filePath":CREDENTIALS+"kmj-public-fullchain.pem"},
+        "privateKey":{"@type":"File","filePath":CREDENTIALS+"kmj-public-privkey.pem"},
     }
     return {
         "scope":"SOURCE_ONLY_PUBLIC_CERT_OWNER_SIGNED_HANDOFF_REQUIRED",
@@ -35,8 +35,11 @@ def plan():
         "private_backend_ca":PRIVATE_CA,
         "private_backend_ca_remains_separate":True,
         "proposed_stalwart_certificate_object":cert,
+        "certificate_update_mode":"EXISTING_DEFAULT_CERTIFICATE_IN_PLACE_ONLY",
+        "creating_duplicate_san_certificate_forbidden":True,
+        "systemd_credential_filenames_exact_reviewed_transaction":True,
         "default_certificate_selection_field":"SystemSettings.defaultCertificateId",
-        "default_certificate_id_must_match_created_public_cert":True,
+        "default_certificate_id_must_match_existing_cert":True,
         "sni_exact_name_must_select_public_leaf":True,
         "no_sni_must_select_public_leaf":True,
         "existing_private_leaf_cannot_override_public_sni":True,

@@ -1,6 +1,7 @@
 """Offline public TLS handoff safety tests: zero host, keys or network."""
 import importlib.util
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import unittest
 
@@ -22,7 +23,7 @@ def fixture():
         native_proxy_source_ip_verified=True,legacy_queue_history_reconciled=True,
         reviewed_rollback_verified=True,owner_signed_cutover_admission=True,
         native_public_external_inbound_outbound_verified=False)
-def report(d):return m.report(json.dumps(d).encode())
+def report(d):return m.report(json.dumps(d).encode(),now_utc=datetime(2026,12,10,tzinfo=timezone.utc))
 class PublicTlsHandoff(unittest.TestCase):
     def test_private_ca_same_hostname_blocks_sni_despite_no_sni_pass(self):
         d=fixture()
@@ -56,6 +57,27 @@ class PublicTlsHandoff(unittest.TestCase):
         out=report(d)
         self.assertIn("no_sni_selects_public_leaf",out["pre_missing"])
         self.assertIn("public_certificate_trusted_and_file_backed",out["pre_missing"])
+    def test_public_leaf_expiry_is_a_required_precheck(self):
+        d=fixture()
+        expires=datetime(2027,2,24,4,57,41,tzinfo=timezone.utc)
+        before=m.report(json.dumps(d).encode(),now_utc=expires-timedelta(seconds=1))
+        self.assertTrue(before["pre_checks"]["public_leaf_not_expired"])
+        for clock in (expires,expires+timedelta(seconds=1)):
+            with self.subTest(clock=clock):
+                after=m.report(json.dumps(d).encode(),now_utc=clock)
+                self.assertIn("public_leaf_not_expired",after["pre_missing"])
+                self.assertEqual(after["review_classification"],"BLOCKED")
+                self.assertFalse(after["authorizes_native_listener_bind"])
+
+    def test_impossible_cert_date_and_naive_clock_fail_closed(self):
+        d=fixture()
+        d["certificates"][0]["expires_utc"]="2027-02-31T04:57:41Z"
+        with self.assertRaisesRegex(m.Refused,"CERTIFICATE_EXPIRY_VALUE"):
+            report(d)
+        d=fixture()
+        with self.assertRaisesRegex(m.Refused,"EVIDENCE_CLOCK"):
+            m.report(json.dumps(d).encode(),now_utc=datetime(2026,12,10))
+
     def test_json_duplicate_key_is_rejected(self):
         with self.assertRaises(m.Refused):m.report(b'{"schema":1,"schema":2}')
     def test_claim_of_external_delivery_before_cutover_denied(self):

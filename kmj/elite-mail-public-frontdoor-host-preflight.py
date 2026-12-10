@@ -435,8 +435,12 @@ def collect(quiescent_directory=None):
     try:
         doc,digest=trusted_receipt(RECEIPT)
         if valid_private_receipt(doc,pid) and report["candidate_binary_verified"] and observed["private_candidate_listeners_exact"]:
-            report["private_smtp_receipt_verified"]=True
-            report["private_smtp_receipt_sha256"]=digest
+            # A historical receipt plus matching numeric PID is not proof
+            # of a current process instance: Linux can recycle PIDs.
+            # Only the separately time-bound requalification or signed
+            # quiescent evidence below may set the fresh verified flag.
+            report["historical_private_receipt_pid_match_only"]=True
+            report["historical_private_receipt_sha256"]=digest
     except FileNotFoundError:pass
     except (OSError,ValueError,Refused):report["private_smtp_receipt_invalid"]=True
     if not report["private_smtp_receipt_verified"]:

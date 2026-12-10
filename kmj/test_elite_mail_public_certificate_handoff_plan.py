@@ -23,15 +23,19 @@ class PublicCertHandoff(unittest.TestCase):
         self.assertEqual(obj["certificate"]["@type"],"File")
         self.assertEqual(obj["privateKey"]["@type"],"File")
         self.assertEqual(set(obj),{"certificate","privateKey"})
-        self.assertTrue(obj["certificate"]["filePath"].endswith("/fullchain.pem"))
-        self.assertTrue(obj["privateKey"]["filePath"].endswith("/privkey.pem"))
+        self.assertTrue(obj["certificate"]["filePath"].endswith("/kmj-public-fullchain.pem"))
+        self.assertTrue(obj["privateKey"]["filePath"].endswith("/kmj-public-privkey.pem"))
+        self.assertTrue(obj["certificate"]["filePath"].startswith("/run/credentials/"))
+        self.assertTrue(obj["privateKey"]["filePath"].startswith("/run/credentials/"))
         self.assertNotIn("secret",str(d))
         self.assertTrue(d["verify_nonroot_service_can_read_file_backed_keys_without_world_access"])
         self.assertTrue(d["verify_stalwart_landlock_file_read_scope"])
     def test_no_sni_and_sni_and_renewal_are_mandatory(self):
         d=p.plan()
         for key in (
-            "default_certificate_id_must_match_created_public_cert",
+            "default_certificate_id_must_match_existing_cert",
+            "creating_duplicate_san_certificate_forbidden",
+            "systemd_credential_filenames_exact_reviewed_transaction",
             "sni_exact_name_must_select_public_leaf",
             "no_sni_must_select_public_leaf",
             "existing_private_leaf_cannot_override_public_sni",
@@ -44,6 +48,20 @@ class PublicCertHandoff(unittest.TestCase):
         self.assertEqual(d["default_certificate_selection_field"],
                          "SystemSettings.defaultCertificateId")
         self.assertFalse(d["host_mutation"])
+    def test_preview_agrees_with_current_inplace_registry_transaction(self):
+        spec=importlib.util.spec_from_file_location("kmj_tls_tx",
+            path.with_name("elite-mail-public-tls-registry-transaction.py"))
+        transaction=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transaction)
+        doc=p.plan()
+        self.assertEqual(doc["certificate_update_mode"],
+                         "EXISTING_DEFAULT_CERTIFICATE_IN_PLACE_ONLY")
+        self.assertEqual(doc["proposed_stalwart_certificate_object"],
+                         transaction.public_fields())
+        self.assertNotIn("default_certificate_id_must_match_created_public_cert",doc)
+        self.assertFalse(doc["ready_for_live"])
+        self.assertFalse(doc["host_mutation"])
+
     def test_pure_source_does_not_perform_privileged_operations(self):
         text=path.read_text()
         for forbidden in ("subprocess.run(","socket.socket(","os.system(",

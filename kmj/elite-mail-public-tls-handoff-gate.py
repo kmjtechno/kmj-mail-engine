@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Offline public TLS evidence gate: self-reports NEVER authorize deployment."""
+from datetime import datetime, timezone
 import json
 import re
 import sys
@@ -29,7 +30,13 @@ def matches(names):
             suffix=name[2:]
             if HOST.endswith("."+suffix) and HOST.count(".")==suffix.count(".")+1:return True
     return False
-def report(raw):
+def report(raw, *, now_utc=None):
+    # This is advisory self-reported evidence only, but never classify an
+    # expired public leaf as complete. Use an aware UTC time for deterministic
+    # offline tests and the actual UTC clock for the command-line entrypoint.
+    now=datetime.now(timezone.utc) if now_utc is None else now_utc
+    need(type(now) is datetime and now.tzinfo is not None,"EVIDENCE_CLOCK")
+    now=now.astimezone(timezone.utc)
     d=strict(raw)
     fields={"schema","host","phase","legacy_port25_owner","public_certificate_id",
         "default_certificate_id","certificates","trusted_public_chain",
@@ -51,7 +58,7 @@ def report(raw):
          "PRE_CUTOVER_EXTERNAL_DELIVERY_CLAIM")
     certs=d["certificates"]
     need(type(certs) is list and 1<=len(certs)<=16,"CERTIFICATE_SET")
-    ids=set();matched=[]
+    ids=set();matched=[];expiry_by_id={}
     for c in certs:
         need(type(c) is dict and set(c)==
             {"id","leaf_sha256","sans","publicly_trusted","file_backed","expires_utc"},
@@ -69,6 +76,11 @@ def report(raw):
         need(type(c["expires_utc"]) is str and re.fullmatch(
              "20[2-9][0-9]-(?:0[1-9]|1[012])-(?:0[1-9]|[12][0-9]|3[01])T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z",
              c["expires_utc"]),"CERTIFICATE_EXPIRY_FORMAT")
+        try:
+            expiry_by_id[c["id"]]=datetime.strptime(
+                c["expires_utc"],"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise Refused("CERTIFICATE_EXPIRY_VALUE") from None
         if matches(c["sans"]):matched.append(c)
     pid,default=d["public_certificate_id"],d["default_certificate_id"]
     need(type(pid) is str and pid in ids and type(default) is str and default in ids,
@@ -81,6 +93,7 @@ def report(raw):
         "public_certificate_trusted_and_file_backed":bool(
             public["publicly_trusted"] and public["file_backed"] and
             matches(public["sans"]) and d["trusted_public_chain"]),
+        "public_leaf_not_expired":expiry_by_id[pid]>now,
         "private_backend_trust_independent":d["private_backend_trusted_by_private_ca"],
         "no_duplicate_public_hostname_san":not overlap,
         "no_sni_selects_public_leaf":default==pid and d["public_no_sni_handshake"],
