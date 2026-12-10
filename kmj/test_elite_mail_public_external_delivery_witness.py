@@ -94,6 +94,17 @@ class Contract(unittest.TestCase):
         self.assertTrue(result["reported_dkim_spf_dmarc_all_pass"])
         self.assertFalse(result["native_actual_delivery_proven"])
 
+    def test_rfc8601_cfws_between_method_equals_and_result(self):
+        # RFC 8601 permits CFWS around the equals sign. Quoted/comment
+        # method-looking values must still never count as a real method.
+        original=eml("outbound")
+        compliant=original.replace(
+            b"dkim=pass; spf=pass; dmarc=pass",
+            b"dkim (comment) = pass; spf = pass; dmarc=pass")
+        result=m.evaluate(eml("inbound"),compliant,C)
+        self.assertTrue(result["reported_dkim_spf_dmarc_all_pass"])
+        self.assertFalse(result["native_actual_delivery_proven"])
+
     def test_no_authentication_proof_is_not_pass(self):
         bad=eml("outbound").replace(
             b"dkim=pass; spf=pass; dmarc=pass",
