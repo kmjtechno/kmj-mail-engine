@@ -230,4 +230,33 @@ class GuardTests(unittest.TestCase):
                     leaf="b"*64,blocks="c"*64,rules="d"*64)
             unit.assert_not_called()
 
+    def test_exact_proxy_command_order_and_bounded_start_timeout(self):
+        guard="/usr/bin/python3 -I -B "+str(m.SELF)+" --authorize-systemd-start"
+        check=str(service.BINARY)+" -c -f "+str(service.CONFIG)
+        start=str(service.BINARY)+" -db -f "+str(service.CONFIG)
+        def record(cmd):return "{ argv[]="+cmd+" ; }"
+        d={"ExecStart":record(start),"ExecStartPre":record(guard)+record(check)}
+        m.validate_proxy_commands(d,service)
+        self.assertIn("TimeoutStartSec=240s\n",service.unit().decode())
+        for edit in ({"ExecStart":record(start)+record("/bin/true")},
+                     {"ExecStartPre":record(check)+record(guard)},
+                     {"ExecStartPre":record(guard)},
+                     {"ExecStartPre":record(guard)+record(check)+record("/bin/true")}):
+            with self.assertRaises(m.Refused):m.validate_proxy_commands(d|edit,service)
+    def test_volatile_claim_directory_created_only_with_exact_nonce_scope(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)/"claims";real=Path.lstat
+            def lstat(p):
+                s=real(p)
+                if p==root:return SimpleNamespace(st_mode=s.st_mode,st_uid=0,st_gid=0)
+                return s
+            with patch.object(m,"CLAIMS",root),patch.object(m,"parents"),patch.object(Path,"lstat",lstat):
+                with self.assertRaises(m.Refused):m.claim("../foreign","2"*32,b"signed")
+                self.assertFalse(root.exists())
+                m.claim("1"*32,"2"*32,b"signed")
+                self.assertTrue(root.is_dir())
+                self.assertEqual(root.stat().st_mode&0o777,0o700)
+                self.assertTrue((root/("1"*32+".json")).is_file())
+                with self.assertRaises(FileExistsError):m.claim("1"*32,"2"*32,b"signed")
+
 if __name__=="__main__":unittest.main()
