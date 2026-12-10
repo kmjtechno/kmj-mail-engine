@@ -557,7 +557,12 @@ def collect(quiescent_directory=None):
     final_proof=verified_postfix_owner(final_rows)
     final_report=listener_report(final_rows,pid,incumbent_pid(states))
     final_report["public_port25_postfix_pid_verified"]=final_proof is not None
-    need(final_report==observed and final_proof==postfix_proof,
+    # SMTP TLS observation may itself spawn/retire smtpd children. Each
+    # snapshot must independently prove their identity; the master instance
+    # must remain fixed across the entire inventory.
+    def master_pin(proof):
+        return (proof[0],proof[1][proof[0]]) if proof is not None else None
+    need(final_report==observed and master_pin(final_proof)==master_pin(postfix_proof),
          "PREFLIGHT_LISTENER_DRIFT")
     report["mandatory_remaining"]=[
         "signed_public_bind_and_native_dns_smtp_egress_policy",
