@@ -83,6 +83,9 @@ def plan(frontdoor_raw=None,fence_raw=None):
          b'ACCOUNT="kmjmailproxy"' in fence and
          b'PORTS=(3528,3529,3530,3994)' in fence,
          "PROXY_IDENTITY_SOURCE_CONFLICT")
+    need(PAIRS==(("smtp25",25,3528),("submission465",465,3529),
+                 ("submission587",587,3530),("imaps993",993,3994)),
+         "PROXY_IDENTITY_BIND_DRIFT")
     config=dedicated_config()
     need(config.count("\n    user "+ACCOUNT+"\n")==1 and
          config.count("\n    group "+ACCOUNT+"\n")==1 and
