@@ -127,6 +127,81 @@ def incumbent_pid(states):
         if states[name]["LoadState"]=="loaded" and states[name]["ActiveState"]=="active"
         and int(states[name]["MainPID"])>1}
     return next(iter(candidates)) if len(candidates)==1 else 0
+POSTFIX_INSTANCE="postfix@-.service"
+POSTFIX_CGROUP="/system.slice/system-postfix.slice/"+POSTFIX_INSTANCE
+POSTFIX_DAEMON=Path("/usr/lib/postfix/sbin")
+def postfix_instance_unit():
+    fields=("Id","LoadState","ActiveState","SubState","MainPID","ControlGroup","NeedDaemonReload")
+    raw=run(["/usr/bin/systemctl","show","--all","--no-pager",
+             "--property="+",".join(fields),"--",POSTFIX_INSTANCE])
+    result={}
+    for line in raw.splitlines():
+        k,sep,v=line.partition("=")
+        need(sep and k in fields and k not in result,"PREFLIGHT_POSTFIX_INSTANCE_FIELDS")
+        result[k]=v
+    need(set(result)==set(fields),"PREFLIGHT_POSTFIX_INSTANCE_FIELDS")
+    return result
+
+def postfix_socket_process(pid):
+    proc=Path("/proc")/str(pid)
+    instance=process_instance(pid)
+    exe=Path(os.readlink(proc/"exe"))
+    s=(proc/"exe").stat()
+    need(exe.parent==POSTFIX_DAEMON and exe.name in ("master","smtpd","postscreen")
+         and stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,
+         "PREFLIGHT_POSTFIX_EXECUTABLE")
+    group=(proc/"cgroup").read_text()
+    need(group=="0::"+POSTFIX_CGROUP+"\n","PREFLIGHT_POSTFIX_CGROUP")
+    fields={}
+    for line in (proc/"status").read_text().splitlines():
+        k,sep,v=line.partition(":")
+        if k in ("PPid","Uid"):
+            values=v.split()
+            need(sep and k not in fields and all(x.isascii() and x.isdigit() for x in values),
+                 "PREFLIGHT_POSTFIX_PROCESS_FIELDS")
+            fields[k]=tuple(map(int,values))
+    need(set(fields)=={"PPid","Uid"} and len(fields["PPid"])==1 and len(fields["Uid"])==4
+         and process_instance(pid)==instance,"PREFLIGHT_POSTFIX_PROCESS_DRIFT")
+    return (exe.name,fields["PPid"][0],fields["Uid"],instance,s.st_dev,s.st_ino)
+
+def resolve_postfix_owner(rows,state,identity):
+    """Require one actual root master holding each port-25 listener.
+    Inherited smtpd/postscreen holders are allowed only if direct children
+    of the same master in the exact loaded Postfix instance cgroup.
+    Never accept PID 0, unknown socket ownership or process-name guesses.
+    """
+    need(type(state) is dict and all(state.get(k)==v for k,v in (
+         ("Id",POSTFIX_INSTANCE),("LoadState","loaded"),("ActiveState","active"),
+         ("SubState","running"),("ControlGroup",POSTFIX_CGROUP),("NeedDaemonReload","no")))
+         and re.fullmatch("[0-9]{1,10}",state.get("MainPID","")),
+         "PREFLIGHT_POSTFIX_INSTANCE")
+    sockets=[owners for _addr,port,owners in rows if port==25]
+    need(bool(sockets) and all(owners for owners in sockets),"PREFLIGHT_POSTFIX_PORT_OWNER")
+    owners=set().union(*sockets)
+    need(0<len(owners)<=128 and all(type(pid) is int and pid>1 for pid in owners),
+         "PREFLIGHT_POSTFIX_OWNER_BOUND")
+    proof={pid:identity(pid) for pid in owners}
+    masters=[pid for pid,item in proof.items() if item[0]=="master" and item[2]==(0,0,0,0)]
+    need(len(masters)==1,"PREFLIGHT_POSTFIX_MASTER_UNIQUE")
+    master=masters[0]
+    need(int(state["MainPID"]) in (0,master) and all(master in x for x in sockets),
+         "PREFLIGHT_POSTFIX_MASTER_LISTENER")
+    for pid,item in proof.items():
+        if pid==master:continue
+        need(item[0] in ("smtpd","postscreen") and item[1]==master,
+             "PREFLIGHT_POSTFIX_FOREIGN_HOLDER")
+    need(all(identity(pid)==value for pid,value in proof.items()),"PREFLIGHT_POSTFIX_OWNER_DRIFT")
+    return master,proof
+
+def verified_postfix_owner(rows):
+    try:
+        state=postfix_instance_unit()
+        master,proof=resolve_postfix_owner(rows,state,postfix_socket_process)
+        need(postfix_instance_unit()==state,"PREFLIGHT_POSTFIX_INSTANCE_DRIFT")
+        return master,proof
+    except (OSError,ValueError,Refused,subprocess.SubprocessError,TypeError):
+        return None
+
 def listeners(raw):
     rows=[]
     for line in raw.splitlines():
@@ -171,7 +246,43 @@ def txt_lines(raw):
         tokens=re.findall(r'"([^"\\]*)"',line)
         if tokens and re.fullmatch(r'\s*(?:"[^"\\]*"\s*)+',line):result.append("".join(tokens))
     return result
-def dns_report(a,mx,ptr,spf,dmarc):
+def dmarc_reject_policy_advertised(records):
+    """Advisory DNS policy, not proof that recipients enforce DMARC."""
+    if len(records)!=1:return False
+    tags={}
+    for part in records[0].split(";"):
+        part=part.strip()
+        if not part:continue
+        name,sep,value=part.partition("=")
+        key=name.strip().lower();value=value.strip().lower()
+        if (not sep or not re.fullmatch("[a-z][a-z0-9]*",key)
+            or key in tags or not value or len(value)>1024):return False
+        tags[key]=value
+    # RFC 9989 testing mode does not request ordinary rejection. RFC 7489
+    # receivers can still honor historical sampling: no partial pct counts as
+    # a full enforcement policy, even though pct is now historical.
+    return (tags.get("v")=="dmarc1" and tags.get("p")=="reject"
+            and tags.get("t","n")=="n"
+            and tags.get("pct","100")=="100")
+
+def aaaa_empty_dns_confirmed(raw):
+    """Only NOERROR plus an explicit zero-answer DNS header proves absent AAAA.
+
+    dig +short can produce no output on SERVFAIL, REFUSED or a timeout too,
+    so empty text by itself must never be treated as a verified negative.
+    """
+    if type(raw) is not str or not 0<len(raw)<=4096:return False
+    status=re.findall(r"status:\s*([A-Z]+)\s*,",raw)
+    counts=re.findall(r"\bQUERY:\s*([0-9]+),\s*ANSWER:\s*([0-9]+)\s*,",raw)
+    # Bind the zero-answer response to THIS exact DNS question, not merely
+    # to a syntactically valid header which could describe a different host.
+    question=re.findall(r"(?im)^;\s*"+re.escape(HOST)+
+                        r"\.\s+IN\s+AAAA\s*$",raw)
+    section=re.findall(r"(?m)^;; QUESTION SECTION:\s*$",raw)
+    return (status==["NOERROR"] and counts==[("1","0")]
+            and len(section)==1 and len(question)==1)
+
+def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     addrs=set()
     for row in a.splitlines():
         try:addrs.add(str(ipaddress.IPv4Address(row.strip())))
@@ -182,18 +293,39 @@ def dns_report(a,mx,ptr,spf,dmarc):
         if match:targets.append((int(match.group(1)),match.group(2).rstrip(".").lower()))
     targets.sort()
     spf_records=[x for x in txt_lines(spf) if x.lower().startswith("v=spf1 ")]
-    explicit=False
-    if len(spf_records)==1:
-        for item in spf_records[0].lower().split()[1:]:
-            if item.startswith("+"):item=item[1:]
-            if item.startswith("ip4:"):
-                try:explicit=explicit or ipaddress.IPv4Address(IP) in ipaddress.IPv4Network(item[4:],strict=False)
-                except ValueError:pass
-    return {"mail_a_exact":addrs=={IP},"mx_only_native_hostname":bool(targets) and
-              all(name==HOST for _,name in targets),
+    spf_terms=spf_records[0].lower().split()[1:] if len(spf_records)==1 else []
+    # RFC 7208: a matching '-'/'~'/'?' ip4 mechanism does NOT authorize the
+    # Elite sender; neither does a blanket /0 or a broad unverified CIDR.
+    # Only an explicit, positive /32 reached before a matching earlier
+    # ip4/all mechanism counts as our *advertised* host authorization.
+    # Other DNS-backed mechanisms can still precede it: this is not proof
+    # of a real SPF pass or of DKIM/DMARC recipient alignment.
+    explicit=False;elite=ipaddress.IPv4Address(IP)
+    for term in spf_terms:
+        mechanism=term[1:] if term[:1] in "+~-?" else term
+        qualifier=term[:1] if term[:1] in "+~-?" else "+"
+        if mechanism=="all":break
+        if not mechanism.startswith("ip4:"):continue
+        try:network=ipaddress.IPv4Network(mechanism[4:],strict=False)
+        except ValueError:continue
+        if elite in network:
+            explicit=(qualifier=="+" and network.prefixlen==32)
+            break
+    # A prior 'all', regardless of qualifier, prevents terminal -all from
+    # being the effective fallback. This flag remains policy advice only.
+    no_earlier_all=all(term.lstrip("+~-?")!="all" for term in spf_terms[:-1])
+    dmarc_records=[x for x in txt_lines(dmarc) if x.lower().startswith("v=dmarc1;")]
+    # DNS response must explicitly include a successful AAAA lookup. A missing
+    # observation is not evidence that IPv6 delivery can't reach another MTA.
+    return {"mail_a_exact":addrs=={IP},
+            "mail_aaaa_absent":aaaa_empty_dns_confirmed(aaaa),
+            "mx_only_native_hostname":bool(targets) and all(name==HOST for _,name in targets),
             "ptr_matches_mail_hostname":{x.rstrip(".").lower() for x in ptr.splitlines()}=={HOST},
             "spf_explicit_elite_ip":explicit,
-            "dmarc_record_present":len([x for x in txt_lines(dmarc) if x.lower().startswith("v=dmarc1;")])==1,
+            "spf_hardfail_policy_advertised":explicit and no_earlier_all
+                and len(spf_terms)>=2 and spf_terms[-1]=="-all",
+            "dmarc_record_present":len(dmarc_records)==1,
+            "dmarc_reject_policy_advertised":dmarc_reject_policy_advertised(dmarc_records),
             "external_delivery_verified":False}
 def queue_counts(raw):
     count=0;recipients=0
@@ -415,8 +547,12 @@ def collect(quiescent_directory=None):
     tools={k:installed(v) for k,v in TOOLS.items()}
     states={n:unit(n) for n in UNITS}
     pid=int(states[CANDIDATE]["MainPID"])
-    observed=listener_report(listeners(run([TOOLS["ss"],"-H","-ltnp"])),pid,
-                             incumbent_pid(states))
+    socket_rows=listeners(run([TOOLS["ss"],"-H","-ltnp"]))
+    postfix_proof=verified_postfix_owner(socket_rows)
+    observed=listener_report(socket_rows,pid,incumbent_pid(states))
+    # The legacy unit PID heuristic is not authoritative. Require the
+    # actual process/cgroup proof even when MainPID appears to match.
+    observed["public_port25_postfix_pid_verified"]=postfix_proof is not None
     report={"scope":"READ_ONLY_PUBLIC_FRONTDOOR_HOST_INVENTORY",
         "candidate_binary_verified":candidate_identity(pid),"tools_present":tools,
         "units":{n:{"active":s["ActiveState"],"loaded":s["LoadState"]} for n,s in states.items()},
@@ -428,7 +564,7 @@ def collect(quiescent_directory=None):
         try:
             def dig(name,kind):return run([TOOLS["dig"],"+time=3","+tries=1","+short",name,kind])
             ptr=run([TOOLS["dig"],"+time=3","+tries=1","+short","-x",IP])
-            report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"))
+            report["dns"]=dns_report(dig(HOST,"A"),dig(DOMAIN,"MX"),ptr,dig(DOMAIN,"TXT"),dig("_dmarc."+DOMAIN,"TXT"),run([TOOLS["dig"],"+time=3","+tries=1","+noall","+comments","+question",HOST,"AAAA"]))
         except (OSError,ValueError,Refused,subprocess.SubprocessError):report["dns_query_failed"]=True
     if tools["postqueue"]:
         report["queue"]=queue_counts(run([TOOLS["postqueue"],"-j"]))
@@ -478,8 +614,17 @@ def collect(quiescent_directory=None):
         need(process_instance(pid)==instance and int(time.time())-300<=verified
              and int(time.time())<expires,"PREFLIGHT_QUIESCENT_FINAL_DRIFT")
     need({n:unit(n) for n in UNITS}==states,"PREFLIGHT_UNIT_DRIFT")
-    need(listener_report(listeners(run([TOOLS["ss"],"-H","-ltnp"])),pid,
-         incumbent_pid(states))==observed,"PREFLIGHT_LISTENER_DRIFT")
+    final_rows=listeners(run([TOOLS["ss"],"-H","-ltnp"]))
+    final_proof=verified_postfix_owner(final_rows)
+    final_report=listener_report(final_rows,pid,incumbent_pid(states))
+    final_report["public_port25_postfix_pid_verified"]=final_proof is not None
+    # SMTP TLS observation may itself spawn/retire smtpd children. Each
+    # snapshot must independently prove their identity; the master instance
+    # must remain fixed across the entire inventory.
+    def master_pin(proof):
+        return (proof[0],proof[1][proof[0]]) if proof is not None else None
+    need(final_report==observed and master_pin(final_proof)==master_pin(postfix_proof),
+         "PREFLIGHT_LISTENER_DRIFT")
     report["mandatory_remaining"]=[
         "signed_public_bind_and_native_dns_smtp_egress_policy",
         "dedicated_proxy_listener_registry_and_uid_fence",
