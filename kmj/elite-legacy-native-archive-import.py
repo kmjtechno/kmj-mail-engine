@@ -13,12 +13,13 @@ MAX_FOLDER=1000
 MAX_BYTES=266240
 MAX_TOTAL=40*1024*1024
 
-def import_archive(archive,mail,plan,transport,scan,assert_lease):
+def import_archive(archive,mail,plan,transport,scan,assert_lease,*,before_write=None):
     need=archive.need
     need(type(plan) is archive.ArchivePlan and plan.owner_address==archive.OWNER_ADDRESS
          and type(plan.owner_id) is int and plan.owner_id>0
          and type(plan.messages) is tuple and len(plan.messages)==plan.owner_copies<=MAX_FOLDER
-         and callable(scan) and callable(assert_lease),
+         and callable(scan) and callable(assert_lease) and
+         (before_write is None or callable(before_write)),
          "ARCHIVE_VERIFIED_CONTEXT_REQUIRED")
     expected={}
     original_ids=set()
@@ -136,7 +137,14 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
         need(type(receipt) is dict and set(receipt)=={"status","sha256"} and
              receipt["status"]=="CLEAN" and receipt["sha256"]==item.archived_mime_sha256,
              "ARCHIVE_SCAN_REQUIRED")
+    paused=False
     for item in pending:
+        guard()
+        if before_write is not None:
+            permitted=before_write()
+            need(type(permitted) is bool,"ARCHIVE_BATCH_BUDGET")
+            if not permitted:
+                paused=True;break
         need(observe()==(state,folder_state,found),"ARCHIVE_CHANGED_BEFORE_UPLOAD")
         guard();uploaded=transport.upload(item.mime)
         need(type(uploaded) is dict and uploaded.get("accountId")==aid and
@@ -162,9 +170,11 @@ def import_archive(archive,mail,plan,transport,scan,assert_lease):
         # Mailbox state may legitimately change as counts change on import.
         # Identity and rights must remain fixed, and subsequent reads stable.
         state,folder_state,found=observed_state,observed_folder_state,observed
-    need(observe()==(state,folder_state,found) and set(found)==set(expected),"ARCHIVE_FINAL_READBACK")
+    need(observe()==(state,folder_state,found) and
+         (set(found)==set(expected) or paused),"ARCHIVE_FINAL_READBACK")
     return {"source_plan_sha256":plan.digest_sha256,"archive_folder":archive.MAILBOX_NAME,
             "already_imported":before,"newly_imported":len(found)-before,
             "exact_archive_copies_verified":len(found),
+            "remaining_archive_copies":len(expected)-len(found),"paused_at_verified_boundary":paused,
             "foreign_copies_preserved_not_imported":plan.other_user_copies_preserved,
             "smtp_delivery":False,"production_cutover":False}

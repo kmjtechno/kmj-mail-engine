@@ -31,8 +31,8 @@ PINS={
     "elite-legacy-source-snapshot":"be61418831de9db3dc4c01d0aaa3d8fe8eeaabb9",
     "elite-legacy-mail-migration-contract":"4a638e38aa4db25fec3b2a3b68e52b22d1da6678",
     "elite-legacy-native-archive-contract":"b64bb3f32d977f36e1f7c26871db472566f5f667",
-    "elite-legacy-native-archive-import":"8d62b86700294b8d7a58918a205d3e0030187415",
-    "elite-legacy-mail-import-orchestration":"f3fe3b0c1c329bc4a8ec06edbf54b3198117b185",
+    "elite-legacy-native-archive-import":"b6b5806023c3dc90b82aea848bf218ef5da4540e",
+    "elite-legacy-mail-import-orchestration":"8bb8593de6916390deae8f104f91cfdc108a660a",
     "elite-legacy-migration-io":"2a286a79189eafd1281826c168b9111f690abc1f",
     "elite-private-milter-requalification":"53f9772571e8f269c2ae5731227a09fd299e9081",
     "elite-private-milter-install":"3d3ab5029d5e07fe11bb94cdca542595bf72acb1",
@@ -58,6 +58,9 @@ ADMISSION=ROOT/"native-milter-admission"
 MAX_SOURCE_ARCHIVE=8*1024*1024*1024
 MAX_WINDOW=1800
 FREEZE_SECONDS=900
+# Preserve the signed 15-minute freeze; reserve time for complete readback.
+BATCH_FINAL_RESERVE=300
+BATCH_MAX_NEW=3
 ENV={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C","LANG":"C",
      "SYSTEMD_PAGER":"cat","PGOPTIONS":"-c statement_timeout=30000"}
 HEX=re.compile("[a-f0-9]{64}")
@@ -463,6 +466,36 @@ def target_backup(attempt,d,p):
               "restored_tables":29,"public_cutover":False}))
     return digest
 
+class WriteBudget:
+    """Admit at most three new messages per signed attempt, before final reserve.
+
+    Check only at a reconciled boundary before upload. No interruption of
+    in-flight writes and no extension to either source or signed lease.
+    """
+    def __init__(self,freeze,expires_at):
+        self.freeze=freeze;self.expires_at=expires_at;self.started=0
+    def __call__(self):
+        self.freeze.check()
+        remaining=min(self.freeze.deadline-time.monotonic(),self.expires_at-time.time())
+        if self.started>=BATCH_MAX_NEW or remaining<=BATCH_FINAL_RESERVE:return False
+        self.started+=1
+        print("LEGACY_IMPORT_WRITE_SLOT="+str(self.started),flush=True)
+        return True
+
+def progress_status(result,signed):
+    originals=result["exact_originals_verified"];archives=result["exact_archive_copies_verified"]
+    complete=result["complete"]
+    new=result["inbox"]["newly_imported"]+result["archive"]["newly_imported"]
+    need(type(originals) is type(archives) is type(new) is int and
+         0<=originals<=signed["originals"] and 0<=archives<=signed["archive_copies"] and
+         0<=new<=BATCH_MAX_NEW and type(complete) is bool and
+         result["remaining_originals"]==signed["originals"]-originals and
+         result["remaining_archive_copies"]==signed["archive_copies"]-archives and
+         complete==(originals==signed["originals"] and archives==signed["archive_copies"]),
+         "IMPORT_FINAL_TARGET_RECONCILIATION")
+    need(complete or new>0,"IMPORT_PARTIAL_NO_PROGRESS")
+    return complete
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     mode=parser.add_mutually_exclusive_group(required=True)
@@ -574,26 +607,31 @@ def main():
                 folder=arch.ensure_legacy_archive()
                 result=m["elite-legacy-mail-import-orchestration"].import_combined(
                     mail,archive,m["elite-legacy-native-archive-import"],
-                    m["elite-legacy-source-snapshot"],bundle,inbox,arch,scan,lease)
+                    m["elite-legacy-source-snapshot"],bundle,inbox,arch,scan,lease,
+                    before_write=WriteBudget(freeze,signed["expires_at"]))
                 need(lease() and current_manifest(tables)==manifest and lease(),
                      "IMPORT_FINAL_SOURCE_RECONCILIATION")
-                need(pre.candidate_identity(pid) and result["exact_originals_verified"]==signed["originals"]
-                     and result["exact_archive_copies_verified"]==signed["archive_copies"],
-                     "IMPORT_FINAL_TARGET_RECONCILIATION")
-                result.update(scope="ACTUAL_PRIVATE_LEGACY_IMPORT_ONLY",
+                need(pre.candidate_identity(pid),"IMPORT_FINAL_TARGET_RECONCILIATION")
+                complete=progress_status(result,signed)
+                result.update(scope=("ACTUAL_PRIVATE_LEGACY_IMPORT_ONLY" if complete else
+                                     "ACTUAL_PRIVATE_LEGACY_IMPORT_PARTIAL_ONLY"),
                     source_manifest_sha256=sha(manifest),source_backup_sha256=backup_digest,
                     target_backup_sha256=digest,grant_sha256=sha(raw),
                     archive_folder_created=folder["created"],production_ready=False,
                     public_cutover=False)
-                write_new(attempt/"import-result.json",canonical(result))
+                write_new(attempt/("import-result.json" if complete else "import-partial-result.json"),
+                          canonical(result))
         # Do not print success until both source locks and the fence are gone.
-        write_new(attempt/"import-completion.json",canonical({
-            "schema":"KMJ_LEGACY_PRIVATE_IMPORT_COMPLETE_V1",
+        # A partial receipt cannot be confused with complete migration.
+        write_new(attempt/("import-completion.json" if complete else "import-partial-completion.json"),
+                  canonical({
+            "schema":("KMJ_LEGACY_PRIVATE_IMPORT_COMPLETE_V1" if complete else
+                      "KMJ_LEGACY_PRIVATE_IMPORT_PARTIAL_V1"),
             "result_sha256":sha(canonical(result)),"grant_sha256":sha(raw),
             "source_locks_released":True,"private_writer_fence_released":True,
             "public_cutover":False,"production_ready":False}))
         print(json.dumps(result,sort_keys=True))
-        print("LEGACY_PRIVATE_IMPORT=PASS")
+        print("LEGACY_PRIVATE_IMPORT="+("PASS" if complete else "PARTIAL_VERIFIED"),flush=True)
     finally:os.close(lock)
 if __name__=="__main__":
     try:main()

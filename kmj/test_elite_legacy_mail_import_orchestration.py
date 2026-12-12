@@ -150,11 +150,11 @@ class CombinedMigrationTests(unittest.TestCase):
             def download(self,blob,size):return fixture.f.download(blob,size)
         return Peer()
 
-    def execute(self):
+    def execute(self,**kwargs):
         run=getattr(o,"import_combined",None)
         self.assertTrue(callable(run),"combined Inbox/archive resume implementation missing")
         return run(m,self.archive,self.archive_importer,self.snapshot,self.bundle,
-                   self.peer("inbox"),self.peer("archive"),clean,lambda:True)
+                   self.peer("inbox"),self.peer("archive"),clean,lambda:True,**kwargs)
 
     def test_two_lanes_complete_and_resume_without_duplicate(self):
         result=self.execute()
@@ -167,6 +167,30 @@ class CombinedMigrationTests(unittest.TestCase):
         self.assertEqual((result["inbox"]["newly_imported"],result["archive"]["newly_imported"]),(0,0))
         self.assertEqual(self.f.writes,2)
         self.assertFalse(result["production_cutover"])
+
+    def test_budget_pause_then_fresh_resume_keeps_exact_bytes_and_no_duplicates(self):
+        allowed=iter((True,False))
+        partial=self.execute(before_write=lambda:next(allowed))
+        self.assertFalse(partial["complete"])
+        self.assertEqual((partial["remaining_originals"],partial["remaining_archive_copies"]),(0,1))
+        self.assertEqual(self.f.writes,1)
+        done=self.execute(before_write=lambda:True)
+        self.assertTrue(done["complete"])
+        self.assertEqual((done["remaining_originals"],done["remaining_archive_copies"]),(0,0))
+        self.assertEqual(self.f.writes,2)
+        self.assertTrue(self.execute()["complete"])
+        self.assertEqual(self.f.writes,2)
+
+    def test_zero_budget_never_writes_and_readback_only_does_not_import(self):
+        partial=self.execute(before_write=lambda:False)
+        self.assertFalse(partial["complete"])
+        self.assertEqual((partial["remaining_originals"],partial["remaining_archive_copies"]),(1,1))
+        self.assertEqual((self.f.writes,self.f.uploads),(0,0))
+
+    def test_uncertain_write_cannot_become_clean_partial(self):
+        self.lose_archive=True
+        with self.assertRaises(TimeoutError):self.execute(before_write=lambda:True)
+        self.assertEqual(self.f.writes,2)
 
     def test_combined_archive_scan_failure_blocks_all_uploads(self):
         def scan(raw):
