@@ -14,6 +14,33 @@ sys.modules[spec.name]=m
 spec.loader.exec_module(m)
 
 class LegacyHostImportTests(unittest.TestCase):
+    def test_budget_reserves_freeze_and_signed_window_without_extension(self):
+        freeze=Mock();freeze.deadline=1000
+        with patch.object(m.time,"monotonic",return_value=100),patch.object(m.time,"time",return_value=200):
+            budget=m.WriteBudget(freeze,1100)
+            self.assertEqual([budget() for _ in range(4)],[True,True,True,False])
+        with patch.object(m.time,"monotonic",return_value=700),patch.object(m.time,"time",return_value=200):
+            self.assertFalse(m.WriteBudget(freeze,1100)())
+        with patch.object(m.time,"monotonic",return_value=100),patch.object(m.time,"time",return_value=800):
+            self.assertFalse(m.WriteBudget(freeze,1100)())
+        freeze.check.side_effect=m.Refused("IMPORT_SOURCE_FREEZE_LOST")
+        with self.assertRaises(m.Refused):m.WriteBudget(freeze,1100)()
+
+    def test_partial_receipt_requires_progress_and_exact_counts(self):
+        signed={"originals":6,"archive_copies":11}
+        result={"exact_originals_verified":3,"exact_archive_copies_verified":0,
+                "remaining_originals":3,"remaining_archive_copies":11,"complete":False,
+                "inbox":{"newly_imported":2},"archive":{"newly_imported":0}}
+        self.assertFalse(m.progress_status(result,signed))
+        with self.assertRaises(m.Refused):
+            m.progress_status(dict(result,complete=True),signed)
+        with self.assertRaises(m.Refused):
+            m.progress_status(dict(result,inbox={"newly_imported":0}),signed)
+        with self.assertRaises(m.Refused):
+            m.progress_status(dict(result,inbox={"newly_imported":4}),signed)
+        with self.assertRaises(m.Refused):
+            m.progress_status(dict(result,remaining_originals=0),signed)
+
     def test_grant_exact_scope_artifacts_and_window(self):
         bundle=types.SimpleNamespace(snapshot_sha256="a"*64,
             inbox=types.SimpleNamespace(source_sha256="b"*64,messages=(1,2)),
