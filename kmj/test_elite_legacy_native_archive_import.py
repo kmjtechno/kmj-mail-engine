@@ -50,7 +50,8 @@ class Transport:
             entry=args["emails"]["legacy"]
             assert entry["mailboxIds"]=={self.folder_id:True}
             eid="email"+str(self.state+1);old=str(self.state);self.state+=1
-            self.rows[eid]=dict(entry,id=eid,size=len(self.blobs[entry["blobId"]]))
+            self.rows[eid]=dict(entry,id=eid,size=len(self.blobs[entry["blobId"]]),
+                                keywords=dict(entry["keywords"],**{"$hasnoattachment":True}))
             if self.uncertain:raise TimeoutError("uncertain result")
             doc={"oldState":old,"newState":str(self.state),"created":{"legacy":{"id":eid}}}
         else:raise AssertionError(method)
@@ -111,6 +112,11 @@ class ArchiveImportTests(unittest.TestCase):
     def test_existing_unknown_content_or_flag_drift_refuses(self):
         self.run_import()
         self.t.rows["email1"]["keywords"]={"$draft":True}
+        with self.assertRaisesRegex(n.Refused,"ARCHIVE_EXACT_METADATA_READBACK"):self.run_import()
+        self.assertEqual(len(self.t.writes),2)
+    def test_archive_server_attachment_bit_conflict_refuses(self):
+        self.run_import()
+        self.t.rows["email1"]["keywords"]={"$hasattachment":True}
         with self.assertRaisesRegex(n.Refused,"ARCHIVE_EXACT_METADATA_READBACK"):self.run_import()
         self.assertEqual(len(self.t.writes),2)
     def test_unread_archive_timestamp_drift_refuses_without_writes(self):
