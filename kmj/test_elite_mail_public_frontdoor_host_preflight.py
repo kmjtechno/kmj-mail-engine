@@ -47,6 +47,26 @@ class PublicPreflightTests(unittest.TestCase):
         r=m.dns_report(m.IP+"\n192.0.2.1\n","10 "+m.HOST+".\n20 other.example.\n",
              "other.example.\n",'"v=spf1 -ip4:'+m.IP+' -all"\n',"")
         self.assertFalse(any(r.values()))
+    def test_public_mx_a_must_be_direct_not_cname_or_garbled_dns_rows(self):
+        mx="10 "+m.HOST+".\n";ptr=m.HOST+".\n"
+        spf='"v=spf1 ip4:'+m.IP+' -all"\n'
+        dmarc='"v=DMARC1; p=reject"\n'
+        for invalid in (
+            "alias.example.\n"+m.IP+"\n",
+            "alias.example.\n",
+            m.IP+"\nother.example.\n",
+            m.IP+"\nSERVFAIL\n",
+            m.IP+"\n\n"+m.IP+"\n",
+            "2001:db8::1\n"+m.IP+"\n",
+        ):
+            with self.subTest(raw=invalid):
+                out=m.dns_report(invalid,mx,ptr,spf,dmarc,EMPTY_AAAA_OK)
+                self.assertFalse(out["mail_a_exact"])
+                self.assertFalse(out["external_delivery_verified"])
+        clean=m.dns_report(m.IP+"\n",mx,ptr,spf,dmarc,EMPTY_AAAA_OK)
+        self.assertTrue(clean["mail_a_exact"])
+        self.assertFalse(clean["external_delivery_verified"])
+
     def test_public_dns_current_softfail_monitor_is_not_advertised_as_enforcement(self):
         # Current advertised public policy is not proof of strict DNS auth.
         out=m.dns_report(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
@@ -107,6 +127,31 @@ class PublicPreflightTests(unittest.TestCase):
                 out=m.dns_report(*base,policy,"")
                 self.assertTrue(out["dmarc_reject_policy_advertised"])
                 self.assertFalse(out["external_delivery_verified"])
+
+    def test_dmarc_rfc9989_version_is_case_sensitive_and_must_be_first(self):
+        base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n",
+              '"v=spf1 ip4:'+m.IP+' -all"\n')
+        invalid=(
+            '"v=dmarc1; p=reject"\n',
+            '"v=Dmarc1; p=reject"\n',
+            '"p=reject; v=DMARC1"\n',
+            '"v=DMARC2; p=reject"\n',
+            '"v=DMARC1; v=DMARC1; p=reject"\n',
+        )
+        for record in invalid:
+            with self.subTest(record=record):
+                out=m.dns_report(*base,record,EMPTY_AAAA_OK)
+                self.assertFalse(out["dmarc_reject_policy_advertised"])
+                self.assertFalse(out["external_delivery_verified"])
+        for record in ('"v=DMARC1; p=reject"\n',
+                       '"v = DMARC1; p=reject"\n'):
+            with self.subTest(record=record):
+                out=m.dns_report(*base,record,EMPTY_AAAA_OK)
+                self.assertTrue(out["dmarc_record_present"])
+                self.assertTrue(out["dmarc_reject_policy_advertised"])
+                self.assertFalse(out["external_delivery_verified"])
+        self.assertFalse(m.dmarc_reject_policy_advertised(["p=reject; v=DMARC1"]))
+        self.assertFalse(m.dmarc_reject_policy_advertised(["v=dmarc1; p=reject"]))
 
     def test_spf_early_all_cannot_be_disguised_by_terminal_minus_all(self):
         base=(m.IP+"\n","10 "+m.HOST+".\n",m.HOST+".\n")

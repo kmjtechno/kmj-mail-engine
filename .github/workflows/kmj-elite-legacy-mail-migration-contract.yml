@@ -16,6 +16,8 @@ on:
       - 'kmj/test_elite_legacy_native_archive_contract.py'
       - 'kmj/test_elite_legacy_mail_migration_contract.py'
       - 'kmj/test_elite_legacy_mail_import_orchestration.py'
+      - 'kmj/elite-legacy-dispatch-inventory.py'
+      - 'kmj/test_elite_legacy_dispatch_inventory.py'
       - '.github/workflows/kmj-elite-legacy-mail-migration-contract.yml'
   push:
     branches: [main]
@@ -33,6 +35,8 @@ on:
       - 'kmj/test_elite_legacy_native_archive_contract.py'
       - 'kmj/test_elite_legacy_mail_migration_contract.py'
       - 'kmj/test_elite_legacy_mail_import_orchestration.py'
+      - 'kmj/elite-legacy-dispatch-inventory.py'
+      - 'kmj/test_elite_legacy_dispatch_inventory.py'
       - '.github/workflows/kmj-elite-legacy-mail-migration-contract.yml'
 
 permissions:
@@ -53,7 +57,8 @@ jobs:
           echo 'KMJ_LEGACY_MIGRATION=OFFLINE_CONTRACT_ONLY_NO_MAIL_READ_OR_WRITE'
       - name: Compile source only
         run: |
-          python3 -B -m py_compile kmj/elite-legacy-mail-migration-contract.py \
+          python3 -B -m py_compile kmj/elite-legacy-dispatch-inventory.py \
+            kmj/elite-legacy-mail-migration-contract.py \
             kmj/elite-legacy-mail-import-orchestration.py \
             kmj/elite-legacy-native-archive-import.py \
             kmj/elite-legacy-native-archive-contract.py \

@@ -246,9 +246,15 @@ def txt_lines(raw):
         tokens=re.findall(r'"([^"\\]*)"',line)
         if tokens and re.fullmatch(r'\s*(?:"[^"\\]*"\s*)+',line):result.append("".join(tokens))
     return result
+def dmarc_version_first(record):
+    """RFC 9989: v must be first and the DMARC1 value is case-sensitive."""
+    if type(record) is not str:return False
+    first=record.split(";",1)[0]
+    name,sep,value=first.partition("=")
+    return bool(sep and name.strip().lower()=="v" and value.strip()=="DMARC1")
 def dmarc_reject_policy_advertised(records):
     """Advisory DNS policy, not proof that recipients enforce DMARC."""
-    if len(records)!=1:return False
+    if len(records)!=1 or not dmarc_version_first(records[0]):return False
     tags={}
     for part in records[0].split(";"):
         part=part.strip()
@@ -283,10 +289,15 @@ def aaaa_empty_dns_confirmed(raw):
             and len(section)==1 and len(question)==1)
 
 def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
-    addrs=set()
+    # dig +short A may include a CNAME followed by the alias target's A.
+    # An MX host must not be treated as a direct, exact A if an alias or an
+    # unparseable row is present. Require a nonempty, fully IPv4-only answer.
+    addrs=set();exact_a_rows=True;seen_a=False
     for row in a.splitlines():
-        try:addrs.add(str(ipaddress.IPv4Address(row.strip())))
-        except ValueError:pass
+        row=row.strip()
+        if not row:exact_a_rows=False;continue
+        try:addrs.add(str(ipaddress.IPv4Address(row)));seen_a=True
+        except ValueError:exact_a_rows=False
     targets=[]
     for row in mx.splitlines():
         match=re.fullmatch(r"\s*([0-9]{1,5})\s+([A-Za-z0-9.-]+)\s*",row)
@@ -314,10 +325,10 @@ def dns_report(a,mx,ptr,spf,dmarc,aaaa=None):
     # A prior 'all', regardless of qualifier, prevents terminal -all from
     # being the effective fallback. This flag remains policy advice only.
     no_earlier_all=all(term.lstrip("+~-?")!="all" for term in spf_terms[:-1])
-    dmarc_records=[x for x in txt_lines(dmarc) if x.lower().startswith("v=dmarc1;")]
+    dmarc_records=[x for x in txt_lines(dmarc) if dmarc_version_first(x)]
     # DNS response must explicitly include a successful AAAA lookup. A missing
     # observation is not evidence that IPv6 delivery can't reach another MTA.
-    return {"mail_a_exact":addrs=={IP},
+    return {"mail_a_exact":seen_a and exact_a_rows and addrs=={IP},
             "mail_aaaa_absent":aaaa_empty_dns_confirmed(aaaa),
             "mx_only_native_hostname":bool(targets) and all(name==HOST for _,name in targets),
             "ptr_matches_mail_hostname":{x.rstrip(".").lower() for x in ptr.splitlines()}=={HOST},
