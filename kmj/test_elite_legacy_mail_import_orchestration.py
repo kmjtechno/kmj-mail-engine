@@ -44,7 +44,7 @@ class Fake:
             entry=args["emails"]["legacy"];old=self.state();self.writes+=1
             eid="e"+str(self.writes)
             self.items[eid]={"id":eid,"blobId":entry["blobId"],"size":len(self.blobs[entry["blobId"]]),
-                             "mailboxIds":entry["mailboxIds"],"keywords":entry["keywords"],"receivedAt":entry["receivedAt"]}
+                             "mailboxIds":entry["mailboxIds"],"keywords":dict(entry["keywords"],**{"$hasnoattachment":True}),"receivedAt":entry["receivedAt"]}
             if self.lost:raise TimeoutError("synthetic uncertain reply")
             result={"accountId":"a","oldState":old,"newState":self.state(),"created":{"legacy":{"id":eid}}}
         else:raise AssertionError("unexpected method")
@@ -195,6 +195,12 @@ class CombinedMigrationTests(unittest.TestCase):
         self.f.items["e2"]["keywords"]={}
         self.f.blobs[self.f.items["e2"]["blobId"]]=b"foreign bytes"
         self.f.items["e2"]["size"]=len(b"foreign bytes")
+        with self.assertRaises(ValueError):self.execute()
+        self.assertEqual(self.f.writes,2)
+
+    def test_archive_attachment_bit_conflict_refuses_without_replay(self):
+        self.execute()
+        self.f.items["e2"]["keywords"]={"$hasattachment":True}
         with self.assertRaises(ValueError):self.execute()
         self.assertEqual(self.f.writes,2)
 

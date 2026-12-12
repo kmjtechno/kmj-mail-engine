@@ -73,7 +73,7 @@ def import_verified(contract, plan, transport, scan: Callable, assert_lease: Cal
             need(row.get("size")==len(item.mime) and
                  row.get("received_at")==item.created_at and
                  row.get("mailbox_ids")=={archive_mid:True} and
-                 row.get("keywords")==({"$seen":True} if item.seen else {}),
+                 contract.readback_keywords_match(row.get("keywords"),item.seen,inert_archive=True),
                  "MIGRATION_EXISTING_ARCHIVE_DRIFT")
             archive_count+=1
         return contract.reconcile(plan,mailbox,inbox_rows),len(inbox_rows),archive_count

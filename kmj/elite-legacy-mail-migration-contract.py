@@ -184,6 +184,23 @@ def inventory(result,aid,expected_ids,download):
         out[h]={"id":row["id"],"size":size,"received_at":stamp(row.get("receivedAt")),
                 "mailbox_ids":dict(m),"keywords":dict(k)}
     return state,out
+def readback_keywords_match(keywords,seen,*,inert_archive=False):
+    """Compare user flags exactly; tolerate only native attachment index bits.
+
+    Native MessageMetadata::build sets one of HASATTACHMENT/HASNOATTACHMENT
+    in index_message, and JMAP Email/get exposes both via expand_keywords.
+    Never write or strip those bits; they are server-owned. An inert archive
+    is generated as single-part text/plain, so an attachment bit is invalid.
+    Missing derived bits remain compatible with older JMAP implementations.
+    """
+    if type(seen) is not bool or type(keywords) is not dict or not all(
+            type(k) is str and v is True for k,v in keywords.items()):
+        return False
+    expected={"$seen"} if seen else set()
+    derived=set(keywords)-expected
+    allowed=({"$hasnoattachment"},) if inert_archive else (
+        {"$hasnoattachment"},{"$hasattachment"})
+    return expected<=set(keywords) and (not derived or derived in allowed)
 def reconcile(p,mailbox_id,observed):
     need(type(p) is Plan and type(observed) is dict,"IMPORT_PLAN_REQUIRED")
     mid=ident(mailbox_id);expected={m.raw_sha256:m for m in p.messages}
@@ -195,7 +212,7 @@ def reconcile(p,mailbox_id,observed):
         row=observed[h]
         need(row.get("size")==len(m.mime) and row.get("received_at")==m.received_at and
              row.get("mailbox_ids")=={mid:True} and
-             row.get("keywords")==({"$seen":True} if m.seen else {}),
+             readback_keywords_match(row.get("keywords"),m.seen),
              "EXISTING_TARGET_METADATA_CONFLICT")
     return tuple(pending)
 def verify_uploaded(result,aid,message):

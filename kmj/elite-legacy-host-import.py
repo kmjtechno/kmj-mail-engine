@@ -29,10 +29,10 @@ import types
 
 PINS={
     "elite-legacy-source-snapshot":"be61418831de9db3dc4c01d0aaa3d8fe8eeaabb9",
-    "elite-legacy-mail-migration-contract":"43e8efc8b0e2c3e67aaafb861b91c07691f451f3",
+    "elite-legacy-mail-migration-contract":"4a638e38aa4db25fec3b2a3b68e52b22d1da6678",
     "elite-legacy-native-archive-contract":"b64bb3f32d977f36e1f7c26871db472566f5f667",
-    "elite-legacy-native-archive-import":"c05d6ca273ea315362ba3d9e81e921b40c098d5d",
-    "elite-legacy-mail-import-orchestration":"0004315be9ff381c823217ba1df88e9c0c0f7ce5",
+    "elite-legacy-native-archive-import":"8d62b86700294b8d7a58918a205d3e0030187415",
+    "elite-legacy-mail-import-orchestration":"f3fe3b0c1c329bc4a8ec06edbf54b3198117b185",
     "elite-legacy-migration-io":"2a286a79189eafd1281826c168b9111f690abc1f",
     "elite-private-milter-requalification":"53f9772571e8f269c2ae5731227a09fd299e9081",
     "elite-private-milter-install":"3d3ab5029d5e07fe11bb94cdca542595bf72acb1",
