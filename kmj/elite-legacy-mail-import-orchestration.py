@@ -9,7 +9,8 @@ permitted mutation is importing one verified original into its own Inbox.
 from typing import Callable
 
 def import_verified(contract, plan, transport, scan: Callable, assert_lease: Callable,
-                    *, archive_scope=None, verify_only=False, scan_archive_pending=False):
+                    *, archive_scope=None, verify_only=False, scan_archive_pending=False,
+                    before_write=None, allow_incomplete_readback=False):
     """Fail closed on ambiguity; never retry an uncertain mutating request.
 
     transport implements session(), call(method,args), upload(raw), and
@@ -40,6 +41,9 @@ def import_verified(contract, plan, transport, scan: Callable, assert_lease: Cal
     known={}
     archive_mid=None
     need(type(verify_only) is bool and type(scan_archive_pending) is bool and
+         type(allow_incomplete_readback) is bool and
+         (before_write is None or (callable(before_write) and not verify_only)) and
+         (not allow_incomplete_readback or (verify_only and archive_scope is not None)) and
          (not scan_archive_pending or (archive_scope is not None and not verify_only)),
          "MIGRATION_VERIFY_MODE")
     if archive_scope is not None:
@@ -97,13 +101,13 @@ def import_verified(contract, plan, transport, scan: Callable, assert_lease: Cal
         return state,rows
     state,rows=observe()
     pending,before,initial_archive_count=reconcile_scope(rows)
-    if verify_only:
+    if verify_only and not allow_incomplete_readback:
         need(not pending and initial_archive_count==len(known),
              "MIGRATION_COMBINED_INCOMPLETE")
     scanned={}
     # Scan ALL pending originals before the first mutation. No unscanned mail
     # enters Inbox even if another record later fails the scanner.
-    for message in pending:
+    for message in (() if verify_only else pending):
         guard()
         receipt=scan(message.mime)
         need(type(receipt) is dict and set(receipt)=={"status","sha256"}
@@ -121,8 +125,15 @@ def import_verified(contract, plan, transport, scan: Callable, assert_lease: Cal
                 need(type(receipt) is dict and set(receipt)=={"status","sha256"}
                      and receipt["status"]=="CLEAN" and receipt["sha256"]==digest,
                      "MIGRATION_COMBINED_ARCHIVE_SCAN_NOT_PROVEN")
+    paused=False
     for message in pending:
+        if verify_only:break
         guard()
+        if before_write is not None:
+            permitted=before_write()
+            need(type(permitted) is bool,"MIGRATION_BATCH_BUDGET")
+            if not permitted:
+                paused=True;break
         # Read back immediately before each mutation. Unexpected target contents,
         # changes of flags or concurrent imports fail rather than overwrite.
         current_state,current_rows=observe()
@@ -151,11 +162,13 @@ def import_verified(contract, plan, transport, scan: Callable, assert_lease: Cal
     guard()
     final_state,final_rows=observe()
     final_pending,final_inbox,final_archive=reconcile_scope(final_rows)
-    need(final_state==state and final_rows==rows and not final_pending and
-         (not verify_only or final_archive==len(known)),
+    need(final_state==state and final_rows==rows and
+         (not final_pending or paused or allow_incomplete_readback) and
+         (not verify_only or allow_incomplete_readback or final_archive==len(known)),
          "MIGRATION_FINAL_EXACT_READBACK_FAILED")
     return {"already_imported":before,"newly_imported":final_inbox-before,
         "exact_originals_verified":final_inbox,"exact_archive_copies_observed":final_archive,
+        "remaining_originals":len(final_pending),"paused_at_verified_boundary":paused,
         "source_plan_sha256":plan.source_sha256,
         "native_history_preserved":plan.native_rows_preserved,
         "unpublished_quarantine_preserved":plan.unpublished_preserved,
@@ -163,7 +176,7 @@ def import_verified(contract, plan, transport, scan: Callable, assert_lease: Cal
         "production_cutover":False}
 
 def import_combined(mail,archive,archive_importer,snapshot,bundle,inbox_transport,
-                    archive_transport,scan: Callable,assert_lease: Callable):
+                    archive_transport,scan: Callable,assert_lease: Callable,*,before_write=None):
     """Resume a bounded exact source snapshot across Inbox and inert archive.
 
     Both transports must address the same independently admitted personal
@@ -179,7 +192,8 @@ def import_combined(mail,archive,archive_importer,snapshot,bundle,inbox_transpor
          bundle.inbox.owner_id==bundle.archive.owner_id and
          bundle.inbox.recipient==bundle.archive.owner_address==archive.OWNER_ADDRESS and
          bundle.inbox.native_rows_preserved==bundle.archive.owner_copies+bundle.foreign_native_count and
-         inbox_transport is not archive_transport and callable(scan) and callable(assert_lease),
+         inbox_transport is not archive_transport and callable(scan) and callable(assert_lease) and
+         (before_write is None or callable(before_write)),
          "MIGRATION_COMBINED_CONTEXT")
     def guard():
         need(assert_lease() is True,"MIGRATION_EXCLUSIVE_LEASE_LOST")
@@ -230,21 +244,38 @@ def import_combined(mail,archive,archive_importer,snapshot,bundle,inbox_transpor
 
     inbox=BoundPeer(inbox_transport);arch=BoundPeer(archive_transport,True)
     inbox_result=import_verified(mail,bundle.inbox,inbox,scan,assert_lease,
-                                 archive_scope=scope,scan_archive_pending=True)
-    archive_result=archive_importer.import_archive(archive,mail,bundle.archive,arch,scan,assert_lease)
-    # Repeat the full-account observation without any ability to import.
-    # Both exact sets must be present, with no unrelated messages or flags.
+                                 archive_scope=scope,scan_archive_pending=True,before_write=before_write)
+    archive_result=None
+    if not inbox_result["remaining_originals"]:
+        archive_result=archive_importer.import_archive(archive,mail,bundle.archive,arch,scan,assert_lease,
+                                                       before_write=before_write)
+    # Repeat full-account observation, including every exact raw MIME, with
+    # no ability to import. Partial admission is only explicit budget mode.
     guard()
     final=import_verified(mail,bundle.inbox,inbox,scan,assert_lease,
-                          archive_scope=scope,verify_only=True)
+                          archive_scope=scope,verify_only=True,
+                          allow_incomplete_readback=before_write is not None)
     guard()
+    originals=final["exact_originals_verified"];archives=final["exact_archive_copies_observed"]
+    expected_archives=(archive_result["exact_archive_copies_verified"] if archive_result is not None
+                       else inbox_result["exact_archive_copies_observed"])
     need(folder(arch.call("Mailbox/get",{"accountId":aid,"properties":props}))==mid and
-         final["exact_originals_verified"]==len(bundle.inbox.messages) and
-         final["exact_archive_copies_observed"]==len(bundle.archive.messages),
+         originals==inbox_result["exact_originals_verified"] and archives==expected_archives,
          "MIGRATION_COMBINED_FINAL_READBACK")
+    complete=originals==len(bundle.inbox.messages) and archives==len(bundle.archive.messages)
+    need(complete or (before_write is not None and
+         (inbox_result["paused_at_verified_boundary"] or
+          (archive_result is not None and archive_result["paused_at_verified_boundary"]))),
+         "MIGRATION_COMBINED_INCOMPLETE")
+    if archive_result is None:
+        archive_result={"already_imported":archives,"newly_imported":0,
+                        "exact_archive_copies_verified":archives,
+                        "paused_at_verified_boundary":True}
     return {"snapshot_sha256":bundle.snapshot_sha256,"inbox":inbox_result,
-            "archive":archive_result,"exact_originals_verified":final["exact_originals_verified"],
-            "exact_archive_copies_verified":final["exact_archive_copies_observed"],
+            "archive":archive_result,"exact_originals_verified":originals,
+            "exact_archive_copies_verified":archives,"complete":complete,
+            "remaining_originals":len(bundle.inbox.messages)-originals,
+            "remaining_archive_copies":len(bundle.archive.messages)-archives,
             "foreign_originals_not_exported":bundle.foreign_original_count,
             "foreign_native_not_exported":bundle.foreign_native_count,
             "smtp_delivery":False,"production_cutover":False}
