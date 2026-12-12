@@ -68,6 +68,24 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(m.Refused):m.reconcile(p,"inbox",dict(observed,unexpected={}))
         with self.assertRaises(m.Refused):m.reconcile(p,"inbox",{msg.raw_sha256:dict(observed[msg.raw_sha256],keywords={})})
         with self.assertRaises(m.Refused):m.inventory(reply,"aid",ids,lambda blob,size:b"x")
+    def test_server_attachment_bits_do_not_mask_user_metadata_conflicts(self):
+        for seen in (False,True):
+            user={"$seen":True} if seen else {}
+            for bit in ("$hasattachment","$hasnoattachment"):
+                with self.subTest(seen=seen,bit=bit):
+                    self.assertTrue(m.readback_keywords_match(user|{bit:True},seen))
+            self.assertTrue(m.readback_keywords_match(user|{"$hasnoattachment":True},seen,inert_archive=True))
+            self.assertFalse(m.readback_keywords_match(user|{"$hasattachment":True},seen,inert_archive=True))
+            for extra in ({"$hasattachment":True,"$hasnoattachment":True},
+                          {"$hasnoattachment":1},{"$hasnoattachment":False},
+                          {"$flagged":True},{"$draft":True},{"custom":True}):
+                with self.subTest(seen=seen,extra=extra):
+                    self.assertFalse(m.readback_keywords_match(user|extra,seen))
+            self.assertFalse(m.readback_keywords_match(({} if seen else {"$seen":True})|
+                                                       {"$hasnoattachment":True},seen))
+        self.assertFalse(m.readback_keywords_match({"$seen":1},True))
+        self.assertFalse(m.readback_keywords_match(None,False))
+        self.assertFalse(m.readback_keywords_match({},0))
     def test_import_requires_scan_exact_state_and_created_receipt(self):
         a,b=self.fixture();p=m.plan(a,b,OWNER,ADDRESS,11);msg=p.messages[0]
         upload={"accountId":"aid","type":"message/rfc822","size":len(msg.mime),"blobId":"b1"}
