@@ -64,8 +64,8 @@ class ArchiveImportTests(unittest.TestCase):
         self.plan=n.plan([draft,seen,original(9,8)],7)
         self.t=Transport()
     def scan(self,raw):return {"status":"CLEAN","sha256":n.digest(raw)}
-    def run_import(self,scan=None,lease=None):
-        return a.import_archive(n,m,self.plan,self.t,scan or self.scan,lease or (lambda:True))
+    def run_import(self,scan=None,lease=None,**kwargs):
+        return a.import_archive(n,m,self.plan,self.t,scan or self.scan,lease or (lambda:True),**kwargs)
     def test_exact_owner_archive_preserves_draft_as_inert_copy_and_is_idempotent(self):
         # Unrelated existing Inbox content must not be read or modified.
         self.t.rows["unrelated"]={"mailboxIds":{"inbox":True},"blobId":"not-readable"}
@@ -79,6 +79,17 @@ class ArchiveImportTests(unittest.TestCase):
         self.assertFalse(out["production_cutover"])
         self.assertEqual(self.run_import()["already_imported"],2)
         self.assertEqual(len(self.t.writes),2)
+    def test_budget_pause_verified_boundary_and_resume(self):
+        allowed=iter((True,False))
+        partial=self.run_import(before_write=lambda:next(allowed))
+        self.assertEqual(partial["exact_archive_copies_verified"],1)
+        self.assertEqual(partial["remaining_archive_copies"],1)
+        self.assertTrue(partial["paused_at_verified_boundary"])
+        final=self.run_import(before_write=lambda:True)
+        self.assertEqual(final["exact_archive_copies_verified"],2)
+        self.assertEqual(final["remaining_archive_copies"],0)
+        self.assertEqual(len(self.t.writes),2)
+
     def test_wrong_owner_scope_or_role_folder_never_writes(self):
         self.t.foreign=True
         with self.assertRaises(m.Refused):self.run_import()
