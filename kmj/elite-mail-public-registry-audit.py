@@ -138,23 +138,63 @@ def previous(stage,prepmod,persist,path,key,limit,now):
             "backup_witness_sha256":sha(wr),"policy_expires_at":policy["expires_at"],
             "certificate":g["certificate"]}
 def readonly_baseline(transport,guard,proxy,tls,milter,expected_milter):
-    # Deliberately wrap a read-only transport: no write-capable callback is
-    # ever exposed to this collector, even if a future dependency changes.
+    """Pinned Stalwart registry GET is stateless, unlike mailbox JMAP GET.
+
+    Source 052c22c7e25eb66057a0c99593dc7804e4aadf2a:
+    crates/jmap/src/registry/get.rs initializes state=None; GetResponse
+    omits it on serialization. Never fabricate a state or pass a digest
+    as ifInState. Existing CAS write helpers remain fail-closed.
+    """
     def call(obj,op,args):
         need(op=="get" and guard() is True,"PUBLIC_AUDIT_READ_ONLY")
-        return transport.call(obj,op,args)
-    state,rows=proxy.observe(call,guard)
-    need(len(rows)==3 and {r["name"] for r in rows.values()}==set(proxy.private_specs()),
+        reply=transport.call(obj,op,args)
+        need(guard() is True and type(reply) is dict and "state" not in reply
+             and type(reply.get("notFound")) is list and not reply["notFound"]
+             and not any(reply.get(k) for k in ("notCreated","notUpdated","notDestroyed")),
+             "PUBLIC_AUDIT_NATIVE_STATELESS_RESPONSE")
+        return reply
+    reply=call("NetworkListener","get",{"properties":proxy.PROPS})
+    rows=reply.get("list")
+    need(type(rows) is list and len(rows)==3 and
+         all(type(row) is dict and set(row)==set(proxy.PROPS) for row in rows),
          "PUBLIC_AUDIT_PRIVATE_LISTENERS")
-    cs,cid=tls.old_observation(call,guard,tls.OLD_LEAF)
+    by_id={proxy.ident(row["id"]):row for row in rows}
+    specs=proxy.private_specs()
+    names={row["name"]:row for row in rows}
+    need(len(by_id)==len(names)==3 and set(names)==set(specs),
+         "PUBLIC_AUDIT_PRIVATE_LISTENER_IDENTITY")
+    for name,wanted in specs.items():
+        row=names[name]
+        need(all(proxy.same(row[k],v) for k,v in wanted.items()) and
+             row["overrideProxyTrustedNetworks"] in (None,{}) and
+             type(row["overrideProxyTrustedNetworks"]) in (dict,type(None)),
+             "PUBLIC_AUDIT_PRIVATE_LISTENER_DRIFT")
+    def single(obj,args,fields):
+        data=call(obj,"get",args).get("list")
+        need(type(data) is list and len(data)==1 and type(data[0]) is dict
+             and set(data[0])==set(fields),"PUBLIC_AUDIT_SINGLETON_FIELDS")
+        return data[0]
+    cert=single("Certificate",{"properties":["id","certificate"]},["id","certificate"])
+    cid=tls.ident(cert["id"])
+    value=cert["certificate"]
+    need(type(value) is dict and set(value)=={"@type","value"} and
+         value["@type"]=="Text" and tls.leaf(value["value"])==tls.OLD_LEAF,
+         "PUBLIC_AUDIT_OLD_CERTIFICATE")
+    props=["id","defaultHostname","defaultCertificateId","includeSecrets"]
+    settings=single("SystemSettings",{"ids":["singleton"],"properties":props},props)
+    need(settings["id"]=="singleton" and settings["defaultHostname"]==tls.HOST
+         and settings["defaultCertificateId"]==cid and settings["includeSecrets"] is False,
+         "PUBLIC_AUDIT_DEFAULT_CERTIFICATE")
     filters=milter.all_filters(call);stage=milter.effective_stage(call)
     need(len(filters)==1 and milter.exact_filter(filters[0])==expected_milter and
+         set(stage)=={"id","maxMessageSize"} and
          milter.target_size_matches(stage["maxMessageSize"]),"PUBLIC_AUDIT_MILTER")
-    observed={"listener_state":state,"listener_rows_sha256":sha(transport_module_canonical(rows)),
-        "certificate_state":cs,"certificate_id":cid,"milter_id":expected_milter,
+    return {"schema":"KMJ_NATIVE_STATELESS_REGISTRY_READBACK_V1",
+        "registry_cas_supported":False,"listener_state":None,"certificate_state":None,
+        "listener_rows_sha256":sha(transport_module_canonical(by_id)),
+        "certificate_id":cid,"milter_id":expected_milter,
         "milter_row_sha256":sha(transport_module_canonical(filters[0])),
         "stage_sha256":sha(transport_module_canonical(stage))}
-    return observed
 def transport_module_canonical(doc):
     import json
     return (json.dumps(doc,sort_keys=True,separators=(",",":"))+"\n").encode()
@@ -263,8 +303,9 @@ def main():
                 observed=readonly_baseline(tr,guard,proxy,tls,milter,expected_milter)
                 need(readonly_baseline(tr,guard,proxy,tls,milter,expected_milter)==observed,
                      "PUBLIC_AUDIT_BASELINE_DRIFT")
-                t.verify_predecessor(tr.call,guard,proxy,tls,milter,observed["certificate_id"],
-                                     expected_milter,sha(t.canonical(observed)))
+                # A stateless GET is readback evidence only, not a CAS witness.
+                need(observed["registry_cas_supported"] is False and guard(),
+                     "PUBLIC_AUDIT_STATELESS_BOUNDARY")
                 stage.write_new(attempt/"registry-readback.json",t.canonical(observed))
         finally:
             # Only original steady service can be started, and only after
@@ -283,12 +324,13 @@ def main():
             old_client_readback(p,accounts["accounts"],alive)
             print("ORIGINAL_PRIVATE_CLIENT_RESTART=VERIFIED",flush=True)
         need(observed is not None and newpid!=oldpid and guard(),"PUBLIC_AUDIT_COMPLETION")
-        receipt={"schema":"KMJ_PUBLIC_PRIVATE_REGISTRY_BASELINE_V1","source_sha":SOURCE,
+        receipt={"schema":"KMJ_PUBLIC_PRIVATE_REGISTRY_BASELINE_V2","source_sha":SOURCE,
             "grant_sha256":sha(raw),"preparation_receipt_sha256":prepared["receipt_sha256"],
             "baseline_sha256":sha(t.canonical(observed)),"recovery_instance_sha256":recovery_instance,
             "old_candidate_pid":oldpid,"restored_candidate_pid":newpid,
             "restored_instance_sha256":r.process_instance(newpid),"old_private_tls_material_verified":True,
             "old_private_imap_jmap_verified":True,"registry_changed":False,
+            "registry_cas_supported":False,
             "public_cutover":False,"production_ready":False,"verified_at":int(time.time())}
         stage.write_new(attempt/"audit-completion.json",stage.canonical(receipt))
         print(stage.canonical(receipt).decode().strip(),flush=True)
