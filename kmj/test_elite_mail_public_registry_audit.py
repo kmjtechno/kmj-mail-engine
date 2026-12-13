@@ -21,22 +21,44 @@ class RegistryAuditTests(unittest.TestCase):
                 m.validate(stage,raw(dict(e,**change)),e,1001)
         with self.assertRaises(m.Refused):m.validate(stage,raw(e),e,2000)
         with self.assertRaises(m.Refused):m.grant(b"",{},b"",{},{},"",1500,1000)
-    def test_exact_registry_read_only(self):
+    def test_exact_native_stateless_registry_read_only(self):
         tr=Mock();proxy=Mock();tls=Mock();milter=Mock()
-        proxy.private_specs.return_value={"a":{},"b":{},"c":{}}
-        proxy.observe.return_value=("s",{"1":{"name":"a"},"2":{"name":"b"},"3":{"name":"c"}})
-        tls.old_observation.return_value=("t","cert")
+        proxy.PROPS=["id","name","overrideProxyTrustedNetworks"]
+        proxy.private_specs.return_value={"a":{"name":"a"},"b":{"name":"b"},"c":{"name":"c"}}
+        proxy.ident.side_effect=lambda v:v
+        proxy.same.side_effect=lambda a,b:type(a) is type(b) and a==b
+        tls.ident.side_effect=lambda v:v
+        tls.HOST="mail.kmjtechno.com";tls.OLD_LEAF="a"*64
+        tls.leaf.return_value=tls.OLD_LEAF
+        rows=[{"id":str(i),"name":name,"overrideProxyTrustedNetworks":None}
+              for i,name in enumerate(("a","b","c"))]
+        replies={"NetworkListener":{"list":rows,"notFound":[]},
+            "Certificate":{"list":[{"id":"cert","certificate":{"@type":"Text","value":"pem"}}],"notFound":[]},
+            "SystemSettings":{"list":[{"id":"singleton","defaultHostname":tls.HOST,
+                "defaultCertificateId":"cert","includeSecrets":False}],"notFound":[]}}
+        def call(obj,op,args):
+            self.assertEqual(op,"get")
+            return replies[obj]
+        tr.call.side_effect=call
         milter.all_filters.return_value=[{"id":"m"}]
         milter.exact_filter.return_value="m"
-        milter.effective_stage.return_value={"maxMessageSize":{}}
+        milter.effective_stage.return_value={"id":"singleton","maxMessageSize":{}}
         milter.target_size_matches.return_value=True
         d=m.readonly_baseline(tr,lambda:True,proxy,tls,milter,"m")
         self.assertEqual(d["certificate_id"],"cert")
         self.assertEqual(d["milter_id"],"m")
-        read=proxy.observe.call_args.args[0]
+        self.assertIsNone(d["listener_state"]);self.assertIsNone(d["certificate_state"])
+        self.assertIs(d["registry_cas_supported"],False)
+        read=milter.all_filters.call_args.args[0]
         with self.assertRaises(m.Refused):read("Certificate","set",{})
-        tr.call.assert_not_called()
-        read("Certificate","get",{"properties":["id","certificate"]})
-        tr.call.assert_called_once()
         with self.assertRaises(m.Refused):m.readonly_baseline(tr,lambda:True,proxy,tls,milter,"other")
+        # Never turn an unexpected state into an authorization token.
+        replies["NetworkListener"]["state"]="fake"
+        with self.assertRaises(m.Refused):m.readonly_baseline(tr,lambda:True,proxy,tls,milter,"m")
+        del replies["NetworkListener"]["state"]
+        rows[0]["overrideProxyTrustedNetworks"]={"127.0.0.1":True}
+        with self.assertRaises(m.Refused):m.readonly_baseline(tr,lambda:True,proxy,tls,milter,"m")
+        rows[0]["overrideProxyTrustedNetworks"]=None
+        replies["SystemSettings"]["list"][0]["includeSecrets"]=True
+        with self.assertRaises(m.Refused):m.readonly_baseline(tr,lambda:True,proxy,tls,milter,"m")
 if __name__=="__main__":unittest.main()
