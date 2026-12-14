@@ -185,11 +185,13 @@ def journal_row(journal, guard, row):
     need(callable(journal) and journal(copy.deepcopy(row)) is True, "STATELESS_TLS_JOURNAL")
     guard_ok(guard)
 
-def change(call, guard, journal, tls, *, cert_id, before, fields, phase):
+def change(call, guard, journal, tls, *, cert_id, before, fields, phase, public_leaf):
     # All secret material remains local; neither intent nor receipt includes it.
     need(stable(call,guard,tls,cert_id) == before, "STATELESS_TLS_BASELINE")
     journal_row(journal,guard,{"schema":"KMJ_STATELESS_TLS_INTENT_V1",
-        "source_sha":SOURCE,"phase":phase,"certificate_id":cert_id,"public_cutover":False})
+        "source_sha":SOURCE,"phase":phase,"certificate_id":cert_id,
+        "old_leaf_sha256":tls.OLD_LEAF,"expected_public_leaf_sha256":public_leaf,
+        "public_cutover":False})
     need(stable(call,guard,tls,cert_id) == before, "STATELESS_TLS_PREWRITE_DRIFT")
     reply = exchange(call,guard,"Certificate","set",{"update":{cert_id:fields}})
     # Pinned native registry SetResponse serializes updated[id] as null when
@@ -200,6 +202,7 @@ def change(call, guard, journal, tls, *, cert_id, before, fields, phase):
          "STATELESS_TLS_POSTWRITE_DRIFT")
     receipt = {"schema":"KMJ_STATELESS_TLS_COMPLETE_V1","source_sha":SOURCE,
         "phase":phase,"certificate_id":cert_id,"certificate_readback_verified":True,
+        "old_leaf_sha256":tls.OLD_LEAF,"expected_public_leaf_sha256":public_leaf,
         "registry_cas_supported":False,"private_key_readback_verified":False,
         "native_restart_verified":False,"public_cutover":False,"production_ready":False}
     journal_row(journal,guard,receipt)
@@ -215,14 +218,16 @@ def apply_tls(call, guard, journal, tls, *, cert_id, expected_public_leaf,
     need(type(old) is dict and set(old) == {"@type","value"} and old["@type"] == "Text"
          and tls.leaf(old["value"]) == tls.OLD_LEAF,"STATELESS_TLS_OLD_LEAF")
     return change(call,guard,journal,tls,cert_id=cert_id,before=old,
-                  fields=tls.public_fields(),phase="apply")
+                  fields=tls.public_fields(),phase="apply",public_leaf=expected_public_leaf)
 
 def rollback_tls(call, guard, journal, tls, *, cert_id, old_pem, old_key,
-                 rollback_material_verified):
-    need(rollback_material_verified is True and tls.leaf(old_pem) == tls.OLD_LEAF
+                 rollback_material_verified, expected_public_leaf):
+    need(type(expected_public_leaf) is str and HEX.fullmatch(expected_public_leaf)
+         and expected_public_leaf != tls.OLD_LEAF and rollback_material_verified is True and tls.leaf(old_pem) == tls.OLD_LEAF
          and type(old_key) is str and 0 < len(old_key) <= 16384,
          "STATELESS_TLS_ROLLBACK_MATERIAL")
     return change(call,guard,journal,tls,cert_id=cert_id,
                   before=tls.public_fields()["certificate"],phase="rollback",
                   fields={"certificate":{"@type":"Text","value":old_pem},
-                          "privateKey":{"@type":"Text","secret":old_key}})
+                          "privateKey":{"@type":"Text","secret":old_key}},
+                  public_leaf=expected_public_leaf)
