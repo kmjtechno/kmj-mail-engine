@@ -48,9 +48,20 @@ jobs:
           rustup default stable
           rustc -Vv
           cargo -V
+      # Qualification only: no remote cache reads/writes, no release cache.
+      # Main and dispatch remain cold until measured comparable benefits exist.
+      - name: Set up pinned PR-only sccache
+        id: sccache
+        if: github.event_name == 'pull_request' && github.event.repository.private == false
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.20.1
+          disable_annotations: true
       - name: Build and verify actual KMJ Community executable
         env:
           SMART_CI_PROFILE: ${{ steps.smart-ci.outputs.profile }}
+          CACHE_SETUP_OUTCOME: ${{ steps.sccache.outcome }}
         run: |
           test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
           case "$SMART_CI_PROFILE" in
@@ -63,6 +74,54 @@ jobs:
               ;;
             *) echo KMJ_BUILD_PROFILE=INVALID; exit 2 ;;
           esac
+          # Use a fresh local cache only on disposable public PR runners.
+          # Keep the same server and environment for build and telemetry.
+          unset RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER SCCACHE_GHA_ENABLED
+          cache_active=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$CACHE_SETUP_OUTCOME" == success ]]; then
+            dir="$RUNNER_TEMP/kmj-community-sccache-v2"
+            if [[ ! -e "$dir" && ! -L "$dir" ]] && command -v sccache >/dev/null; then
+              mkdir -m 700 -- "$dir"
+              export SCCACHE_DIR="$dir" SCCACHE_CACHE_SIZE=512M SCCACHE_IDLE_TIMEOUT=3600
+              # Explicit empty config prevents accidental remote cache setup.
+              export SCCACHE_CONF="$dir/config.toml"
+              : > "$SCCACHE_CONF"
+              sccache --stop-server >/dev/null 2>&1 || true
+              if sccache --start-server; then
+                export RUSTC_WRAPPER="$(command -v sccache)"
+                cache_active=true
+                echo KMJ_COMPILER_CACHE=LOCAL_QUALIFICATION_ONLY
+              fi
+            fi
+          fi
+          capture_cache_stats() {
+            if [[ "$cache_active" != true ]]; then
+              echo KMJ_COMPILER_CACHE_EVIDENCE=DISABLED_OR_UNAVAILABLE
+              return 0
+            fi
+            local stats requests hits size
+            stats="$(LC_ALL=C sccache --show-stats)" || {
+              echo KMJ_COMPILER_CACHE_EVIDENCE=STATS_UNAVAILABLE
+              return 0
+            }
+            printf '%s\n' "$stats"
+            requests="$(awk '$1=="Compile" && $2=="requests" && NF==3 {print $3}' <<< "$stats")"
+            hits="$(awk '$1=="Cache" && $2=="hits" && NF==3 {print $3}' <<< "$stats")"
+            size="$(du -sb -- "$SCCACHE_DIR" | cut -f1)" || size=unknown
+            if [[ "$requests" =~ ^[0-9]{1,10}$ && "$hits" =~ ^[0-9]{1,10}$ && "$size" =~ ^[0-9]{1,11}$ ]] &&
+               (( requests > 0 && hits <= requests && size <= 536870912 )); then
+              echo "KMJ_COMPILER_CACHE_REQUESTS=$requests"
+              echo "KMJ_COMPILER_CACHE_HITS=$hits"
+              echo "KMJ_COMPILER_CACHE_BYTES=$size"
+              echo KMJ_COMPILER_CACHE_EVIDENCE=OBSERVED_NOT_ACCELERATION_PROOF
+            else
+              echo KMJ_COMPILER_CACHE_EVIDENCE=UNQUALIFIED
+            fi
+            sccache --stop-server >/dev/null 2>&1 || true
+          }
+          # EXIT preserves the original build/test exit code. Telemetry is
+          # advisory; never retry or mask a failed compilation.
+          trap 'rc=$?; capture_cache_stats || true; exit "$rc"' EXIT
           time bash kmj/build-community.sh
           test "$(target/kmj-community/kmj-mail-engine --version)" = "KMJ Mail Engine 1.2.0"
           test "$(target/kmj-community/kmj-mail-engine --kmj-version)" = "KMJ Mail Engine 1.2.0"
