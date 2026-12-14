@@ -76,3 +76,10 @@ jobs:
           fi
           echo 'KMJ_HELP_BRANDING=PASS'
           echo 'KMJ_CANDIDATE_BINARY=BUILT_NOT_SIGNED_NOT_DEPLOYED'
+      - name: Verify native registry refuses unsupported conditional writes
+        if: steps.smart-ci.outputs.profile == 'full'
+        run: |
+          test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
+          cargo test --locked --release -p jmap --lib --no-default-features \
+            --features store/postgres,directory/postgres \
+            registry::set::conditional_registry_tests::rejects_every_supplied_state_without_claiming_cas_support -- --exact
