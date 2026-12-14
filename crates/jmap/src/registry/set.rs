@@ -102,6 +102,33 @@ pub trait RegistrySet: Sync + Send {
     ) -> impl Future<Output = trc::Result<SetResponse<Registry>>> + Send;
 }
 
+fn require_stateless_registry_set(
+    if_in_state: Option<&jmap_proto::types::state::State>,
+) -> trc::Result<()> {
+    if if_in_state.is_some() {
+        return Err(trc::JmapEvent::StateMismatch.into_err());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod conditional_registry_tests {
+    use super::require_stateless_registry_set;
+    use jmap_proto::types::state::State;
+
+    #[test]
+    fn rejects_every_supplied_state_without_claiming_cas_support() {
+        assert!(require_stateless_registry_set(None).is_ok());
+        for state in [
+            State::new_initial(),
+            State::new_exact(7),
+            State::new_intermediate(1, 7, 1),
+        ] {
+            assert!(require_stateless_registry_set(Some(&state)).is_err());
+        }
+    }
+}
+
 async fn registry_object_set(
     mut set: RegistrySetResponse<'_>,
 ) -> trc::Result<SetResponse<Registry>> {
@@ -766,6 +793,11 @@ impl RegistrySet for Server {
             )));
         }
         self.assert_enterprise_object(object_type)?;
+
+        // Registry/get does not expose a collection state and registry writes
+        // only assert individual stored object revisions. Never silently turn
+        // a client CAS request into an unconditional mutation.
+        require_stateless_registry_set(request.if_in_state.as_ref())?;
 
         let object_flags = object_type.flags();
         let is_singleton = (object_flags & OBJ_SINGLETON) != 0;
