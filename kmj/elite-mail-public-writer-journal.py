@@ -35,10 +35,13 @@ PINS = ("driver_sha256", "historical_grant_sha256", "backup_witness_sha256",
         "candidate_instance_sha256", "expected_public_leaf_sha256",
         "writer_exclusion_policy_sha256", "old_tls_material_sha256")
 SCHEMAS = {
-    "KMJ_STATELESS_LISTENER_CREATE_INTENT_V1", "KMJ_STATELESS_LISTENER_OWNED_V1",
-    "KMJ_STATELESS_LISTENER_COMPLETE_V1", "KMJ_STATELESS_LISTENER_DESTROY_INTENT_V1",
-    "KMJ_STATELESS_LISTENER_ROLLBACK_COMPLETE_V1", "KMJ_STATELESS_TLS_INTENT_V1",
-    "KMJ_STATELESS_TLS_COMPLETE_V1",
+    "KMJ_STATELESS_LISTENER_CREATE_INTENT_V1": "source_sha name before_sha256 requested",
+    "KMJ_STATELESS_LISTENER_OWNED_V1": "source_sha name id before_sha256",
+    "KMJ_STATELESS_LISTENER_COMPLETE_V1": "source_sha before after owned registry_cas_supported production_ready",
+    "KMJ_STATELESS_LISTENER_DESTROY_INTENT_V1": "source_sha name id before_sha256",
+    "KMJ_STATELESS_LISTENER_ROLLBACK_COMPLETE_V1": "record_sha256 registry_readback_restored native_restart_verified production_ready",
+    "KMJ_STATELESS_TLS_INTENT_V1": "source_sha phase certificate_id old_leaf_sha256 expected_public_leaf_sha256",
+    "KMJ_STATELESS_TLS_COMPLETE_V1": "source_sha phase certificate_id certificate_readback_verified old_leaf_sha256 expected_public_leaf_sha256 registry_cas_supported private_key_readback_verified native_restart_verified production_ready",
 }
 MAX_ENTRY = 131072
 MAX_ENTRIES = 64
@@ -145,14 +148,18 @@ def safe_row(row):
     need(type(row) is dict and row.get("schema") in SCHEMAS
          and row.get("public_cutover") is False and row.get("source_sha",SOURCE)==SOURCE,
          "WRITER_JOURNAL_SCOPE")
+    need(set(row)=={"schema","public_cutover"}|set(SCHEMAS[row["schema"]].split()),
+         "WRITER_JOURNAL_FIELDS")
+    for k in ("registry_cas_supported","native_restart_verified","production_ready","private_key_readback_verified"):
+        if k in row:need(row[k] is False,"WRITER_JOURNAL_FALSE_CLAIM")
     # Recursively exclude secret fields and PEM material even if a future
     # caller accidentally includes an entire registry request in a receipt.
     def walk(v,depth=0):
         need(depth<=12,"WRITER_JOURNAL_DEPTH")
         if type(v) is dict:
             for k,x in v.items():
-                need(type(k) is str and not any(s in k.lower() for s in
-                     ("password","privatekey","secret","credential","authorization")),
+                need(type(k) is str and (k=="private_key_readback_verified" and x is False or not any(s in k.lower() for s in
+                     ("password","privatekey","private_key","secret","credential","authorization"))),
                      "WRITER_JOURNAL_SECRET_FIELD")
                 walk(x,depth+1)
         elif type(v) is list:
@@ -177,7 +184,7 @@ class Reservation:
         need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite"
              and Path("/proc/self/cgroup").read_text()=="0::"+CGROUP+"\n",
              "WRITER_ELITE_SCOPE")
-        need(type(attempt) is Path or isinstance(attempt,Path),"WRITER_ATTEMPT_TYPE")
+        need(isinstance(attempt,Path) and type(expected) is dict,"WRITER_ATTEMPT_TYPE")
         need(attempt.parent==Path("/root") and attempt.name==expected.get("attempt")
              and callable(authority) and callable(physical), "WRITER_ATTEMPT_SCOPE")
         directory(attempt,True); directory(ETC); directory(KEY.parent)
@@ -219,21 +226,31 @@ class Reservation:
              and read_at(self.afd,"writer-grant.json",(0o400,))==self.raw
              and read_at(self.afd,"writer-grant.sig",(0o400,),64)==self.sig,
              "WRITER_AUTHORITY_DRIFT")
+        kfd=os.open(KEY.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:need(read_at(kfd,KEY.name,(0o400,0o444,0o600,0o644),4096)==self.key,
+                 "WRITER_OWNER_KEY_DRIFT")
+        finally:os.close(kfd)
         validate(self.raw,self.expected,int(time.time()))
         need(self.authority() is True,"WRITER_PREDECESSOR_AUTHORITY")
         return True
     def guard(self):
-        self.check()
-        need(self.physical() is True,"WRITER_PHYSICAL_EXCLUSION_REQUIRED")
-        return True
+        try:
+            self.check()
+            need(self.physical() is True,"WRITER_PHYSICAL_EXCLUSION_REQUIRED")
+            self.verify_journal()
+            return True
+        except BaseException:
+            self.poisoned=True
+            raise
+    def verify_journal(self):
+        names=[f"{i:04d}.json" for i in range(1,len(self.entries)+1)]
+        need(sorted(os.listdir(self.jfd))==names,"WRITER_JOURNAL_UNEXPECTED_ENTRY")
+        for name,digest in zip(names,self.entries):
+            need(sha(read_at(self.jfd,name,(0o400,)))==digest,"WRITER_JOURNAL_DRIFT")
     def journal(self,row):
         try:
             self.guard();safe_row(row)
             need(len(self.entries)<MAX_ENTRIES,"WRITER_JOURNAL_LIMIT")
-            expected_names=[f"{i:04d}.json" for i in range(1,len(self.entries)+1)]
-            need(sorted(os.listdir(self.jfd))==expected_names,"WRITER_JOURNAL_UNEXPECTED_ENTRY")
-            for name,digest in zip(expected_names,self.entries):
-                need(sha(read_at(self.jfd,name,(0o400,)))==digest,"WRITER_JOURNAL_DRIFT")
             entry=canonical({"schema":"KMJ_PUBLIC_WRITER_JOURNAL_ENTRY_V1",
                 "sequence":len(self.entries)+1,"previous_sha256":self.entries[-1] if self.entries else None,
                 "grant_sha256":sha(self.raw),"row":row})
