@@ -1,0 +1,24 @@
+name: KMJ signed writer transition isolated offline QA
+on:
+  push:
+    branches:
+      - feat/mail-signed-writer-transition-contract-15122026
+    paths:
+      - kmj/elite-mail-public-signed-writer-transition.py
+      - kmj/test_elite_mail_public_signed_writer_transition.py
+      - .github/workflows/kmj-signed-writer-transition-offline.yml
+permissions:
+  contents: read
+jobs:
+  signed-writer-transition-offline:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run only new signed transition contract tests
+        run: |
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_public_signed_writer_transition.py' -v
+          echo 'KMJ_SIGNED_WRITER_TRANSITION_SOURCE_ONLY=PASS'
