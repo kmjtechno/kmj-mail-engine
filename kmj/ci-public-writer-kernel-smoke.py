@@ -136,7 +136,18 @@ def main():
         run(["/usr/sbin/nft","-c","-f","-"],plan)
         run(["/usr/sbin/nft","-f","-"],plan)
         raw=run(["/usr/sbin/nft","-n","-y","list","table","inet",m.MAINTENANCE_TABLE])
-        m.verify_fence_readback(raw,uid)
+        # These are synthetic, namespace-local rule definitions only.
+        # Emit a diagnostic before refusing renderer drift; no host data.
+        try:
+            m.verify_fence_readback(raw,uid)
+        except m.Refused:
+            print("KMJ_WRITER_CI_EXPECTED_RULES_BEGIN",flush=True)
+            print(m.expected_fence_readback(uid).decode("ascii"),flush=True)
+            print("KMJ_WRITER_CI_OBSERVED_RULES_BEGIN",flush=True)
+            print(raw.decode("ascii"),flush=True)
+            print("KMJ_WRITER_CI_CGROUP_PINS="+str([g.stat().st_ino for g in groups]),flush=True)
+            print("KMJ_WRITER_CI_RULES_END",flush=True)
+            raise
         probe(m.DB_PORT,recovery,uid,True)
         probe(m.RECOVERY_PORT,writer,0,True)
         for port,cg,who in ((m.DB_PORT,None,0),(m.DB_PORT,None,uid),
