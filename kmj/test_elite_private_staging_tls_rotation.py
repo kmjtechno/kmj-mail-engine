@@ -45,7 +45,7 @@ class Tests(unittest.TestCase):
     def rotate(self,previous=0,new=1,**kw):
         p,k,ld,pd,kd=self.material[new]
         old=self.material[previous][2]
-        projection={"system_id":"sys","certificate_id":"cert","hostname":m.HOST",
+        projection={"system_id":"sys","certificate_id":"cert","hostname":m.HOST,
                     "leaf_der_sha256":old,"secret_export_enabled":False}
         args=dict(system_id="sys",certificate_id="cert",prior_projection_sha=m.sha(m.canonical(projection)),
                   prior_leaf_sha=old,new_leaf_sha=ld,new_pem=p,new_key=k,new_pem_sha=pd,new_key_sha=kd,
