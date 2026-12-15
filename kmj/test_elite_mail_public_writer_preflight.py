@@ -117,3 +117,112 @@ class PreflightTests(unittest.TestCase):
     def test_duplicate_json_rejected(self):
         with self.assertRaises(m.Refused):
             m.strict(b'{"role":"postgres","role":"other"}')
+
+
+class MaintenanceFenceTests(unittest.TestCase):
+    def test_readback_exact_rules_and_no_extra_permission(self):
+        good=m.expected_fence_readback(1234)
+        self.assertTrue(m.verify_fence_readback(good,1234))
+        self.assertTrue(m.verify_fence_readback(good.replace(b"\n",b"\n\t"),1234))
+        for bad in (good.replace(b"priority -155",b"priority -150"),
+                    good.replace(b"meta skuid 1234",b"meta skuid 0"),
+                    good.replace(b'socket cgroupv2 level 2 "system.slice/'+m.RECOVERY.encode()+b'"',b''),
+                    good.replace(b"38444 } drop",b"38444 } accept"),
+                    good.replace(b"chain output {",b"chain output {\naccept"),
+                    good.replace(b'ip saddr 127.0.0.1 ',b'')):
+            with self.subTest(raw=bad[:40]),self.assertRaises(m.Refused):
+                m.verify_fence_readback(bad,1234)
+        with self.assertRaises(m.Refused):
+            m.verify_fence_readback(good,1235)
+
+    def test_readback_refuses_reordered_and_foreign_objects(self):
+        raw=m.expected_fence_readback(1234)
+        lines=raw.splitlines()
+        lines[3],lines[4]=lines[4],lines[3]
+        for changed in (b"\n".join(lines),raw+b"\ntable inet other {}\n",
+                        raw.replace(b"chain input",b"chain forward")):
+            with self.assertRaises(m.Refused):
+                m.verify_fence_readback(changed,1234)
+
+    def observe(self, stack, *, readbacks=None, recovery_pins=None):
+        from types import SimpleNamespace
+        uid=1234
+        raw=m.expected_fence_readback(uid)
+        stack.enter_context(patch.object(m.os,"getuid",return_value=0))
+        stack.enter_context(patch.object(m.os,"geteuid",return_value=0))
+        stack.enter_context(patch.object(m.socket,"gethostname",return_value="KMJ-elite"))
+        stack.enter_context(patch.object(m.pwd,"getpwnam",return_value=SimpleNamespace(pw_uid=uid)))
+        values=recovery_pins or [(1,21)]*3
+        def cgroup(unit):
+            return values.pop(0) if unit==m.RECOVERY else (1,22)
+        stack.enter_context(patch.object(m,"cgroup_pin",side_effect=cgroup))
+        stack.enter_context(patch.object(m,"identity",return_value=(123,456,1,22)))
+        run=stack.enter_context(patch.object(m,"run",side_effect=readbacks or [raw,raw]))
+        args=dict(expected_plan_sha256=m.sha(m.fence_plan(uid)),
+                  expected_recovery_cgroup=(1,21),expected_writer_cgroup=(1,22))
+        return args,run
+
+    def test_fixed_readonly_observation_never_grants_authority(self):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            args,run=self.observe(stack)
+            r=m.observe_maintenance_fence(**args)
+            self.assertTrue(r["exact_maintenance_table_observed"])
+            self.assertTrue(r["cgroup_pins_matched"])
+            for key in ("negative_probes_verified","physical_writer_exclusion_verified",
+                        "signed_live_authority_verified","registry_write_authorized",
+                        "host_mutation","public_cutover","production_ready"):
+                self.assertIs(r[key],False)
+            self.assertEqual(run.call_count,2)
+            for call in run.call_args_list:
+                self.assertEqual(call.args[0],["/usr/sbin/nft","-n","-y","list","table","inet",
+                                              m.MAINTENANCE_TABLE])
+
+    def test_cgroup_inode_and_table_drift_refused(self):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            args,run=self.observe(stack,recovery_pins=[(1,21),(1,99)])
+            with self.assertRaisesRegex(m.Refused,"FENCE_PIN_DRIFT"):
+                m.observe_maintenance_fence(**args)
+        with ExitStack() as stack:
+            raw=m.expected_fence_readback(1234)
+            args,run=self.observe(stack,readbacks=[raw,raw+b"\n"])
+            with self.assertRaisesRegex(m.Refused,"FENCE_READBACK_DRIFT"):
+                m.observe_maintenance_fence(**args)
+        with ExitStack() as stack:
+            args,run=self.observe(stack)
+            args["expected_plan_sha256"]="b"*64
+            with self.assertRaisesRegex(m.Refused,"FENCE_PIN_DRIFT"):
+                m.observe_maintenance_fence(**args)
+            run.assert_not_called()
+
+    def historical_policy(self):
+        # Actual original source generator, not a weaker hand-built stand-in.
+        spec=importlib.util.spec_from_file_location("egress",Path(__file__).with_name(
+             "elite-mail-public-egress-fence.py"))
+        old=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        return old.rules(1234,old.normalized_networks(old.SPECIAL))
+
+    def test_historical_egress_conflict_not_approved(self):
+        old=self.historical_policy()
+        r=m.egress_compatibility(old,m.sha(old),1234)
+        self.assertEqual(r["state"],"RECOVERY_REPLY_BLOCKED_BY_HISTORICAL_EGRESS_POLICY")
+        self.assertTrue(r["new_owner_signed_policy_required"])
+        self.assertFalse(r["live_policy_verified"])
+        self.assertFalse(r["registry_write_authorized"])
+        plan=m.recovery_egress_reply_plan(1234)
+        self.assertIn(b"tcp sport 38444 meta skuid 1234",plan)
+        self.assertIn(b'ip saddr 127.0.0.1 ip daddr 127.0.0.1',plan)
+        self.assertIn(b"ct direction reply ct state established accept",plan)
+        self.assertEqual(r["candidate_reply_rule_sha256"],m.sha(plan))
+
+    def test_egress_pin_or_unreviewed_rule_refused(self):
+        old=self.historical_policy()
+        with self.assertRaises(m.Refused):
+            m.egress_compatibility(old,"d"*64,1234)
+        for bad in (old.replace(b"tcp dport 25 accept",b"tcp dport 26 accept"),
+                    old.replace(b"ct direction reply",b"ct direction original"),
+                    old.replace(b"3993, 3994, 38443",b"3993, 3994, 38444")):
+            with self.assertRaises(m.Refused):
+                m.egress_compatibility(bad,m.sha(bad),1234)
