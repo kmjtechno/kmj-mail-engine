@@ -32,7 +32,10 @@ PINS={"historical_manifest_sha256","historical_signature_sha256",
       "activation_receipt_sha256","steady_policy_sha256","qualification_policy_sha256",
       "recovery_policy_sha256","bootstrap_evidence_sha256","qualification_origin_sha256",
       "staging_unit_sha256","qualification_unit_sha256","preflight_sha256",
-      "network_sha256","review_evidence_sha256","renewal_driver_sha256"}
+      "network_sha256","review_evidence_sha256","renewal_driver_sha256",
+      "historical_leaf_sha256","historical_key_sha256",
+      "replacement_ca_sha256","replacement_leaf_sha256","replacement_key_sha256",
+      "staging_backup_witness_sha256","certificate_registry_projection_sha256"}
 HEX=re.compile(r"[a-f0-9]{64}")
 class Refused(ValueError):pass
 def need(ok,code):
