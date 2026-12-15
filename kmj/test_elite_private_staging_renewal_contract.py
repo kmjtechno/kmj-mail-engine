@@ -53,7 +53,9 @@ class RenewalTests(unittest.TestCase):
         for kw in ({"now":2000},{"now":999},{"expected_attempt":"kmj-stage-renew-"+"c"*32}):
             with self.assertRaises(m.Refused):self.verify(**kw)
     def test_changed_live_pins_rejected_even_with_valid_signature(self):
-        for field in ("config_sha256","activation_receipt_sha256","staging_unit_sha256","review_evidence_sha256"):
+        for field in ("config_sha256","activation_receipt_sha256","staging_unit_sha256","review_evidence_sha256",
+                      "replacement_ca_sha256","replacement_leaf_sha256","replacement_key_sha256",
+                      "staging_backup_witness_sha256","certificate_registry_projection_sha256"):
             changed=dict(self.pins,**{field:"d"*64})
             with self.assertRaises(m.Refused):self.verify(observed_pins=changed)
     def test_historical_and_fresh_signature_tampering(self):
