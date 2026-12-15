@@ -71,6 +71,22 @@ def reviewed(pr,head):
         remote=verifier.fetch("https://raw.githubusercontent.com/"+obs.REPO+"/"+head+"/kmj/"+n,262144)
         need(raw==remote,"ROTATION_REVIEWED_SOURCE_DRIFT");pins[n]=sha(raw)
     return verifier,current,pins,modules
+def verify_quiescent_units(boot,qualification,act):
+    recovery=boot.show(boot.UNIT)
+    boot.identity(recovery)
+    need(recovery["ActiveState"]=="inactive" and recovery["MainPID"]=="0",
+         "ROTATION_RECOVERY_NOT_INACTIVE")
+    qstate=qualification.identity(boot)
+    need(qstate["ActiveState"]=="inactive" and qstate["MainPID"]=="0",
+         "ROTATION_QUAL_UNIT_NOT_INACTIVE")
+    steady=act.show(boot.STEADY)
+    act.require_service_identity(steady)
+    need(steady["ActiveState"] in ("inactive","failed") and steady["MainPID"]=="0",
+         "ROTATION_STEADY_NOT_QUIESCENT")
+    boot.ports_free(boot.PORTS)
+    need(not os.path.lexists(boot.CREDENTIAL),"ROTATION_EXISTING_RECOVERY_CREDENTIAL")
+    return True
+
 def capture(pr,head,bundle,archive):
     verifier,review,source_pins,modules=reviewed(pr,head)
     evidence=ev.collect(bundle,archive,BACKUP_SHA,CA_SHA,LEAF_SHA)
@@ -98,6 +114,7 @@ def capture(pr,head,bundle,archive):
     # write, not only after rotation. Use the new exact reviewed helper.
     qualification=load("elite-private-qualification")
     qualification.pg_isolation(boot,cfg)
+    verify_quiescent_units(boot,qualification,act)
     def filehash(path,mode=0o600):return sha(obs.trusted(path,262144,mode))
     origin=history.QUALIFICATION_ORIGIN
     origin_sha=filehash(origin) if os.path.lexists(origin) else sha(canon({"verified_original_qualification_policy":historical}))

@@ -63,6 +63,33 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"STAGING_LEASE_HBA_UNSAFE_PRECEDENCE"):
             q.pg_isolation(boot,{})
         self.assertEqual(boot.sql.call_count,1)
+    def test_reviewed_head_has_one_canonical_writer_check(self):
+        workflow=(Path(__file__).resolve().parents[1]/".github/workflows/kmj-staging-writer-fence.yml").read_text()
+        self.assertEqual(workflow.count("branches: [main]"),1)
+        self.assertIn("  pull_request:",workflow)
+        self.assertEqual(workflow.count("  staging-writer-kernel:"),1)
+        self.assertNotIn("branches: [feat/",workflow)
+        self.assertNotIn("branches: [fix/",workflow)
+    def test_prewrite_unit_preconditions(self):
+        boot=Mock();qualification=Mock();act=Mock()
+        inactive={"ActiveState":"inactive","MainPID":"0"}
+        boot.show.return_value=inactive
+        qualification.identity.return_value=inactive
+        act.show.return_value={"ActiveState":"failed","MainPID":"0"}
+        with patch.object(d.os.path,"lexists",return_value=False):
+            self.assertTrue(d.verify_quiescent_units(boot,qualification,act))
+            boot.ports_free.assert_called_once_with(boot.PORTS)
+            qualification.identity.return_value={"ActiveState":"failed","MainPID":"0"}
+            with self.assertRaisesRegex(d.Refused,"ROTATION_QUAL_UNIT_NOT_INACTIVE"):
+                d.verify_quiescent_units(boot,qualification,act)
+            qualification.identity.return_value=inactive
+            boot.show.return_value={"ActiveState":"active","MainPID":"123"}
+            with self.assertRaisesRegex(d.Refused,"ROTATION_RECOVERY_NOT_INACTIVE"):
+                d.verify_quiescent_units(boot,qualification,act)
+        boot.show.return_value=inactive
+        with patch.object(d.os.path,"lexists",return_value=True):
+            with self.assertRaisesRegex(d.Refused,"ROTATION_EXISTING_RECOVERY_CREDENTIAL"):
+                d.verify_quiescent_units(boot,qualification,act)
     def test_wrong_db_port_fails_before_query(self):
         with patch.object(l,"run") as run:
             with self.assertRaises(l.Refused):l.db_sessions(55433)

@@ -1,7 +1,9 @@
 name: KMJ staging writer fence QA
 on:
+  # Feature heads are qualified by pull_request only. Do not create a
+  # second same-name check on the exact reviewed head via a push event.
   push:
-    branches: [feat/staging-signed-rotation-driver-15122026, fix/staging-hba-rehearsal-prefix-15122026]
+    branches: [main]
     paths:
       - 'kmj/elite-private-staging-writer-fence.py'
       - 'kmj/qualify-staging-writer-fence-kernel.py'
