@@ -21,7 +21,7 @@ lease=load("elite-private-staging-writer-lease")
 BASE=obs.BASE;ETC=obs.ETC
 PR112_HEAD="4bbbebf81cd026919c0305ba748b52565707d311"
 NEW_FILES=("elite-private-staging-rotation-driver.py","elite-private-staging-writer-fence.py",
-           "elite-private-staging-writer-lease.py","elite-private-qualification.py")
+           "elite-private-staging-writer-lease.py","elite-private-qualification.py","elite-private-bootstrap-resume.py")
 OBS_DIR=Path("/root/kmj-stage-observe-49022cac2f2e16c366c3a581054ef8db")
 OBS_SHA="fd6e810ea5bffd75efa8b8820c5b1b27f14d171bad4d3c069943c9d0f3e68561"
 PROJECTION_SHA="76cb1ec2710d8cbe9c24b311fff9a8e7984e24989927507914247314312c675a"
@@ -84,14 +84,18 @@ def capture(pr,head,bundle,archive):
     need(sha(raw_cfg)==evidence["config_sha256"],"ROTATION_CONFIG")
     p=strict(obs.trusted(q.POLICY,16384,0o600))
     pre=ev.pre
-    historical,bootstrap_raw=verifier.historical_bootstrap_policy(p,q,boot,pre,raw_cfg)
+    history=load("elite-private-bootstrap-resume")
+    historical,bootstrap_raw=history.historical_bootstrap_policy(p,q,boot,pre,raw_cfg)
+    contract=boot.load("elite-private-bootstrap-contract.py",modules["elite-private-bootstrap-contract.py"])
+    verifier.read_persisted(boot,raw_cfg,contract)
     # Recheck existing synthetic accounts and original CA before rotation.
     _,accounts,bootstrap=q.verify_bootstrap(historical,boot,pre,raw_cfg)
     port=cfg["port"];uid=pwd.getpwnam("kmjmailstg").pw_uid
+    need(port==5432,"ROTATION_QUALIFICATION_DB_PORT_REVIEW_REQUIRED")
     lease.db_sessions(port,idle=True)
     need(lease.uid_processes(uid)==set(),"ROTATION_STAGING_UID_BUSY")
     def filehash(path,mode=0o600):return sha(obs.trusted(path,262144,mode))
-    origin=verifier.QUALIFICATION_ORIGIN
+    origin=history.QUALIFICATION_ORIGIN
     origin_sha=filehash(origin) if os.path.lexists(origin) else sha(canon({"verified_original_qualification_policy":historical}))
     # Owner's actual 29/29 isolated restore terminal receipt. It is explicitly
     # an owner-reported restore witness; the archive bytes are rehashed locally.
@@ -119,7 +123,7 @@ def capture(pr,head,bundle,archive):
       review_evidence_sha256=sha(canon(context)),renewal_driver_sha256=source_pins[NEW_FILES[0]],
       staging_backup_witness_sha256=sha(canon(backup_witness)),certificate_registry_projection_sha256=PROJECTION_SHA)
     need(set(pins)==renew.PINS,"ROTATION_PIN_SET")
-    return context,pins,evidence,key,projection,boot,q,act,cfg,accounts
+    return context,pins,evidence,key,projection,boot,q,act,cfg,accounts,modules
 def journal_for(attempt):
     counter=0
     def journal(row):
@@ -156,7 +160,7 @@ def main():
     need(len(sys.argv)==7 and sys.argv[1] in ("--prepare","--rotate-and-qualify"),"ROTATION_ARGUMENTS")
     mode=sys.argv[1];pr=int(sys.argv[2]);head=sys.argv[3];attempt=Path(sys.argv[4])
     bundle=Path(sys.argv[5]);archive=Path(sys.argv[6])
-    context,pins,evidence,key,projection,boot,q,act,cfg,accounts=capture(pr,head,bundle,archive)
+    context,pins,evidence,key,projection,boot,q,act,cfg,accounts,modules=capture(pr,head,bundle,archive)
     if mode=="--prepare":
         need(attempt.parent==Path("/root") and re.fullmatch(r"kmj-stage-renew-[a-f0-9]{32}",attempt.name),"ROTATION_ATTEMPT")
         os.mkdir(attempt,0o700);exact_attempt(attempt);obs.syncdir(attempt.parent)
@@ -177,6 +181,7 @@ def main():
         need(int(time.time())<doc["expires_at"] and
              obs.trusted(attempt/"renewal-request.json",16384,0o400)==raw and
              obs.trusted(attempt/"renewal-request.sig",64,0o400)==sig and
+             obs.trusted(ETC/"owner-ed25519.pub",4096)==key and
              sha(boot.root_read(boot.CONFIG,8192,0o600))==pins["config_sha256"],"ROTATION_AUTHORITY_DRIFT")
         return True
     fd=os.open(ETC,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
@@ -204,13 +209,17 @@ def main():
         password=secrets.token_urlsafe(48);started=False;credential=False;stopped=False
         new_ca,new_leaf,new_key=[ev.read(bundle/n,16384,0o600,0) for n in ("ca.pem","server.pem","server.key")]
         need([sha(x) for x in (new_ca,new_leaf,new_key)]==[pins["replacement_ca_sha256"],pins["replacement_leaf_sha256"],pins["replacement_key_sha256"]],"ROTATION_NEW_MATERIAL")
+        for label,n,h in (("rollback-ca","ca.pem",pins["ca_sha256"]),("rollback-leaf","server.pem",pins["historical_leaf_sha256"]),("rollback-key","server.key",pins["historical_key_sha256"])):
+            old=ev.read(ETC/"tls"/n,16384,0o600,0);need(sha(old)==h,"ROTATION_ROLLBACK_MATERIAL")
+            obs.write_new(attempt/(label+".pem"),old,0o400)
+        journal({"phase":"OLD_TLS_MATERIAL_PRESERVED"})
         try:
             native.install_api()
             boot.write_new(boot.CREDENTIAL,(password+"\n").encode());credential=True
             started=True;pid=boot.start()
             native.install_db(pid)
-            wire=boot.load("elite-private-recovery-transport.py",obs.trusted(BASE/"elite-private-recovery-transport.py",131072,0o444))
-            orchestration=boot.load("elite-private-recovery-orchestration.py",obs.trusted(BASE/"elite-private-recovery-orchestration.py",131072,0o444))
+            wire=boot.load("elite-private-recovery-transport.py",modules["elite-private-recovery-transport.py"])
+            orchestration=boot.load("elite-private-recovery-orchestration.py",modules["elite-private-recovery-orchestration.py"])
             transport=wire.RecoveryTransport(password,lambda local,remote:native.guard() is True and boot.peer_guard(pid,local,remote) is True)
             get=obs.read_only_call(orchestration,transport)
             def call(obj,op,args):
