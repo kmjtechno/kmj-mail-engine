@@ -1,0 +1,34 @@
+name: KMJ staging writer fence QA
+on:
+  push:
+    branches: [feat/staging-signed-rotation-driver-15122026]
+    paths:
+      - 'kmj/elite-private-staging-writer-fence.py'
+      - 'kmj/qualify-staging-writer-fence-kernel.py'
+      - '.github/workflows/kmj-staging-writer-fence.yml'
+  pull_request:
+    paths:
+      - 'kmj/elite-private-staging-writer-fence.py'
+      - 'kmj/qualify-staging-writer-fence-kernel.py'
+      - '.github/workflows/kmj-staging-writer-fence.yml'
+permissions:
+  contents: read
+jobs:
+  staging-writer-kernel:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Qualify staging-only packet scope and rollback
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          if ! command -v nft >/dev/null; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends nftables
+          fi
+          sudo -n env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/unshare --net -- /usr/bin/python3 -I -B kmj/qualify-staging-writer-fence-kernel.py
