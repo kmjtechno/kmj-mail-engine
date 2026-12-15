@@ -370,7 +370,10 @@ def expected_fence_readback(native_uid):
              "WRITER_PREFLIGHT_FENCE_PLAN")
         lines.extend((f"chain {chain} {{", header[0][2:-2]))
         prefix=f"add rule inet {MAINTENANCE_TABLE} {chain} "
-        lines.extend(line[len(prefix):] for line in plan if line.startswith(prefix))
+        # nft -n renders RTN_LOCAL as numeric 2 (actual hosted kernel readback).
+        # Translate this single known constant only; all other tokens stay exact.
+        lines.extend(line[len(prefix):].replace("fib daddr type local tcp", "fib daddr type 2 tcp")
+                     for line in plan if line.startswith(prefix))
         lines.append("}")
     lines.append("}")
     return ("\n".join(lines)+"\n").encode("ascii")
