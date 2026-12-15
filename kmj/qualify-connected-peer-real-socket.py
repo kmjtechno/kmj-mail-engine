@@ -45,9 +45,9 @@ def line(proc,expected):
 def run(fd):
     need(os.getuid()==os.geteuid()!=0,"FIXTURE_NONROOT_REQUIRED")
     require_isolated_network(host_netns_fd=fd)
-    with subprocess.Popen([sys.executable,"-B",str(Path(__file__).resolve()),"--child"],
+    with subprocess.Popen([sys.executable,"-B",str(Path(__file__).resolve()),"--child",str(fd)],
                           stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                          env={"PATH":"/usr/bin:/bin","LC_ALL":"C"},start_new_session=True) as proc:
+                          env={"PATH":"/usr/bin:/bin","LC_ALL":"C"},pass_fds=(fd,),start_new_session=True) as proc:
         try:
             line(proc,b"READY")
             with socket.create_connection(("127.0.0.1",peer.PORT),timeout=5) as client:
@@ -88,10 +88,11 @@ def run(fd):
             "physical_elite_writer_exclusion_verified":False,"production_ready":False}
 
 if __name__=="__main__":
-    if sys.argv[1:]==["--child"]:
+    if len(sys.argv)==3 and sys.argv[1]=="--child":
         # Child also must run as non-root. Only the already isolated
         # parent can launch this fixture in the hosted QA workflow.
         need(os.getuid()==os.geteuid()!=0,"FIXTURE_NONROOT_REQUIRED")
+        require_isolated_network(host_netns_fd=int(sys.argv[2]))
         child()
     else:
         try:
