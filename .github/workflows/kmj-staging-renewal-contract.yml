@@ -1,0 +1,25 @@
+name: KMJ private staging renewal contract QA
+on:
+  push:
+    branches: [fix/staging-signed-renewal-15122026]
+    paths:
+      - 'kmj/elite-private-staging-renewal-contract.py'
+      - 'kmj/test_elite_private_staging_renewal_contract.py'
+      - '.github/workflows/kmj-staging-renewal-contract.yml'
+  pull_request:
+    paths:
+      - 'kmj/elite-private-staging-renewal-contract.py'
+      - 'kmj/test_elite_private_staging_renewal_contract.py'
+      - '.github/workflows/kmj-staging-renewal-contract.yml'
+permissions:
+  contents: read
+jobs:
+  staging-renewal-contract:
+    if: github.repository == 'kmjtechno/kmj-mail-engine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -I -B -m unittest discover -s kmj -p 'test_elite_private_staging_renewal_contract.py' -v
