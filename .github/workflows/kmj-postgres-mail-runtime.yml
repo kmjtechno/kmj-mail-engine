@@ -17,13 +17,15 @@ on:
       - 'kmj/fixture-tls.py'
       - 'kmj/qualify-unified.py'
       - 'kmj/qualify-jmap.py'
+      - 'kmj/qualify-cross-protocol-single-send.py'
+      - 'kmj/test_qualify_cross_protocol_single_send.py'
       - 'kmj/native-restore-smoke.py'
       - 'kmj/verify-native-export.py'
       - 'kmj/test_native_export.py'
       - 'kmj/isolated_network.py'
       - '.github/workflows/kmj-postgres-mail-runtime.yml'
   push:
-    branches: [main]
+    branches: [main, feat/mail-signed-writer-transition-contract-15122026]
     paths:
       - 'kmj/postgres-mail-smoke.py'
       - 'kmj/postgres-mailbox-restore.py'
@@ -35,6 +37,8 @@ on:
       - 'kmj/fixture-tls.py'
       - 'kmj/qualify-unified.py'
       - 'kmj/qualify-jmap.py'
+      - 'kmj/qualify-cross-protocol-single-send.py'
+      - 'kmj/test_qualify_cross_protocol_single_send.py'
       - 'kmj/native-restore-smoke.py'
       - 'kmj/verify-native-export.py'
       - 'kmj/test_native_export.py'
@@ -63,7 +67,8 @@ jobs:
       - name: Verify backup witness and Python syntax before compiling
         run: |
           python3 -B -m unittest discover -s kmj -p test_native_export.py -v
-          python3 -B -c "import ast,pathlib; [ast.parse(pathlib.Path('kmj/'+p).read_text()) for p in ('postgres-mail-smoke.py','postgres-fixture-provision.py','fixture-tls.py','native-restore-smoke.py','qualify-unified.py','qualify-jmap.py')]"
+          python3 -B -c "import ast,pathlib; [ast.parse(pathlib.Path('kmj/'+p).read_text()) for p in ('postgres-mail-smoke.py','postgres-fixture-provision.py','fixture-tls.py','native-restore-smoke.py','qualify-unified.py','qualify-jmap.py','qualify-cross-protocol-single-send.py')]"
+          python3 -B -m unittest discover -s kmj -p test_qualify_cross_protocol_single_send.py -v
           python3 -B -m unittest discover -s kmj -p test_postgres_fixture_provision.py -v
           python3 -B -m unittest discover -s kmj -p test_postgres_mailbox_restore.py -v
           python3 -B -m unittest discover -s kmj -p test_postgres_native_dump_restore.py -v
