@@ -108,16 +108,14 @@ def port_value(v):
     return type(v) is int and 0 < v <= 65535
 
 def run(argv, *, data=None):
-    # argv and input are assembled only from fixed constants below.
+    # Only fixed commands below. subprocess.run kills and reaps its child
+    # on timeout, unlike an unhandled Popen.communicate timeout.
     try:
-        with subprocess.Popen(argv,stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=ENV) as proc:
-            raw,_=proc.communicate(data,timeout=12)
-            need(proc.returncode==0 and len(raw)<=MAX_OUTPUT,"WRITER_PREFLIGHT_COMMAND")
-            return raw
+        proc=subprocess.run(argv,input=data,stdin=subprocess.DEVNULL if data is None else None,
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=ENV,timeout=12,check=False)
+        need(proc.returncode==0 and len(proc.stdout)<=MAX_OUTPUT,"WRITER_PREFLIGHT_COMMAND")
+        return proc.stdout
     except (OSError,subprocess.TimeoutExpired):
-        # Popen's context manager would otherwise wait on a timed-out child.
-        # The child has a bounded SQL statement timeout; no write is issued.
         raise Refused("WRITER_PREFLIGHT_COMMAND") from None
 
 def read_hba():
