@@ -1,0 +1,350 @@
+#!/usr/bin/python3
+"""Fixed, read-only physical writer admission preflight.
+
+This collector correlates the dedicated native recovery process, PostgreSQL
+client backends and kernel TCP socket owners. It is not an exclusive writer
+lease. Observation cannot prevent a future connection, SQL superuser action,
+cgroup change or a kernel policy change. A separately signed root driver must
+enforce isolation and repeat these checks around each mutation. Never opens a
+listener, modifies PostgreSQL, installs firewall rules or restarts a service.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import socket
+import stat
+import subprocess
+
+SOURCE = "052c22c7e25eb66057a0c99593dc7804e4aadf2a"
+ACCOUNT = "kmjmailprd"
+DATABASE = "kmj_mail_engine_production"
+ROLE = "kmj_mail_engine_production_svc"
+DB_PORT = 55433
+RECOVERY_PORT = 38444
+RECOVERY = "kmj-mail-engine-production-candidate-recovery.service"
+STEADY = "kmj-mail-engine-production-candidate.service"
+WRITER = "kmj-mail-public-writer.scope"
+CGROOT = Path("/sys/fs/cgroup/system.slice")
+PGDATA = "/var/lib/postgresql/16/kmjmailprd"
+HBA = Path("/etc/postgresql/16/kmjmailprd/pg_hba.conf")
+BINARY = Path("/opt/kmj-mail-engine/production-candidate/releases") / SOURCE / "kmj-mail-engine"
+BINARY_SHA = "dba2b19755befab74ac06ff40c9930f1bde2b30bc3a2e4f0958c45cab8c82b33"
+HBA_TEXT = (
+    "local all postgres peer\n"
+    f"host {DATABASE} {ROLE} 127.0.0.1/32 scram-sha-256\n"
+    "local replication all reject\nlocal all all reject\n"
+    "host replication all 0.0.0.0/0 reject\nhost replication all ::/0 reject\n"
+    "host all all 0.0.0.0/0 reject\nhost all all ::/0 reject\n"
+).encode("ascii")
+MAX_OUTPUT = 262144
+MAX_SESSIONS = 4
+ENV = {"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C","LC_ALL":"C",
+       "SYSTEMD_PAGER":"cat","PGCONNECT_TIMEOUT":"4",
+       "PGOPTIONS":"-c default_transaction_read_only=on -c statement_timeout=5000"}
+
+# No SQL text, application names, passwords, mail rows or addresses from
+# customer mail are selected. The sole database connection is to postgres,
+# not to the candidate database. A live prepared transaction is a blocker.
+SQL = f"""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT json_build_object(
+ 'database',current_database(),
+ 'role',current_user,
+ 'socket',inet_client_addr() IS NULL,
+ 'read_only',current_setting('transaction_read_only'),
+ 'port',current_setting('port'),
+ 'data_directory',current_setting('data_directory'),
+ 'hba_file',current_setting('hba_file'),
+ 'listen_addresses',current_setting('listen_addresses'),
+ 'loaded_at',floor(extract(epoch FROM pg_conf_load_time()))::bigint,
+ 'hba_errors',(SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL),
+ 'role_ok',EXISTS(SELECT 1 FROM pg_database d JOIN pg_roles r ON d.datdba=r.oid
+   WHERE d.datname='{DATABASE}' AND r.rolname='{ROLE}' AND r.rolcanlogin
+   AND NOT r.rolsuper AND NOT r.rolinherit AND NOT r.rolcreatedb
+   AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls
+   AND d.datconnlimit=8 AND r.rolconnlimit=4
+   AND NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE member=r.oid OR roleid=r.oid)
+   AND NOT EXISTS(SELECT 1 FROM aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) x
+     WHERE x.grantee=0 AND x.privilege_type='CONNECT')),
+ 'prepared',(SELECT count(*) FROM pg_prepared_xacts WHERE database='{DATABASE}'),
+ 'sessions',(SELECT COALESCE(json_agg(json_build_object(
+   'pid',pid,'role',usename,'address',host(client_addr),'port',client_port,
+   'type',backend_type) ORDER BY pid),'[]'::json)
+   FROM pg_stat_activity WHERE datname='{DATABASE}'));
+ROLLBACK;
+"""
+
+class Refused(RuntimeError):
+    pass
+
+def need(ok, code):
+    if not ok:
+        raise Refused(code)
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+def strict(raw):
+    need(type(raw) is bytes and 0 < len(raw) <= MAX_OUTPUT, "WRITER_PREFLIGHT_BOUND")
+    def unique(items):
+        d={}
+        for k,v in items:
+            need(k not in d,"WRITER_PREFLIGHT_DUPLICATE")
+            d[k]=v
+        return d
+    def invalid(_):
+        raise Refused("WRITER_PREFLIGHT_NONFINITE")
+    try:
+        return json.loads(raw,object_pairs_hook=unique,parse_constant=invalid)
+    except (ValueError,UnicodeError,RecursionError):
+        raise Refused("WRITER_PREFLIGHT_JSON") from None
+
+def pid_value(v):
+    return type(v) is int and 1 < v < 2**31
+
+def port_value(v):
+    return type(v) is int and 0 < v <= 65535
+
+def run(argv, *, data=None):
+    # argv and input are assembled only from fixed constants below.
+    try:
+        with subprocess.Popen(argv,stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=ENV) as proc:
+            raw,_=proc.communicate(data,timeout=12)
+            need(proc.returncode==0 and len(raw)<=MAX_OUTPUT,"WRITER_PREFLIGHT_COMMAND")
+            return raw
+    except (OSError,subprocess.TimeoutExpired):
+        # Popen's context manager would otherwise wait on a timed-out child.
+        # The child has a bounded SQL statement timeout; no write is issued.
+        raise Refused("WRITER_PREFLIGHT_COMMAND") from None
+
+def read_hba():
+    # Every directory must be a real directory, not an attacker-controlled
+    # symlink. PostgreSQL's own dedicated config directory may be postgres-owned.
+    postgres=pwd.getpwnam("postgres").pw_uid
+    for p in HBA.parents:
+        st=p.lstat()
+        need(stat.S_ISDIR(st.st_mode) and st.st_uid in (0,postgres)
+             and not st.st_mode&0o022,"WRITER_PREFLIGHT_HBA_PARENT")
+    fd=os.open(HBA,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as f:
+        st=os.fstat(f.fileno())
+        need(stat.S_ISREG(st.st_mode) and st.st_uid in (0,postgres)
+             and st.st_nlink==1 and not st.st_mode&0o022
+             and 0<st.st_size<=8192,"WRITER_PREFLIGHT_HBA_FILE")
+        raw=f.read(8193)
+        end=os.fstat(f.fileno())
+        need(raw==HBA_TEXT and len(raw)==st.st_size
+             and (st.st_mtime_ns,st.st_ctime_ns)==(end.st_mtime_ns,end.st_ctime_ns),
+             "WRITER_PREFLIGHT_HBA_DRIFT")
+    return (sha(raw),st.st_mtime_ns//1_000_000_000,st.st_dev,st.st_ino)
+
+def identity(pid, unit, uid):
+    need(pid_value(pid),"WRITER_PREFLIGHT_PID")
+    p=Path("/proc")/str(pid)
+    raw=(p/"stat").read_bytes()
+    fields=raw.rsplit(b")",1)[-1].split()
+    ids=[x.split()[1:] for x in (p/"status").read_bytes().splitlines() if x.startswith(b"Uid:")]
+    need(len(raw)<=8192 and len(fields)>19 and fields[19].isdigit()
+         and ids==[[str(uid).encode()]*4]
+         and (p/"cgroup").read_bytes()==f"0::/system.slice/{unit}\n".encode(),
+         "WRITER_PREFLIGHT_PROCESS_IDENTITY")
+    cg=(CGROOT/unit).lstat()
+    need(stat.S_ISDIR(cg.st_mode) and cg.st_uid==0 and not cg.st_mode&0o022,
+         "WRITER_PREFLIGHT_CGROUP_IDENTITY")
+    return (pid,int(fields[19]),cg.st_dev,cg.st_ino)
+
+def systemd(unit):
+    need(unit in (RECOVERY,STEADY),"WRITER_PREFLIGHT_UNIT")
+    fields=("Id","LoadState","ActiveState","SubState","MainPID","ControlPID","NeedDaemonReload","ControlGroup")
+    raw=run(["/usr/bin/systemctl","show","--all","--no-pager","--property="+",".join(fields),"--",unit])
+    out={}
+    for line in raw.decode("ascii").splitlines():
+        k,sep,v=line.partition("=")
+        need(sep and k in fields and k not in out,"WRITER_PREFLIGHT_UNIT_FIELDS")
+        out[k]=v
+    need(set(out)==set(fields) and out["Id"]==unit and out["LoadState"]=="loaded"
+         and out["ControlPID"]=="0" and out["NeedDaemonReload"]=="no","WRITER_PREFLIGHT_UNIT_STATE")
+    return out
+
+def native_processes(uid):
+    result=set()
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():continue
+        try:raw=(p/"status").read_bytes()
+        except (FileNotFoundError,ProcessLookupError):continue
+        ids=[x.split()[1:] for x in raw.splitlines() if x.startswith(b"Uid:")]
+        need(len(raw)<=65536 and len(ids)==1 and len(ids[0])==4
+             and all(v.isdigit() for v in ids[0]),"WRITER_PREFLIGHT_UID_SCAN")
+        if uid in map(int,ids[0]):
+            result.add(int(p.name))
+    return result
+
+def database(raw, hba_mtime):
+    d=strict(raw)
+    fields={"database","role","socket","read_only","port","data_directory","hba_file",
+            "listen_addresses","loaded_at","hba_errors","role_ok","prepared","sessions"}
+    need(type(d) is dict and set(d)==fields
+         and d["database"]=="postgres" and d["role"]=="postgres" and d["socket"] is True
+         and d["read_only"]=="on" and d["port"]==str(DB_PORT)
+         and d["data_directory"]==PGDATA and d["hba_file"]==str(HBA)
+         and d["listen_addresses"]=="127.0.0.1" and d["role_ok"] is True
+         and type(d["loaded_at"]) is int and d["loaded_at"]>=hba_mtime
+         and type(d["hba_errors"]) is int and d["hba_errors"]==0
+         and type(d["prepared"]) is int and d["prepared"]==0
+         and type(d["sessions"]) is list and 1<=len(d["sessions"])<=MAX_SESSIONS,
+         "WRITER_PREFLIGHT_DATABASE_IDENTITY")
+    result={}
+    ports=set()
+    for row in d["sessions"]:
+        need(type(row) is dict and set(row)=={"pid","role","address","port","type"}
+             and pid_value(row["pid"]) and row["role"]==ROLE
+             and row["address"]=="127.0.0.1" and port_value(row["port"])
+             and row["port"] not in (DB_PORT,RECOVERY_PORT)
+             and row["type"]=="client backend" and row["pid"] not in result
+             and row["port"] not in ports,"WRITER_PREFLIGHT_FOREIGN_DATABASE_SESSION")
+        result[row["pid"]]=row["port"]
+        ports.add(row["port"])
+    return result
+
+def socket_rows(raw):
+    need(type(raw) is bytes and len(raw)<=MAX_OUTPUT,"WRITER_PREFLIGHT_SOCKET_BOUND")
+    out=[]
+    for line in raw.decode("ascii").splitlines():
+        fields=line.split("users:",1)[0].split()
+        endpoints=[x for x in fields if re.fullmatch(r"(?:[0-9.]+|\[[0-9A-Fa-f:%]+\]|\*):(?:[0-9]+|\*)",x)]
+        need(len(endpoints)==2,"WRITER_PREFLIGHT_SOCKET_FORMAT")
+        a,b=endpoints
+        pids=[int(x) for x in re.findall(r"pid=([0-9]+)",line)]
+        need(pids and all(pid_value(x) for x in pids),"WRITER_PREFLIGHT_SOCKET_OWNER")
+        out.append((a,b,frozenset(pids)))
+    return out
+
+def correlate(rows, sessions, recovery_pid, writer_pid):
+    """Require both TCP directions and exact owners; no count-only inference."""
+    need(pid_value(recovery_pid) and pid_value(writer_pid) and recovery_pid!=writer_pid,
+         "WRITER_PREFLIGHT_SOCKET_SCOPE")
+    db=f"127.0.0.1:{DB_PORT}"
+    recovery=f"127.0.0.1:{RECOVERY_PORT}"
+    expected=set()
+    for pid,port in sessions.items():
+        client=f"127.0.0.1:{port}"
+        expected.add((client,db,frozenset((recovery_pid,))))
+        expected.add((db,client,frozenset((pid,))))
+    observed=set()
+    writer_connections=set()
+    for a,b,owners in rows:
+        need(a.startswith("127.0.0.1:") and b.startswith("127.0.0.1:")
+             and a!=b,"WRITER_PREFLIGHT_NONLOOPBACK")
+        item=(a,b,owners)
+        need(item not in observed,"WRITER_PREFLIGHT_DUPLICATE_SOCKET")
+        observed.add(item)
+        if a==recovery:
+            need(owners==frozenset((recovery_pid,)) and b!=db,
+                 "WRITER_PREFLIGHT_FOREIGN_RECOVERY_CONNECTION")
+            writer_connections.add(b)
+        elif b==recovery:
+            need(owners==frozenset((writer_pid,)) and a!=db,
+                 "WRITER_PREFLIGHT_FOREIGN_RECOVERY_CONNECTION")
+            writer_connections.add(a)
+        else:
+            need(item in expected,"WRITER_PREFLIGHT_FOREIGN_DATABASE_SOCKET")
+    for peer in writer_connections:
+        expected.add((peer,recovery,frozenset((writer_pid,))))
+        expected.add((recovery,peer,frozenset((recovery_pid,))))
+    need(observed==expected and len(writer_connections)<=1,
+         "WRITER_PREFLIGHT_SOCKET_CORRELATION")
+    return len(writer_connections)
+
+def capture():
+    """Fixed Elite read-only observation. Caller must independently enforce
+    and verify an active physical fence; no returned field grants authority.
+    """
+    need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
+         "WRITER_PREFLIGHT_ELITE_ROOT")
+    try:
+        account=pwd.getpwnam(ACCOUNT)
+        need(account.pw_uid!=0 and pwd.getpwuid(account.pw_uid).pw_name==ACCOUNT
+             and all(x.pw_name==ACCOUNT for x in pwd.getpwall() if x.pw_uid==account.pw_uid),
+             "WRITER_PREFLIGHT_NATIVE_UID")
+        writer_pid=os.getpid()
+        def process_snapshot():
+            steady=systemd(STEADY);recovery=systemd(RECOVERY)
+            need(steady["ActiveState"]=="inactive" and steady["SubState"]=="dead"
+                 and steady["MainPID"]=="0" and recovery["ActiveState"]=="active"
+                 and recovery["SubState"]=="running" and recovery["MainPID"].isdigit()
+                 and recovery["ControlGroup"]==f"/system.slice/{RECOVERY}",
+                 "WRITER_PREFLIGHT_LIFECYCLE")
+            pid=int(recovery["MainPID"])
+            w=identity(writer_pid,WRITER,0)
+            r=identity(pid,RECOVERY,account.pw_uid)
+            need(native_processes(account.pw_uid)=={pid},"WRITER_PREFLIGHT_FOREIGN_NATIVE_PROCESS")
+            exe=Path("/proc")/str(pid)/"exe"
+            need(os.readlink(exe)==str(BINARY),"WRITER_PREFLIGHT_BINARY_PATH")
+            with exe.open("rb") as f:
+                st=os.fstat(f.fileno())
+                need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_gid==account.pw_gid
+                     and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o550
+                     and 0<st.st_size<=512*1024*1024
+                     and hashlib.file_digest(f,"sha256").hexdigest()==BINARY_SHA,
+                     "WRITER_PREFLIGHT_BINARY_DIGEST")
+            return (w,r)
+        def observation():
+            hba=read_hba()
+            processes=process_snapshot()
+            recovery_pid=processes[1][0]
+            sessions=database(run(["/usr/sbin/runuser","-u","postgres","--",
+                "/usr/bin/psql","-X","-w","-q","-At","-h","/var/run/postgresql",
+                "-p",str(DB_PORT),"-v","ON_ERROR_STOP=1","-d","postgres"],
+                data=SQL.encode()),hba[1])
+            listeners=socket_rows(run(["/usr/bin/ss","-H","-n","-l","-t","-p",
+                "( sport = :55433 or sport = :38444 )"]))
+            need(len(listeners)==2 and
+                 {x[0] for x in listeners}=={f"127.0.0.1:{DB_PORT}",f"127.0.0.1:{RECOVERY_PORT}"}
+                 and all(x[2]==frozenset((recovery_pid,)) for x in listeners
+                         if x[0]==f"127.0.0.1:{RECOVERY_PORT}"),
+                 "WRITER_PREFLIGHT_LISTENER_SCOPE")
+            postgres_uid=pwd.getpwnam("postgres").pw_uid
+            for a,b,owners in listeners:
+                if a==f"127.0.0.1:{DB_PORT}":
+                    need(len(owners)==1 and all((Path("/proc")/str(pid)).stat().st_uid==postgres_uid
+                         for pid in owners),"WRITER_PREFLIGHT_DB_LISTENER_OWNER")
+            rows=socket_rows(run(["/usr/bin/ss","-H","-n","-t","-p","state","established",
+                "( sport = :55433 or dport = :55433 or sport = :38444 or dport = :38444 )"]))
+            connected=correlate(rows,sessions,recovery_pid,writer_pid)
+            need(process_snapshot()==processes and read_hba()==hba,"WRITER_PREFLIGHT_OBSERVATION_DRIFT")
+            return hba,processes,sessions,connected
+        first=observation()
+        second=observation()
+        need(first==second,"WRITER_PREFLIGHT_UNSTABLE")
+        return {"schema":"KMJ_PUBLIC_WRITER_PREFLIGHT_V1",
+                "source_sha":SOURCE,"hba_exact":True,"database_identity_verified":True,
+                "recovery_identity_verified":True,"socket_ownership_correlated":True,
+                "database_session_count":len(second[2]),"writer_connection_count":second[3],
+                "double_snapshot_matched":True,
+                "physical_fence_verified":False,"physical_writer_exclusion_verified":False,
+                "signed_live_authority_verified":False,"registry_write_authorized":False,
+                "public_cutover":False,"production_ready":False,"host_mutation":False}
+    except (OSError,ValueError,TypeError,UnicodeError,RecursionError):
+        raise Refused("WRITER_PREFLIGHT_READ_REFUSED") from None
+
+def fence_plan(native_uid):
+    """Fixed review/syntax-check candidate only; never applies nftables.
+    cgroup path references are resolved by the kernel/nft runtime. A separately
+    signed driver must pin the actual cgroup instances and verify live policy,
+    negative probes, peer identity and the privileged PostgreSQL trust boundary.
+    """
+    need(type(native_uid) is int and 0<native_uid<2**32-1 and native_uid!=65534,
+         "WRITER_PREFLIGHT_FENCE_UID")
+    table="kmj_mail_writer_maintenance"
+    prefix=f"add rule inet {table} output "
+    return (f"create table inet {table}\n"
+        f"add chain inet {table} output {{ type filter hook output priority -155; policy accept; }}\n"
+        f"add chain inet {table} input {{ type filter hook input priority -155; policy accept; }}\n"
+        +prefix+f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport {DB_PORT} meta skuid {native_uid} socket cgroupv2 level 2 "system.slice/{RECOVERY}" accept\n'
+        +prefix+f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport {RECOVERY_PORT} meta skuid 0 socket cgroupv2 level 2 "system.slice/{WRITER}" accept\n'
+        +prefix+f"fib daddr type local tcp dport {{ {DB_PORT}, {RECOVERY_PORT} }} drop\n"
+        +f'add rule inet {table} input iifname != "lo" tcp dport {{ {DB_PORT}, {RECOVERY_PORT} }} drop\n'
+        ).encode("ascii")
