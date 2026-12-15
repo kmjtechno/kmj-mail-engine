@@ -9,6 +9,8 @@ on:
       - 'kmj/test_elite_private_staging_tls_rotation.py'
       - 'kmj/elite-private-staging-renewal-evidence.py'
       - 'kmj/test_elite_private_staging_renewal_evidence.py'
+      - 'kmj/elite-private-staging-recovery-observation.py'
+      - 'kmj/test_elite_private_staging_recovery_observation.py'
       - '.github/workflows/kmj-staging-renewal-contract.yml'
   pull_request:
     paths:
@@ -18,6 +20,8 @@ on:
       - 'kmj/test_elite_private_staging_tls_rotation.py'
       - 'kmj/elite-private-staging-renewal-evidence.py'
       - 'kmj/test_elite_private_staging_renewal_evidence.py'
+      - 'kmj/elite-private-staging-recovery-observation.py'
+      - 'kmj/test_elite_private_staging_recovery_observation.py'
       - '.github/workflows/kmj-staging-renewal-contract.yml'
 permissions:
   contents: read
@@ -33,3 +37,4 @@ jobs:
       - run: python3 -I -B -m unittest discover -s kmj -p 'test_elite_private_staging_renewal_contract.py' -v
       - run: python3 -I -B -m unittest discover -s kmj -p 'test_elite_private_staging_tls_rotation.py' -v
       - run: python3 -I -B -m unittest discover -s kmj -p 'test_elite_private_staging_renewal_evidence.py' -v
+      - run: python3 -I -B -m unittest discover -s kmj -p 'test_elite_private_staging_recovery_observation.py' -v
