@@ -1,12 +1,13 @@
 name: KMJ staging writer fence QA
 on:
   push:
-    branches: [feat/staging-signed-rotation-driver-15122026]
+    branches: [feat/staging-signed-rotation-driver-15122026, fix/staging-hba-rehearsal-prefix-15122026]
     paths:
       - 'kmj/elite-private-staging-writer-fence.py'
       - 'kmj/qualify-staging-writer-fence-kernel.py'
       - 'kmj/elite-private-staging-rotation-driver.py'
       - 'kmj/elite-private-staging-writer-lease.py'
+      - 'kmj/elite-private-qualification.py'
       - 'kmj/test_elite_private_staging_rotation_driver.py'
       - '.github/workflows/kmj-staging-writer-fence.yml'
   pull_request:
@@ -15,6 +16,7 @@ on:
       - 'kmj/qualify-staging-writer-fence-kernel.py'
       - 'kmj/elite-private-staging-rotation-driver.py'
       - 'kmj/elite-private-staging-writer-lease.py'
+      - 'kmj/elite-private-qualification.py'
       - 'kmj/test_elite_private_staging_rotation_driver.py'
       - '.github/workflows/kmj-staging-writer-fence.yml'
 permissions:
