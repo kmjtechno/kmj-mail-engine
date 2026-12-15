@@ -31,6 +31,7 @@ provision = load("provision", "postgres-fixture-provision.py")
 tls = load("tls_fixture", "fixture-tls.py")
 imap = load("imap_qualifier", "qualify-unified.py")
 jmap = load("jmap_qualifier", "qualify-jmap.py")
+cross = load("cross_protocol_qualifier", "qualify-cross-protocol-single-send.py")
 need = native.need
 MAX = 262144
 
@@ -242,6 +243,29 @@ def run(binary, fd, *, restore=None):
                 need(jmap_result.get("smtp_to_jmap") == "PASS" and
                      jmap_result.get("cross_account_get_denial") == "PASS", "JMAP_QUALIFICATION")
                 print("KMJ_SMTP_JMAP=PASS", flush=True)
+                cross_result = {"scope": "NOT_RUN_IN_RECOVERY_REHEARSAL"}
+                if restore is None:
+                    # Keep restore fixture counts unchanged. Only the fresh
+                    # runtime trial gets these additional synthetic witnesses.
+                    fixtures = []
+                    for kind, port in (("imap", imap_port), ("jmap", jmap_port)):
+                        fixture = root / ("cross-" + kind + ".json")
+                        payload = dict(common, **{kind + "_port": port})
+                        handle = os.open(fixture, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                        with os.fdopen(handle, "w", encoding="ascii") as stream:
+                            json.dump(payload, stream)
+                        fixtures.append(fixture)
+                    try:
+                        cross_result = cross.run(*fixtures, host_netns_fd=fd)
+                    except Exception:
+                        raise native.SmokeError("CROSS_PROTOCOL_SINGLE_SEND_FAILED") from None
+                    need(cross_result.get("single_smtp_send_per_account") == "PASS"
+                         and cross_result.get("same_message_imap_jmap") == "PASS"
+                         and cross_result.get("same_body_imap_jmap") == "PASS"
+                         and cross_result.get("cross_account_isolation") == "PASS"
+                         and cross_result.get("production_ready") is False,
+                         "CROSS_PROTOCOL_SINGLE_SEND_QUALIFICATION")
+                    print("KMJ_SMTP_IMAP_JMAP_SAME_WITNESS=PASS", flush=True)
                 submission_result = {"scope": "NOT_RUN_IN_RECOVERY_REHEARSAL"}
                 if restore is None:
                     try:
@@ -273,7 +297,7 @@ def run(binary, fd, *, restore=None):
             return {"scope": "DISPOSABLE_POSTGRESQL_TWO_ACCOUNT_MAIL_ONLY",
                     "binary_sha256": digest, "postgres_bootstrap": "PASS",
                     "provisioning": "PASS", "imap": imap_result, "jmap": jmap_result,
-                    "submission": submission_result,
+                    "submission": submission_result, "cross_protocol_single_send": cross_result,
                     "mailbox_restore_verified": False, **recovery_result, "production_ready": False}
 
 
