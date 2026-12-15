@@ -157,6 +157,28 @@ def read_only_call(orchestration,transport):
         else:raise Refused("OBS_METHOD_SCOPE")
         return orchestration.call(transport,obj,op,args)
     return call
+def pg_scope(cfg,*,idle):
+    port=cfg.get("port")
+    need(cfg.get("database")=="kmj_mail_engine_staging" and
+         cfg.get("authUsername")=="kmj_mail_engine_staging_svc" and cfg.get("host")=="127.0.0.1" and
+         type(port) is int and 1<=port<=65535 and port!=55433,"OBS_STAGING_DB_SCOPE")
+    sql="""SELECT EXISTS(SELECT 1 FROM pg_database d JOIN pg_roles r ON d.datdba=r.oid
+        WHERE d.datname='kmj_mail_engine_staging' AND r.rolname='kmj_mail_engine_staging_svc'
+        AND d.datallowconn AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreatedb
+        AND NOT r.rolcreaterole AND NOT r.rolreplication AND NOT r.rolbypassrls)
+        AND NOT EXISTS(SELECT 1 FROM pg_stat_activity
+        WHERE (datname='kmj_mail_engine_staging' OR usename='kmj_mail_engine_staging_svc')
+        AND """+("TRUE" if idle else """(datname IS DISTINCT FROM 'kmj_mail_engine_staging'
+        OR usename IS DISTINCT FROM 'kmj_mail_engine_staging_svc'
+        OR client_addr IS DISTINCT FROM '127.0.0.1'::inet)""")+");"
+    env={"PATH":"/usr/bin:/bin","LC_ALL":"C","PGCONNECT_TIMEOUT":"4",
+         "PGPASSFILE":"/dev/null","PGSERVICEFILE":"/dev/null",
+         "PGOPTIONS":"-c default_transaction_read_only=on -c statement_timeout=5000"}
+    p=subprocess.run(["/usr/sbin/runuser","-u","postgres","--","/usr/bin/psql",
+        "-h","/var/run/postgresql","-p",str(port),"-d","postgres",
+        "-X","-w","-qAt","-v","ON_ERROR_STOP=1","-c",sql],
+        env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+    need(p.returncode==0 and p.stdout.strip()==b"t","OBS_STAGING_DB_SESSION_DRIFT")
 def main():
     need(os.getuid()==os.geteuid()==0 and socket.gethostname().split(".")[0]=="KMJ-elite",
          "OBS_ELITE_ROOT")
@@ -199,10 +221,17 @@ def main():
         cfg=boot.root_read(boot.CONFIG,8192,0o600)
         need(sha(cfg)==evidence["config_sha256"],"OBS_CONFIG_DRIFT")
         verifier.read_persisted(boot,cfg,contract)
+        cfgdoc=renew.strict(cfg)
+        pg_scope(cfgdoc,idle=True)
         before=ev.snapshot()
         need(before[boot.UNIT]["ActiveState"]=="inactive","OBS_RECOVERY_NOT_INACTIVE")
         boot.identity(boot.show(boot.UNIT));boot.ports_free(boot.PORTS);boot.existing_mail()
         need(not os.path.lexists(boot.CREDENTIAL),"OBS_EXISTING_CREDENTIAL")
+        probe=boot.run(["/usr/bin/python3","-I","-B",str(BASE/"elite-private-network-probe.py"),"--verify-host-only"],timeout=100)
+        need(probe.returncode==0 and b"KMJ_MAIL_NETWORK_ENFORCEMENT=LANDLOCK_SECCOMP_AND_HOST_IP_FILTER_PASS" in probe.stdout.splitlines(),
+             "OBS_NETWORK_ENFORCEMENT")
+        need(int(time.time())+140<expected["expires_at"] and ev.snapshot()==before,"OBS_PRESTART_DRIFT")
+        pg_scope(cfgdoc,idle=True)
         # A fresh scope-only recovery password, never output or retained after
         # verified stop. Existing staging accounts, DB and TLS are not edited.
         password=secrets.token_urlsafe(48)
@@ -218,6 +247,7 @@ def main():
                 for unit in ("kmj-mail-engine-staging.service","kmj-mail-engine-qualification.service"):
                     s=boot.show(unit);need(s["ActiveState"] in ("inactive","failed") and s["MainPID"]=="0","OBS_STAGING_WRITER_DRIFT")
                 boot.existing_mail()
+                pg_scope(cfgdoc,idle=False)
                 for unit in ("kmj-mail-engine-production-candidate.service","kmj-mail-engine-production-candidate-recovery.service"):
                     s=boot.show(unit)
                     need(s["MainPID"]==before[unit]["MainPID"] and s["ActiveState"]==before[unit]["ActiveState"],
@@ -235,6 +265,7 @@ def main():
                 need(boot.root_read(boot.CREDENTIAL,130,0o600)==(password+"\n").encode("ascii"),
                      "OBS_CREDENTIAL_DRIFT")
                 boot.CREDENTIAL.unlink();boot.syncdir(boot.CREDENTIAL.parent)
+        pg_scope(cfgdoc,idle=True)
         after=ev.snapshot()
         need(all(after[u]==before[u] for u in before if u!=boot.UNIT),"OBS_INCUMBENT_DRIFT")
         result={"schema":"KMJ_STAGING_CERTIFICATE_REGISTRY_PROJECTION_V1",
