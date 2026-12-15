@@ -76,6 +76,7 @@ class WriterJournalTests(unittest.TestCase):
     def fixture(self,fd):
         r=object.__new__(m.Reservation)
         r.closed=False;r.poisoned=False;r.entries=[];r.raw=b"grant";r.jfd=fd
+        r.doc={"operation":"apply"}
         r.check=lambda:m.need(not r.poisoned,"WRITER_LEASE_STATE")
         r.physical=lambda:True
         return r
@@ -87,7 +88,11 @@ class WriterJournalTests(unittest.TestCase):
                 def read(_,name,*args):return Path(d,name).read_bytes()
                 with patch.object(m,"read_at",side_effect=read):
                     self.assertTrue(r.journal(row()))
-                    self.assertTrue(r.journal(row()))
+                    complete=dict(row(),schema="KMJ_STATELESS_TLS_COMPLETE_V1",
+                        certificate_readback_verified=True,registry_cas_supported=False,
+                        private_key_readback_verified=False,native_restart_verified=False,
+                        production_ready=False)
+                    self.assertTrue(r.journal(complete))
                     a,b=[Path(d,n).read_bytes() for n in ("0001.json","0002.json")]
                     self.assertIsNone(m.strict(a)["previous_sha256"])
                     self.assertEqual(m.strict(b)["previous_sha256"],m.sha(a))
@@ -98,6 +103,21 @@ class WriterJournalTests(unittest.TestCase):
                     with self.assertRaises(m.Refused):r.journal(row())
                     self.assertEqual(len(list(Path(d).iterdir())),2)
             finally:os.close(fd)
+    def test_duplicate_intent_poison_before_persistence(self):
+        with tempfile.TemporaryDirectory() as d:
+            fd=os.open(d,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                r=self.fixture(fd)
+                with patch.object(m,"read_at",side_effect=lambda _,name,*args:Path(d,name).read_bytes()):
+                    self.assertTrue(r.journal(row()))
+                    first=Path(d,"0001.json").read_bytes()
+                    with self.assertRaisesRegex(m.Refused,"INSPECTION_TRANSACTION_DRIFT"):
+                        r.journal(row())
+                    self.assertTrue(r.poisoned)
+                    self.assertEqual(Path(d,"0001.json").read_bytes(),first)
+                    self.assertFalse(Path(d,"0002.json").exists())
+            finally:
+                os.close(fd)
     def test_physical_loss_is_not_retryable(self):
         r=self.fixture(-1)
         r.physical=lambda:False
