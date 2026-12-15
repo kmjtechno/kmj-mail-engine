@@ -338,16 +338,25 @@ def fence_plan(native_uid):
          "WRITER_PREFLIGHT_FENCE_UID")
     table="kmj_mail_writer_maintenance"
     prefix=f"add rule inet {table} output "
+    # Only a new connection from the exact root writer scope can acquire
+    # this dedicated connection mark. Never overwrite a nonzero mark.
+    # An Elite driver must separately prove the mark is exclusively reserved
+    # and absent from pre-existing connections and competing mark setters.
+    writer=(f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 '
+            f'tcp dport {RECOVERY_PORT} meta skuid 0 '
+            f'socket cgroupv2 level 2 "system.slice/{WRITER}" ')
     return (f"create table inet {table}\n"
         f"add chain inet {table} output {{ type filter hook output priority -155; policy accept; }}\n"
         f"add chain inet {table} input {{ type filter hook input priority -155; policy accept; }}\n"
         +prefix+f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport {DB_PORT} meta skuid {native_uid} socket cgroupv2 level 2 "system.slice/{RECOVERY}" accept\n'
-        +prefix+f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport {RECOVERY_PORT} meta skuid 0 socket cgroupv2 level 2 "system.slice/{WRITER}" accept\n'
+        +prefix+writer+f"ct direction original ct state new ct mark 0x00000000 ct mark set {WRITER_CONNTRACK_MARK} accept\n"
+        +prefix+writer+f"ct direction original ct mark {WRITER_CONNTRACK_MARK} accept\n"
         +prefix+f"fib daddr type local tcp dport {{ {RECOVERY_PORT}, {DB_PORT} }} drop\n"
         +f'add rule inet {table} input iifname != "lo" tcp dport {{ {RECOVERY_PORT}, {DB_PORT} }} drop\n'
         ).encode("ascii")
 
 
+WRITER_CONNTRACK_MARK = "0x4b4d4a01"
 MAINTENANCE_TABLE = "kmj_mail_writer_maintenance"
 EGRESS_TABLE = "kmj_mail_public_egress"
 
@@ -360,7 +369,7 @@ def expected_fence_readback(native_uid):
     away predicates, priority, object names, rule ordering or verdicts.
     """
     plan = fence_plan(native_uid).decode("ascii").splitlines()
-    need(len(plan)==7 and plan[0]==f"create table inet {MAINTENANCE_TABLE}",
+    need(len(plan)==8 and plan[0]==f"create table inet {MAINTENANCE_TABLE}",
          "WRITER_PREFLIGHT_FENCE_PLAN")
     lines=[f"table inet {MAINTENANCE_TABLE} {{"]
     for chain in ("output","input"):
@@ -372,7 +381,10 @@ def expected_fence_readback(native_uid):
         prefix=f"add rule inet {MAINTENANCE_TABLE} {chain} "
         # nft -n renders RTN_LOCAL as numeric 2 (actual hosted kernel readback).
         # Translate this single known constant only; all other tokens stay exact.
-        lines.extend(line[len(prefix):].replace("fib daddr type local tcp", "fib daddr type 2 tcp")
+        lines.extend(line[len(prefix):]
+                     .replace("fib daddr type local tcp", "fib daddr type 2 tcp")
+                     .replace("ct direction original ct", "ct direction 0 ct")
+                     .replace("ct state new ct", "ct state 0x8 ct")
                      for line in plan if line.startswith(prefix))
         lines.append("}")
     lines.append("}")
@@ -455,6 +467,9 @@ def observe_maintenance_fence(*, expected_plan_sha256, expected_recovery_cgroup,
 def recovery_egress_reply_plan(native_uid):
     """Source-only narrow exception for a NEW signed egress policy.
 
+    A TCP SYN-ACK may not have a full socket for reply-side cgroup matching.
+    Require the conntrack mark acquired by the original root writer cgroup,
+    exact native UID, loopback, recovery source port and reply state instead.
     The historical egress policy drops recovery-port replies. An accept in
     the earlier maintenance hook cannot override its later drop. Do not
     remove, flush or alter the installed historical fence to work around
@@ -465,7 +480,7 @@ def recovery_egress_reply_plan(native_uid):
     fence_plan(native_uid)
     return (f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 '
             f'tcp sport {RECOVERY_PORT} meta skuid {native_uid} '
-            f'socket cgroupv2 level 2 "system.slice/{RECOVERY}" '
+            f'ct mark {WRITER_CONNTRACK_MARK} '
             'ct direction reply ct state established accept\n').encode("ascii")
 
 
@@ -499,7 +514,8 @@ def egress_compatibility(historical_plan, expected_sha256, native_uid):
             "historical_policy_sha256":expected_sha256,
             "candidate_reply_rule_sha256":sha(recovery_egress_reply_plan(native_uid)),
             "state":"RECOVERY_REPLY_BLOCKED_BY_HISTORICAL_EGRESS_POLICY",
-            "new_owner_signed_policy_required":True,"live_policy_verified":False,
+            "new_owner_signed_policy_required":True,
+            "exclusive_conntrack_mark_reservation_required":True,"live_policy_verified":False,
             "physical_writer_exclusion_verified":False,
             "registry_write_authorized":False,"host_mutation":False,
             "public_cutover":False,"production_ready":False}
