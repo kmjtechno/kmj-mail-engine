@@ -270,3 +270,163 @@ class Reservation:
         # No unlink, marker removal, automatic restart, or replay.
     def __enter__(self):return self
     def __exit__(self,*_):self.close()
+
+
+# Historical journal inspection is deliberately independent of the live
+# Reservation object: a crash loses its in-memory digests and lease.
+PROXY_NAMES = tuple("kmj-public-proxy-" + name for name in
+                    ("smtp25", "submission465", "submission587", "imaps993"))
+
+
+def inspect_journal(entries, *, expected_grant_sha256, operation,
+                    expected_tail_sha256=None):
+    """Inspect a bounded immutable snapshot, never resume or release a writer.
+
+    The caller must obtain the grant digest and any tail anchor independently.
+    A hash chain without a trusted tail cannot establish completeness or
+    authenticity. Even a complete record does not establish current registry
+    state, physical writer exclusion, restart, rollback or delivery. An
+    interrupted write (including an acknowledged create) is not replayable.
+    This function has no filesystem, network or service side effects.
+    """
+    def hex_value(v):
+        return type(v) is str and HEX.fullmatch(v) is not None
+
+    def id_value(v):
+        return type(v) is str and ID.fullmatch(v) is not None
+
+    def insist(ok):
+        need(ok, "WRITER_INSPECTION_TRANSACTION_DRIFT")
+
+    need(type(entries) in (list, tuple) and len(entries) <= MAX_ENTRIES
+         and hex_value(expected_grant_sha256)
+         and type(operation) is str and operation in ("apply", "rollback")
+         and (expected_tail_sha256 is None or hex_value(expected_tail_sha256)),
+         "WRITER_INSPECTION_SCOPE")
+
+    tail = None
+    tls = None
+    tls_complete = False
+    listener_complete = False
+    pending_create = None
+    create_pairs = []
+    destroys = []
+    listener_started = False
+
+    def listener_open():
+        return listener_started and not listener_complete
+
+    for index, raw in enumerate(entries, 1):
+        entry = strict(raw)
+        need(type(entry) is dict and set(entry) == {
+            "schema", "sequence", "previous_sha256", "grant_sha256", "row"}
+             and entry["schema"] == "KMJ_PUBLIC_WRITER_JOURNAL_ENTRY_V1"
+             and type(entry["sequence"]) is int and entry["sequence"] == index
+             and entry["previous_sha256"] == tail
+             and entry["grant_sha256"] == expected_grant_sha256
+             and canonical(entry) == raw,
+             "WRITER_INSPECTION_CHAIN")
+        row = entry["row"]
+        need(type(row) is dict and type(row.get("schema")) is str,
+             "WRITER_INSPECTION_ROW")
+        safe_row(row)
+        kind = row["schema"]
+
+        if kind == "KMJ_STATELESS_TLS_INTENT_V1":
+            insist(not listener_open() and tls is None and not tls_complete
+                   and row["phase"] == operation and id_value(row["certificate_id"])
+                   and hex_value(row["old_leaf_sha256"])
+                   and hex_value(row["expected_public_leaf_sha256"])
+                   and row["old_leaf_sha256"] != row["expected_public_leaf_sha256"])
+            tls = row
+        elif kind == "KMJ_STATELESS_TLS_COMPLETE_V1":
+            insist(tls is not None and not tls_complete
+                   and row["certificate_readback_verified"] is True
+                   and all(row[k] == tls[k] for k in
+                           ("phase", "certificate_id", "old_leaf_sha256",
+                            "expected_public_leaf_sha256")))
+            tls_complete = True
+        elif kind == "KMJ_STATELESS_LISTENER_CREATE_INTENT_V1":
+            insist(operation == "apply" and not listener_complete
+                   and (tls is None or tls_complete) and pending_create is None
+                   and len(create_pairs) < len(PROXY_NAMES)
+                   and row["name"] == PROXY_NAMES[len(create_pairs)]
+                   and hex_value(row["before_sha256"])
+                   and type(row["requested"]) is dict
+                   and row["requested"].get("name") == row["name"]
+                   and "id" not in row["requested"])
+            pending_create = row
+            listener_started = True
+        elif kind == "KMJ_STATELESS_LISTENER_OWNED_V1":
+            insist(operation == "apply" and pending_create is not None
+                   and id_value(row["id"])
+                   and row["id"] not in [ack["id"] for _, ack in create_pairs]
+                   and row["name"] == pending_create["name"]
+                   and row["before_sha256"] == pending_create["before_sha256"])
+            create_pairs.append((pending_create, row))
+            pending_create = None
+        elif kind == "KMJ_STATELESS_LISTENER_COMPLETE_V1":
+            insist(operation == "apply" and not listener_complete
+                   and pending_create is None and len(create_pairs) == len(PROXY_NAMES)
+                   and type(row["before"]) is dict and len(row["before"]) == 3
+                   and type(row["after"]) is dict and type(row["owned"]) is dict)
+            state = copy.deepcopy(row["before"])
+            insist(all(id_value(k) and type(v) is dict and v.get("id") == k
+                       for k, v in state.items()))
+            owned = {}
+            for intent, ack in create_pairs:
+                insist(sha(canonical(state)) == intent["before_sha256"]
+                       and ack["id"] not in state)
+                state[ack["id"]] = {"id": ack["id"], **intent["requested"]}
+                owned[intent["name"]] = ack["id"]
+            insist(canonical(row["after"]) == canonical(state)
+                   and canonical(row["owned"]) == canonical(owned))
+            listener_complete = True
+        elif kind == "KMJ_STATELESS_LISTENER_DESTROY_INTENT_V1":
+            insist(operation == "rollback" and not listener_complete
+                   and (tls is None or tls_complete)
+                   and len(destroys) < len(PROXY_NAMES)
+                   and row["name"] == PROXY_NAMES[-1-len(destroys)]
+                   and id_value(row["id"]) and row["id"] not in destroys
+                   and hex_value(row["before_sha256"]))
+            destroys.append(row["id"])
+            listener_started = True
+        elif kind == "KMJ_STATELESS_LISTENER_ROLLBACK_COMPLETE_V1":
+            insist(operation == "rollback" and not listener_complete
+                   and len(destroys) == len(PROXY_NAMES)
+                   and hex_value(row["record_sha256"])
+                   and row["registry_readback_restored"] is True)
+            listener_complete = True
+        else:
+            raise Refused("WRITER_INSPECTION_ROW")
+        tail = sha(raw)
+
+    if expected_tail_sha256 is not None:
+        need(tail == expected_tail_sha256, "WRITER_INSPECTION_TAIL_DRIFT")
+    incomplete = listener_open() or (tls is not None and not tls_complete)
+    if incomplete:
+        state = "INCOMPLETE_TRANSACTION_RECONCILIATION_REQUIRED"
+    elif tls_complete and listener_complete:
+        state = "BOTH_COMPLETION_RECORDS_PRESENT"
+    elif tls_complete or listener_complete:
+        state = "PARTIAL_COMPLETION_RECORDS_PRESENT"
+    else:
+        state = "NO_JOURNAL_ENTRIES"
+    return {
+        "schema": "KMJ_PUBLIC_WRITER_JOURNAL_INSPECTION_V1",
+        "state": state,
+        "entry_count": len(entries),
+        "tail_anchor_matched": expected_tail_sha256 is not None,
+        "listener_completion_record_present": listener_complete,
+        "tls_completion_record_present": tls_complete,
+        "reconciliation_required": True,
+        "grant_signature_verified": False,
+        "physical_writer_exclusion_verified": False,
+        "registry_readback_verified": False,
+        "native_restart_verified": False,
+        "rollback_verified": False,
+        "replay_authorized": False,
+        "reservation_release_authorized": False,
+        "public_cutover": False,
+        "production_ready": False,
+    }
