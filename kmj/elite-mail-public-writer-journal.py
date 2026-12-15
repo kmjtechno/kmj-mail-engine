@@ -254,6 +254,14 @@ class Reservation:
             entry=canonical({"schema":"KMJ_PUBLIC_WRITER_JOURNAL_ENTRY_V1",
                 "sequence":len(self.entries)+1,"previous_sha256":self.entries[-1] if self.entries else None,
                 "grant_sha256":sha(self.raw),"row":row})
+            # Validate the entire prospective transaction prefix before
+            # the durable append. A malformed or repeated intent poisons
+            # the reservation before a caller can proceed with another write.
+            previous = tuple(read_at(self.jfd, f"{i:04d}.json", (0o400,))
+                             for i in range(1, len(self.entries)+1))
+            inspect_journal((*previous, entry),
+                expected_grant_sha256=sha(self.raw), operation=self.doc["operation"],
+                expected_tail_sha256=sha(entry))
             write_new(self.jfd,f"{len(self.entries)+1:04d}.json",entry)
             self.entries.append(sha(entry))
             self.guard()
