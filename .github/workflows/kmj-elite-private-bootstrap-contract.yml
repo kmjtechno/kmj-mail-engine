@@ -28,6 +28,11 @@ on:
       - 'kmj/test_elite_private_staging_renewal_*.py'
       - 'kmj/test_elite_private_staging_recovery_observation.py'
       - 'kmj/test_elite_private_staging_tls_rotation.py'
+      - 'kmj/elite-private-staging-rotation-driver.py'
+      - 'kmj/elite-private-staging-writer-lease.py'
+      - 'kmj/test_elite_private_staging_rotation_driver.py'
+      - 'kmj/elite-private-staging-writer-fence.py'
+      - 'kmj/qualify-staging-writer-fence-kernel.py'
       - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
   push:
     branches: [main]
@@ -57,6 +62,11 @@ on:
       - 'kmj/test_elite_private_staging_renewal_*.py'
       - 'kmj/test_elite_private_staging_recovery_observation.py'
       - 'kmj/test_elite_private_staging_tls_rotation.py'
+      - 'kmj/elite-private-staging-rotation-driver.py'
+      - 'kmj/elite-private-staging-writer-lease.py'
+      - 'kmj/test_elite_private_staging_rotation_driver.py'
+      - 'kmj/elite-private-staging-writer-fence.py'
+      - 'kmj/qualify-staging-writer-fence-kernel.py'
       - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
   workflow_dispatch:
 
