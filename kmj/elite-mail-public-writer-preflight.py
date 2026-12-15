@@ -486,8 +486,11 @@ def egress_compatibility(historical_plan, expected_sha256, native_uid):
     need(len(lines)==9 and lines[0]==f"create table inet {EGRESS_TABLE}"
          and lines[1]==f"add chain inet {EGRESS_TABLE} candidate_output {{ type filter hook output priority -154; policy accept; }}"
          and lines[2]==reply and lines[-1]==prefix+"drop"
-         and all(x.startswith(prefix) for x in lines[2:])
-         and all(str(RECOVERY_PORT) not in x for x in lines),
+         and lines[3]==prefix+"ip daddr 127.0.0.1 tcp dport { 55433, 7357 } accept"
+         and lines[4]==prefix+"ip daddr 127.0.0.53 tcp dport 53 accept"
+         and lines[5]==prefix+"meta nfproto ipv4 fib daddr type != unicast drop"
+         and re.fullmatch(re.escape(prefix)+"ip daddr \\{ [0-9./, ]{1,65536} \\} drop",lines[6])
+         and lines[7]==prefix+"meta nfproto ipv4 tcp dport 25 accept",
          "WRITER_PREFLIGHT_EGRESS_UNKNOWN_PREDECESSOR")
     return {"schema":"KMJ_PUBLIC_WRITER_EGRESS_COMPATIBILITY_V1",
             "historical_policy_sha256":expected_sha256,
