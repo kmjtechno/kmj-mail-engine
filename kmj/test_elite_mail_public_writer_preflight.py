@@ -88,9 +88,12 @@ class PreflightTests(unittest.TestCase):
         with patch.object(m,"run") as run:
             plan=m.fence_plan(1234).decode()
             run.assert_not_called()
-        self.assertEqual(plan.count("socket cgroupv2 level 2"),2)
+        self.assertEqual(plan.count("socket cgroupv2 level 2"),3)
         self.assertIn(f'tcp dport 55433 meta skuid 1234 socket cgroupv2 level 2 "system.slice/{m.RECOVERY}" accept',plan)
-        self.assertIn(f'tcp dport 38444 meta skuid 0 socket cgroupv2 level 2 "system.slice/{m.WRITER}" accept',plan)
+        writer=f'tcp dport 38444 meta skuid 0 socket cgroupv2 level 2 "system.slice/{m.WRITER}" '
+        self.assertIn(writer+f"ct direction original ct state new ct mark 0x00000000 ct mark set {m.WRITER_CONNTRACK_MARK} accept",plan)
+        self.assertIn(writer+f"ct direction original ct mark {m.WRITER_CONNTRACK_MARK} accept",plan)
+        self.assertEqual(plan.count("ct mark set"),1)
         self.assertIn("fib daddr type local tcp dport { 38444, 55433 } drop",plan)
         self.assertIn('iifname != "lo" tcp dport { 38444, 55433 } drop',plan)
         self.assertNotIn("flush",plan)
@@ -128,6 +131,8 @@ class MaintenanceFenceTests(unittest.TestCase):
             m.verify_fence_readback(good.replace(b"fib daddr type 2 tcp",b"fib daddr type 1 tcp"),1234)
         self.assertTrue(m.verify_fence_readback(good.replace(b"\n",b"\n\t"),1234))
         for bad in (good.replace(b"priority -155",b"priority -150"),
+                    good.replace(b"ct mark 0x00000000",b"ct mark 0x00000001"),
+                    good.replace(m.WRITER_CONNTRACK_MARK.encode(),b"0x4b4d4a02"),
                     good.replace(b"meta skuid 1234",b"meta skuid 0"),
                     good.replace(b'socket cgroupv2 level 2 "system.slice/'+m.RECOVERY.encode()+b'"',b''),
                     good.replace(b"55433 } drop",b"55433 } accept"),
@@ -212,12 +217,14 @@ class MaintenanceFenceTests(unittest.TestCase):
         r=m.egress_compatibility(old,m.sha(old),1234)
         self.assertEqual(r["state"],"RECOVERY_REPLY_BLOCKED_BY_HISTORICAL_EGRESS_POLICY")
         self.assertTrue(r["new_owner_signed_policy_required"])
+        self.assertTrue(r["exclusive_conntrack_mark_reservation_required"])
         self.assertFalse(r["live_policy_verified"])
         self.assertFalse(r["registry_write_authorized"])
         plan=m.recovery_egress_reply_plan(1234)
         self.assertIn(b"tcp sport 38444 meta skuid 1234",plan)
         self.assertIn(b'ip saddr 127.0.0.1 ip daddr 127.0.0.1',plan)
-        self.assertIn(b"ct direction reply ct state established accept",plan)
+        self.assertIn(("ct mark "+m.WRITER_CONNTRACK_MARK+" ct direction reply ct state established accept").encode(),plan)
+        self.assertNotIn(b"ct mark set",plan)
         self.assertEqual(r["candidate_reply_rule_sha256"],m.sha(plan))
 
     def test_egress_pin_or_unreviewed_rule_refused(self):
