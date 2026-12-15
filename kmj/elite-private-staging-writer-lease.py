@@ -40,6 +40,37 @@ def uid_processes(uid):
         need(len(ids)==1 and len(ids[0])==4 and all(x.isdigit() for x in ids[0]),"STAGING_LEASE_UID_SCAN")
         if uid in map(int,ids[0]):out.add(int(p.name))
     return out
+def hba_block(db,role):
+    return [["host",[db],[role],"127.0.0.1","255.255.255.255","scram-sha-256"],
+        ["local",["replication"],[role],None,None,"reject"],
+        ["local",["all"],[role],None,None,"reject"],
+        ["host",["replication"],[role],"all",None,"reject"],
+        ["host",["all"],[role],"all",None,"reject"]]
+
+def verify_hba_prefix(rows):
+    """Allow only complete, disjoint Main Platform rehearsal blocks before
+    the exact staging block. PostgreSQL first-match ordering matters: never
+    search for the staging block behind arbitrary rules or regex/group users.
+    The staging block denies every remaining local/host match for its role.
+    Later unrelated rules cannot override it. No config edits or reloads.
+    """
+    need(type(rows) is list and 5<=len(rows)<=2048,"STAGING_LEASE_HBA_BOUND")
+    staging=hba_block("kmj_mail_engine_staging","kmj_mail_engine_staging_svc")
+    seen=set()
+    for offset in range(0,len(rows)-4,5):
+        block=rows[offset:offset+5]
+        if block==staging:return offset+1
+        first=block[0]
+        need(type(first) is list and len(first)==6 and type(first[1]) is list
+             and len(first[1])==1 and type(first[1][0]) is str,
+             "STAGING_LEASE_HBA_UNSAFE_PRECEDENCE")
+        name=first[1][0]
+        need(re.fullmatch(r"kmj_rehearsal_[a-f0-9]{12}",name) is not None
+             and name not in seen and block==hba_block(name,name),
+             "STAGING_LEASE_HBA_UNSAFE_PRECEDENCE")
+        seen.add(name)
+    raise Refused("STAGING_LEASE_HBA_STAGING_BLOCK_MISSING")
+
 def db_sessions(port,idle=False):
     need(type(port) is int and 0<port<=65535 and port!=55433,"STAGING_LEASE_DB_PORT")
     sql="""SELECT json_build_object('port',current_setting('port'),'read_only',current_setting('transaction_read_only'),
@@ -54,17 +85,15 @@ def db_sessions(port,idle=False):
     'prepared',(SELECT count(*) FROM pg_prepared_xacts WHERE database='kmj_mail_engine_staging'),
     'hba_errors',(SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL),
     'hba',(SELECT COALESCE(json_agg(json_build_array(type,database,user_name,address,netmask,auth_method) ORDER BY rule_number),'[]'::json)
-        FROM (SELECT * FROM pg_hba_file_rules ORDER BY rule_number LIMIT 5) h),
+        FROM (SELECT * FROM pg_hba_file_rules ORDER BY rule_number LIMIT 2049) h),
     'sessions',(SELECT COALESCE(json_agg(json_build_array(pid,datname,usename,host(client_addr),client_port,backend_type) ORDER BY pid),'[]'::json)
         FROM pg_stat_activity WHERE datname='kmj_mail_engine_staging' OR usename='kmj_mail_engine_staging_svc'));"""
     raw=run(["/usr/sbin/runuser","-u","postgres","--","/usr/bin/psql","-X","-w","-qAt","-h","/var/run/postgresql","-p",str(port),"-d","postgres","-v","ON_ERROR_STOP=1","-c",sql])
     d=json.loads(raw)
     role="kmj_mail_engine_staging_svc";db="kmj_mail_engine_staging"
-    expected=[["host",[db],[role],"127.0.0.1","255.255.255.255","scram-sha-256"],
-        ["local",["replication"],[role],None,None,"reject"],["local",["all"],[role],None,None,"reject"],
-        ["host",["replication"],[role],"all",None,"reject"],["host",["all"],[role],"all",None,"reject"]]
     need(d["port"]==str(port) and d["read_only"]=="on" and d["role_ok"] is True
-         and d["prepared"]==d["hba_errors"]==0 and d["hba"]==expected,"STAGING_LEASE_DB_POLICY")
+         and d["prepared"]==d["hba_errors"]==0,"STAGING_LEASE_DB_POLICY")
+    verify_hba_prefix(d["hba"])
     rows=d["sessions"]
     need(type(rows) is list and (len(rows)==0 if idle else 1<=len(rows)<=4),"STAGING_LEASE_DB_SESSIONS")
     out={}

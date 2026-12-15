@@ -130,10 +130,15 @@ def verify_bootstrap(p,boot,preflight,raw):
     return cfg,accounts,e
 def pg_isolation(boot,cfg):
     rows=json.loads(boot.sql("SELECT COALESCE(json_agg(json_build_array(type,database,user_name,address,netmask,auth_method) ORDER BY rule_number),'[]'::json)::text FROM pg_hba_file_rules WHERE error IS NULL;"))
-    expected=[["host",[DB],[ROLE],"127.0.0.1","255.255.255.255","scram-sha-256"],
-        ["local",["replication"],[ROLE],None,None,"reject"],["local",["all"],[ROLE],None,None,"reject"],
-        ["host",["replication"],[ROLE],"all",None,"reject"],["host",["all"],[ROLE],"all",None,"reject"]]
-    need(rows[:5]==expected and boot.sql("SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;")=="0","PRIVATE_HBA_DRIFT")
+    # Use the same reviewed first-match proof as the writer lease. The
+    # installed historical qualification source remains unchanged; the
+    # signed rotation driver loads this exact reviewed source separately.
+    import importlib.util
+    path=Path(__file__).with_name("elite-private-staging-writer-lease.py")
+    spec=importlib.util.spec_from_file_location("staging_writer_hba",path)
+    lease=importlib.util.module_from_spec(spec);spec.loader.exec_module(lease)
+    lease.verify_hba_prefix(rows)
+    need(boot.sql("SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL;")=="0","PRIVATE_HBA_DRIFT")
     need(boot.sql(f"""SELECT EXISTS(SELECT 1 FROM pg_database d JOIN pg_roles r ON d.datdba=r.oid
          JOIN pg_authid a ON a.oid=r.oid WHERE d.datname='{DB}' AND r.rolname='{ROLE}'
          AND d.datallowconn AND r.rolcanlogin AND NOT d.datistemplate AND d.datconnlimit=8 AND r.rolconnlimit=4

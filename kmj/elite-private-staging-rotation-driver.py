@@ -94,6 +94,10 @@ def capture(pr,head,bundle,archive):
     need(port==5432,"ROTATION_QUALIFICATION_DB_PORT_REVIEW_REQUIRED")
     lease.db_sessions(port,idle=True)
     need(lease.uid_processes(uid)==set(),"ROTATION_STAGING_UID_BUSY")
+    # Prove the corrected live authentication behavior before any registry
+    # write, not only after rotation. Use the new exact reviewed helper.
+    qualification=load("elite-private-qualification")
+    qualification.pg_isolation(boot,cfg)
     def filehash(path,mode=0o600):return sha(obs.trusted(path,262144,mode))
     origin=history.QUALIFICATION_ORIGIN
     origin_sha=filehash(origin) if os.path.lexists(origin) else sha(canon({"verified_original_qualification_policy":historical}))
@@ -319,5 +323,7 @@ def main():
 if __name__=="__main__":
     try:main()
     except Exception as e:
-        print("KMJ_STAGING_ROTATION=BLOCKED_"+(str(e) if isinstance(e,Refused) else type(e).__name__),flush=True)
+        reason=str(e)
+        # Never print arbitrary subprocess errors or credentials.
+        print("KMJ_STAGING_ROTATION=BLOCKED_"+(reason if re.fullmatch(r"[A-Z0-9_]{3,150}",reason) else type(e).__name__),flush=True)
         raise SystemExit(2)
