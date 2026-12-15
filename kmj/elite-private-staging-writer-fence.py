@@ -57,3 +57,31 @@ def verify(raw,expected_plan_sha):
             "plan_sha256":digest(),"exact_table_readback_verified":True,
             "actual_packet_path_verified":False,"physical_writer_exclusion_verified":False,
             "shared_postgresql_fenced":False,"production_ready":False,"public_cutover":False}
+
+DB_TABLE="kmj_mail_staging_uid_db"
+RECOVERY="kmj-mail-engine-recovery.service"
+def db_plan(uid,port):
+    # Scope only the dedicated staging service UID, not other users of the
+    # shared PostgreSQL listener. PostgreSQL ACL/SCRAM/peer checks are separate.
+    need(type(uid) is int and 0<uid<2**32-1 and uid!=65534
+         and type(port) is int and 0<port<=65535 and port not in (25,465,587,993,2527,1993,28443,28444,3527,3993,38443,38444,55433),
+         "STAGING_DB_FENCE_SCOPE")
+    p=f"add rule inet {DB_TABLE} output "
+    return (f"create table inet {DB_TABLE}\n"
+            f"add chain inet {DB_TABLE} output {{ type filter hook output priority -155; policy accept; }}\n"
+            +p+f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport {port} meta skuid {uid} socket cgroupv2 level 2 "system.slice/{RECOVERY}" accept\n'
+            +p+f"fib daddr type local tcp dport {port} meta skuid {uid} drop\n").encode("ascii")
+def db_expected(uid,port):
+    lines=db_plan(uid,port).decode("ascii").splitlines()
+    p=f"add rule inet {DB_TABLE} output "
+    return ("\n".join([f"table inet {DB_TABLE} {{","chain output {",
+         "type filter hook output priority -155; policy accept;",
+         *[l[len(p):].replace("fib daddr type local tcp","fib daddr type 2 tcp") for l in lines if l.startswith(p)],
+         "}","}"])+"\n").encode("ascii")
+def db_verify(raw,uid,port,expected_plan_sha):
+    need(hashlib.sha256(db_plan(uid,port)).hexdigest()==expected_plan_sha,
+         "STAGING_DB_FENCE_PLAN_PIN")
+    need(normalize(raw)==normalize(db_expected(uid,port)),"STAGING_DB_FENCE_READBACK_DRIFT")
+    return True
+def db_inverse():
+    return f"delete table inet {DB_TABLE}\n".encode("ascii")
