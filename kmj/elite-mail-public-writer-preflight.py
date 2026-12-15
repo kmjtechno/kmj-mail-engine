@@ -343,8 +343,8 @@ def fence_plan(native_uid):
         f"add chain inet {table} input {{ type filter hook input priority -155; policy accept; }}\n"
         +prefix+f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport {DB_PORT} meta skuid {native_uid} socket cgroupv2 level 2 "system.slice/{RECOVERY}" accept\n'
         +prefix+f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport {RECOVERY_PORT} meta skuid 0 socket cgroupv2 level 2 "system.slice/{WRITER}" accept\n'
-        +prefix+f"fib daddr type local tcp dport {{ {DB_PORT}, {RECOVERY_PORT} }} drop\n"
-        +f'add rule inet {table} input iifname != "lo" tcp dport {{ {DB_PORT}, {RECOVERY_PORT} }} drop\n'
+        +prefix+f"fib daddr type local tcp dport {{ {RECOVERY_PORT}, {DB_PORT} }} drop\n"
+        +f'add rule inet {table} input iifname != "lo" tcp dport {{ {RECOVERY_PORT}, {DB_PORT} }} drop\n'
         ).encode("ascii")
 
 
@@ -380,7 +380,7 @@ def normalized_nft(raw):
     need(type(raw) is bytes and 0<len(raw)<=MAX_OUTPUT,
          "WRITER_PREFLIGHT_FENCE_READBACK_BOUND")
     try:
-        return tuple(raw.decode("ascii").split())
+        return tuple(" ".join(line.split()) for line in raw.decode("ascii").splitlines() if line.strip())
     except UnicodeError:
         raise Refused("WRITER_PREFLIGHT_FENCE_READBACK_FORMAT") from None
 
