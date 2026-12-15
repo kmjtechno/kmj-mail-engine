@@ -168,7 +168,29 @@ def main():
         test_rule=(f"insert rule inet {m.EGRESS_TABLE} candidate_output ").encode()+m.recovery_egress_reply_plan(uid)
         run(["/usr/sbin/nft","-c","-f","-"],test_rule)
         run(["/usr/sbin/nft","-f","-"],test_rule)
-        probe(m.RECOVERY_PORT,writer,0,True)
+        # Synthetic namespace-only diagnostic counters (no verdicts).
+        # They distinguish missing socket attribution on a reply from a
+        # conntrack mismatch; do not relax any production policy.
+        diag="kmj_writer_ci_diagnostic"
+        prefix=f"add rule inet {diag} observe "
+        parts=[f"tcp sport {m.RECOVERY_PORT}",
+               'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1',
+               f"meta skuid {uid}",
+               f'socket cgroupv2 level 2 "system.slice/{m.RECOVERY}"',
+               "ct direction reply","ct state established"]
+        diagnostic=(f"create table inet {diag}\n"
+                    f"add chain inet {diag} observe {{ type filter hook output priority -156; policy accept; }}\n"
+                    +"".join(prefix+" ".join(parts[:i])+" counter\n"
+                             for i in range(1,len(parts)+1))).encode()
+        run(["/usr/sbin/nft","-f","-"],diagnostic)
+        try:
+            probe(m.RECOVERY_PORT,writer,0,True)
+        except RuntimeError:
+            print("KMJ_WRITER_CI_REPLY_COUNTERS_BEGIN",flush=True)
+            print(run(["/usr/sbin/nft","-n","-y","list","table","inet",diag]).decode(),flush=True)
+            print(run(["/usr/sbin/nft","-n","-y","list","table","inet",m.EGRESS_TABLE]).decode(),flush=True)
+            print("KMJ_WRITER_CI_REPLY_COUNTERS_END",flush=True)
+            raise
         probe(m.RECOVERY_PORT,None,0,False)
         probe(m.RECOVERY_PORT,recovery,uid,False)
         probe(m.DB_PORT,None,uid,False)
