@@ -346,3 +346,154 @@ def fence_plan(native_uid):
         +prefix+f"fib daddr type local tcp dport {{ {DB_PORT}, {RECOVERY_PORT} }} drop\n"
         +f'add rule inet {table} input iifname != "lo" tcp dport {{ {DB_PORT}, {RECOVERY_PORT} }} drop\n'
         ).encode("ascii")
+
+
+MAINTENANCE_TABLE = "kmj_mail_writer_maintenance"
+EGRESS_TABLE = "kmj_mail_public_egress"
+
+
+def expected_fence_readback(native_uid):
+    """Strict textual readback for the reviewed numeric nft rendering.
+
+    Some nft builds render cgroup expressions differently. Those builds must
+    fail closed until a reviewed renderer fixture is added; never normalize
+    away predicates, priority, object names, rule ordering or verdicts.
+    """
+    plan = fence_plan(native_uid).decode("ascii").splitlines()
+    need(len(plan)==7 and plan[0]==f"create table inet {MAINTENANCE_TABLE}",
+         "WRITER_PREFLIGHT_FENCE_PLAN")
+    lines=[f"table inet {MAINTENANCE_TABLE} {{"]
+    for chain in ("output","input"):
+        prefix=f"add chain inet {MAINTENANCE_TABLE} {chain} "
+        header=[line[len(prefix):] for line in plan if line.startswith(prefix)]
+        need(len(header)==1 and header[0].startswith("{ ") and header[0].endswith(" }"),
+             "WRITER_PREFLIGHT_FENCE_PLAN")
+        lines.extend((f"chain {chain} {{", header[0][2:-2]))
+        prefix=f"add rule inet {MAINTENANCE_TABLE} {chain} "
+        lines.extend(line[len(prefix):] for line in plan if line.startswith(prefix))
+        lines.append("}")
+    lines.append("}")
+    return ("\n".join(lines)+"\n").encode("ascii")
+
+
+def normalized_nft(raw):
+    need(type(raw) is bytes and 0<len(raw)<=MAX_OUTPUT,
+         "WRITER_PREFLIGHT_FENCE_READBACK_BOUND")
+    try:
+        return tuple(raw.decode("ascii").split())
+    except UnicodeError:
+        raise Refused("WRITER_PREFLIGHT_FENCE_READBACK_FORMAT") from None
+
+
+def verify_fence_readback(raw, native_uid):
+    need(normalized_nft(raw)==normalized_nft(expected_fence_readback(native_uid)),
+         "WRITER_PREFLIGHT_FENCE_READBACK_DRIFT")
+    return True
+
+
+def cgroup_pin(unit):
+    need(unit in (RECOVERY,WRITER), "WRITER_PREFLIGHT_CGROUP_SCOPE")
+    p=CGROOT/unit
+    s=p.lstat()
+    need(stat.S_ISDIR(s.st_mode) and s.st_uid==s.st_gid==0
+         and not s.st_mode&0o022 and s.st_ino>0,
+         "WRITER_PREFLIGHT_CGROUP_IDENTITY")
+    return (s.st_dev,s.st_ino)
+
+
+def observe_maintenance_fence(*, expected_plan_sha256, expected_recovery_cgroup,
+                              expected_writer_cgroup):
+    """Observe an already-installed maintenance table, without installing it.
+
+    Pins must originate in separately verified owner authority. A matching
+    table is only one component; neither packet-path behavior nor exclusion
+    against PostgreSQL superusers is established by this observation.
+    """
+    need(os.getuid()==os.geteuid()==0
+         and socket.gethostname().split(".")[0]=="KMJ-elite",
+         "WRITER_PREFLIGHT_ELITE_ROOT")
+    need(type(expected_plan_sha256) is str
+         and re.fullmatch("[a-f0-9]{64}",expected_plan_sha256)
+         and all(type(v) is tuple and len(v)==2 and
+                 all(type(i) is int and i>0 for i in v)
+                 for v in (expected_recovery_cgroup,expected_writer_cgroup))
+         and expected_recovery_cgroup!=expected_writer_cgroup,
+         "WRITER_PREFLIGHT_FENCE_PINS")
+    try:
+        uid=pwd.getpwnam(ACCOUNT).pw_uid
+        def pins():
+            need(sha(fence_plan(uid))==expected_plan_sha256
+                 and pwd.getpwnam(ACCOUNT).pw_uid==uid
+                 and cgroup_pin(RECOVERY)==expected_recovery_cgroup
+                 and cgroup_pin(WRITER)==expected_writer_cgroup,
+                 "WRITER_PREFLIGHT_FENCE_PIN_DRIFT")
+            identity(os.getpid(),WRITER,0)
+        pins()
+        argv=["/usr/sbin/nft","-n","-y","list","table","inet",MAINTENANCE_TABLE]
+        first=run(argv)
+        verify_fence_readback(first,uid)
+        pins()
+        second=run(argv)
+        verify_fence_readback(second,uid)
+        need(first==second,"WRITER_PREFLIGHT_FENCE_READBACK_DRIFT")
+        pins()
+        return {"schema":"KMJ_PUBLIC_WRITER_MAINTENANCE_READBACK_V1",
+                "plan_sha256":expected_plan_sha256,"table_sha256":sha(second),
+                "exact_maintenance_table_observed":True,
+                "cgroup_pins_matched":True,"negative_probes_verified":False,
+                "physical_writer_exclusion_verified":False,
+                "signed_live_authority_verified":False,
+                "registry_write_authorized":False,"host_mutation":False,
+                "public_cutover":False,"production_ready":False}
+    except (OSError,ValueError,TypeError,UnicodeError):
+        raise Refused("WRITER_PREFLIGHT_FENCE_OBSERVATION_REFUSED") from None
+
+
+def recovery_egress_reply_plan(native_uid):
+    """Source-only narrow exception for a NEW signed egress policy.
+
+    The historical egress policy drops recovery-port replies. An accept in
+    the earlier maintenance hook cannot override its later drop. Do not
+    remove, flush or alter the installed historical fence to work around
+    this. The proposed reply-only rule is not an installation instruction:
+    the persistent policy pins, exact predecessor, owner signature and
+    atomic restore transaction must be reviewed and qualified together.
+    """
+    fence_plan(native_uid)
+    return (f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 '
+            f'tcp sport {RECOVERY_PORT} meta skuid {native_uid} '
+            f'socket cgroupv2 level 2 "system.slice/{RECOVERY}" '
+            'ct direction reply ct state established accept\n').encode("ascii")
+
+
+def egress_compatibility(historical_plan, expected_sha256, native_uid):
+    """Identify the exact known old policy's conflict, never approve a write.
+
+    The caller must independently validate the historical signed policy and
+    its live readback. A plan pin alone is not live authority or observation.
+    """
+    need(type(historical_plan) is bytes and 0<len(historical_plan)<=MAX_OUTPUT
+         and type(expected_sha256) is str and re.fullmatch("[a-f0-9]{64}",expected_sha256)
+         and sha(historical_plan)==expected_sha256,
+         "WRITER_PREFLIGHT_EGRESS_PIN")
+    fence_plan(native_uid)
+    try:
+        lines=historical_plan.decode("ascii").splitlines()
+    except UnicodeError:
+        raise Refused("WRITER_PREFLIGHT_EGRESS_FORMAT") from None
+    prefix=f"add rule inet {EGRESS_TABLE} candidate_output meta skuid {native_uid} "
+    reply=prefix+"ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport { 3527, 3528, 3529, 3530, 3993, 3994, 38443 } ct direction reply ct state established accept"
+    need(len(lines)==9 and lines[0]==f"create table inet {EGRESS_TABLE}"
+         and lines[1]==f"add chain inet {EGRESS_TABLE} candidate_output {{ type filter hook output priority -154; policy accept; }}"
+         and lines[2]==reply and lines[-1]==prefix+"drop"
+         and all(x.startswith(prefix) for x in lines[2:])
+         and all(str(RECOVERY_PORT) not in x for x in lines),
+         "WRITER_PREFLIGHT_EGRESS_UNKNOWN_PREDECESSOR")
+    return {"schema":"KMJ_PUBLIC_WRITER_EGRESS_COMPATIBILITY_V1",
+            "historical_policy_sha256":expected_sha256,
+            "candidate_reply_rule_sha256":sha(recovery_egress_reply_plan(native_uid)),
+            "state":"RECOVERY_REPLY_BLOCKED_BY_HISTORICAL_EGRESS_POLICY",
+            "new_owner_signed_policy_required":True,"live_policy_verified":False,
+            "physical_writer_exclusion_verified":False,
+            "registry_write_authorized":False,"host_mutation":False,
+            "public_cutover":False,"production_ready":False}
