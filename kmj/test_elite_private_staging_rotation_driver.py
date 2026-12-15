@@ -29,6 +29,40 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(l.Refused,"FOREIGN_DB"):l.correlate(boot,5432,12,56,{34:44444})
             boot.socket_rows.return_value=rows[:-2]+[(client,rec,{99})]
             with self.assertRaises(l.Refused):l.correlate(boot,5432,12,56,{34:44444})
+    def test_actual_rehearsal_prefix_and_exact_staging_block(self):
+        stage=l.hba_block("kmj_mail_engine_staging","kmj_mail_engine_staging_svc")
+        rehearsal=l.hba_block("kmj_rehearsal_44cc72666d15","kmj_rehearsal_44cc72666d15")
+        other=l.hba_block("kmj_rehearsal_a892b0d5d851","kmj_rehearsal_a892b0d5d851")
+        self.assertEqual(l.verify_hba_prefix(stage),1)
+        self.assertEqual(l.verify_hba_prefix(rehearsal+stage+other),6)
+        self.assertEqual(l.verify_hba_prefix(rehearsal+other+stage),11)
+        self.assertEqual(l.verify_hba_prefix(rehearsal+stage+[
+            ["local",["all"],["all"],None,None,"peer"]]),6)
+    def test_hba_unsafe_precedence_never_accepted(self):
+        import copy
+        stage=l.hba_block("kmj_mail_engine_staging","kmj_mail_engine_staging_svc")
+        r=l.hba_block("kmj_rehearsal_44cc72666d15","kmj_rehearsal_44cc72666d15")
+        for field,value in ((2,["all"]),(2,["+admins"]),(2,["/.*"]),(2,["kmj_mail_engine_staging_svc"]),(1,["all"]),(5,"trust")):
+            bad=copy.deepcopy(r);bad[0][field]=value
+            with self.subTest(field=field,value=value),self.assertRaises(l.Refused):
+                l.verify_hba_prefix(bad+stage)
+        for bad in (r[:4]+stage,r+r+stage,list(reversed(r))+stage,
+                    r+stage[:4],r+stage[:1]+stage[2:]+stage[1:2],r*410+stage):
+            with self.assertRaises(l.Refused):l.verify_hba_prefix(bad)
+    def test_qualification_reuses_strict_prefix_validator(self):
+        q=d.load("elite-private-qualification")
+        boot=Mock()
+        stage=l.hba_block("kmj_mail_engine_staging","kmj_mail_engine_staging_svc")
+        rehearsal=l.hba_block("kmj_rehearsal_44cc72666d15","kmj_rehearsal_44cc72666d15")
+        # A valid prefix proceeds to the unchanged role-policy query.
+        boot.sql.side_effect=[json.dumps(rehearsal+stage),"0","f"]
+        with self.assertRaisesRegex(q.Refused,"PRIVATE_PG_ROLE_DRIFT"):q.pg_isolation(boot,{})
+        self.assertEqual(boot.sql.call_count,3)
+        boot.reset_mock()
+        boot.sql.side_effect=[json.dumps([["local",["all"],["all"],None,None,"trust"]]+stage)]
+        with self.assertRaisesRegex(ValueError,"STAGING_LEASE_HBA_UNSAFE_PRECEDENCE"):
+            q.pg_isolation(boot,{})
+        self.assertEqual(boot.sql.call_count,1)
     def test_wrong_db_port_fails_before_query(self):
         with patch.object(l,"run") as run:
             with self.assertRaises(l.Refused):l.db_sessions(55433)
