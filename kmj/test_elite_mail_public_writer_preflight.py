@@ -123,6 +123,9 @@ class MaintenanceFenceTests(unittest.TestCase):
     def test_readback_exact_rules_and_no_extra_permission(self):
         good=m.expected_fence_readback(1234)
         self.assertTrue(m.verify_fence_readback(good,1234))
+        self.assertIn(b"fib daddr type 2 tcp",good)
+        with self.assertRaises(m.Refused):
+            m.verify_fence_readback(good.replace(b"fib daddr type 2 tcp",b"fib daddr type 1 tcp"),1234)
         self.assertTrue(m.verify_fence_readback(good.replace(b"\n",b"\n\t"),1234))
         for bad in (good.replace(b"priority -155",b"priority -150"),
                     good.replace(b"meta skuid 1234",b"meta skuid 0"),
