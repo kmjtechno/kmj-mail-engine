@@ -22,6 +22,12 @@ on:
       - 'kmj/elite-private-durable-install.py'
       - 'kmj/test_elite_private_durable_install.py'
       - 'kmj/elite-private-durable-start.conf.example'
+      - 'kmj/elite-private-staging-renewal-*.py'
+      - 'kmj/elite-private-staging-recovery-observation.py'
+      - 'kmj/elite-private-staging-tls-rotation.py'
+      - 'kmj/test_elite_private_staging_renewal_*.py'
+      - 'kmj/test_elite_private_staging_recovery_observation.py'
+      - 'kmj/test_elite_private_staging_tls_rotation.py'
       - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
   push:
     branches: [main]
@@ -45,6 +51,12 @@ on:
       - 'kmj/elite-private-durable-install.py'
       - 'kmj/test_elite_private_durable_install.py'
       - 'kmj/elite-private-durable-start.conf.example'
+      - 'kmj/elite-private-staging-renewal-*.py'
+      - 'kmj/elite-private-staging-recovery-observation.py'
+      - 'kmj/elite-private-staging-tls-rotation.py'
+      - 'kmj/test_elite_private_staging_renewal_*.py'
+      - 'kmj/test_elite_private_staging_recovery_observation.py'
+      - 'kmj/test_elite_private_staging_tls_rotation.py'
       - '.github/workflows/kmj-elite-private-bootstrap-contract.yml'
   workflow_dispatch:
 
