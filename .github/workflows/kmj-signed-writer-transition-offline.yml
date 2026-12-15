@@ -8,6 +8,8 @@ on:
       - kmj/test_elite_mail_public_signed_writer_transition.py
       - kmj/elite-mail-public-writer-mark-observation.py
       - kmj/test_elite_mail_public_writer_mark_observation.py
+      - kmj/elite-mail-public-connected-recovery-peer.py
+      - kmj/test_elite_mail_public_connected_recovery_peer.py
       - .github/workflows/kmj-signed-writer-transition-offline.yml
 permissions:
   contents: read
@@ -24,4 +26,5 @@ jobs:
         run: |
           python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_public_signed_writer_transition.py' -v
           python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_public_writer_mark_observation.py' -v
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_public_connected_recovery_peer.py' -v
           echo 'KMJ_SIGNED_WRITER_TRANSITION_SOURCE_ONLY=PASS'
