@@ -5,11 +5,17 @@ on:
     paths:
       - 'kmj/elite-private-staging-writer-fence.py'
       - 'kmj/qualify-staging-writer-fence-kernel.py'
+      - 'kmj/elite-private-staging-rotation-driver.py'
+      - 'kmj/elite-private-staging-writer-lease.py'
+      - 'kmj/test_elite_private_staging_rotation_driver.py'
       - '.github/workflows/kmj-staging-writer-fence.yml'
   pull_request:
     paths:
       - 'kmj/elite-private-staging-writer-fence.py'
       - 'kmj/qualify-staging-writer-fence-kernel.py'
+      - 'kmj/elite-private-staging-rotation-driver.py'
+      - 'kmj/elite-private-staging-writer-lease.py'
+      - 'kmj/test_elite_private_staging_rotation_driver.py'
       - '.github/workflows/kmj-staging-writer-fence.yml'
 permissions:
   contents: read
@@ -22,6 +28,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Compile exact driver and run source-bound safety tests
+        run: |
+          python3 -I -B -m py_compile kmj/elite-private-staging-rotation-driver.py kmj/elite-private-staging-writer-lease.py
+          python3 -I -B -m unittest discover -s kmj -p 'test_elite_private_staging_rotation_driver.py' -v
       - name: Qualify staging-only packet scope and rollback
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
