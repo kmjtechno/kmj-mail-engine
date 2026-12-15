@@ -91,8 +91,8 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(plan.count("socket cgroupv2 level 2"),2)
         self.assertIn(f'tcp dport 55433 meta skuid 1234 socket cgroupv2 level 2 "system.slice/{m.RECOVERY}" accept',plan)
         self.assertIn(f'tcp dport 38444 meta skuid 0 socket cgroupv2 level 2 "system.slice/{m.WRITER}" accept',plan)
-        self.assertIn("fib daddr type local tcp dport { 55433, 38444 } drop",plan)
-        self.assertIn('iifname != "lo" tcp dport { 55433, 38444 } drop',plan)
+        self.assertIn("fib daddr type local tcp dport { 38444, 55433 } drop",plan)
+        self.assertIn('iifname != "lo" tcp dport { 38444, 55433 } drop',plan)
         self.assertNotIn("flush",plan)
         self.assertNotIn("delete",plan)
         for uid in (True,0,-1,65534,2**32-1,"1234"):
@@ -127,7 +127,7 @@ class MaintenanceFenceTests(unittest.TestCase):
         for bad in (good.replace(b"priority -155",b"priority -150"),
                     good.replace(b"meta skuid 1234",b"meta skuid 0"),
                     good.replace(b'socket cgroupv2 level 2 "system.slice/'+m.RECOVERY.encode()+b'"',b''),
-                    good.replace(b"38444 } drop",b"38444 } accept"),
+                    good.replace(b"55433 } drop",b"55433 } accept"),
                     good.replace(b"chain output {",b"chain output {\naccept"),
                     good.replace(b'ip saddr 127.0.0.1 ',b'')):
             with self.subTest(raw=bad[:40]),self.assertRaises(m.Refused):
