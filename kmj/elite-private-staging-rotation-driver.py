@@ -284,11 +284,21 @@ def main():
         old_receipt=ev.read(q.RECEIPT,8192,0o440,acct.pw_gid)
         old_policy=ev.read(q.STEADY_POLICY,8192,0o600,0)
         need(sha(old_receipt)==pins["activation_receipt_sha256"] and sha(old_policy)==pins["steady_policy_sha256"],"ROTATION_OLD_RECEIPT")
-        receipt=dict(strict(old_receipt),issued_at=now,expires_at=expires)
-        # These flags have just been independently exercised against the
-        # actual isolated staging DB and native protocol listeners above.
+        # Construct new receipts only after the real native qualification.
+        # The fresh signed grant binds historical artifact provenance and
+        # current authorization; the old expired receipt is not authority.
+        receipt={"schema":1,"scope":"ELITE_PRIVATE_STAGING_RUNTIME_READY",
+            "source_sha":renew.SOURCE,"manifest_sha256":renew.ORIGINAL_MANIFEST,
+            "binary_sha256":renew.BINARY,"binary_bytes":renew.BINARY_BYTES,"ci_run_id":renew.CI,
+            "admission_method":"OWNER_ED25519_VERIFIED","config_sha256":pins["config_sha256"],
+            "bind_address":"127.0.0.1","ports":qualified.PORTS,"database":qualified.DB,"role":qualified.ROLE,
+            "pg_scram_verified":True,"cross_db_denied":True,"registry_initialized":True,
+            "tls_qualified":True,"listeners_qualified":True,"issued_at":now,"expires_at":expires}
         ev.pre.inspect_receipt(canon(receipt),now)
-        policy=dict(strict(old_policy),ca_sha256=pins["replacement_ca_sha256"],issued_at=now,expires_at=expires)
+        policy={"schema":1,"scope":"REVIEWED_PRIVATE_STEADY_STATE_ONLY","source_sha":renew.SOURCE,
+            "unit_sha256":pins["staging_unit_sha256"],"preflight_sha256":pins["preflight_sha256"],
+            "ca_sha256":pins["replacement_ca_sha256"],"network_sha256":pins["network_sha256"],
+            "issued_at":now,"expires_at":expires}
         items=[]
         for label,n,new,h in (("ca","ca.pem",new_ca,pins["ca_sha256"]),
             ("leaf","server.pem",new_leaf,pins["historical_leaf_sha256"]),
