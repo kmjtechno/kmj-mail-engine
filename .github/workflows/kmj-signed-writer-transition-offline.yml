@@ -12,6 +12,7 @@ on:
       - kmj/test_elite_mail_public_connected_recovery_peer.py
       - kmj/qualify-cross-protocol-single-send.py
       - kmj/test_qualify_cross_protocol_single_send.py
+      - kmj/qualify-connected-peer-real-socket.py
       - .github/workflows/kmj-signed-writer-transition-offline.yml
 permissions:
   contents: read
@@ -31,3 +32,11 @@ jobs:
           python3 -I -B -m unittest discover -s kmj -p 'test_elite_mail_public_connected_recovery_peer.py' -v
           python3 -I -B -m unittest discover -s kmj -p 'test_qualify_cross_protocol_single_send.py' -v
           echo 'KMJ_SIGNED_WRITER_TRANSITION_SOURCE_ONLY=PASS'
+      - name: Real isolated Linux peer socket QA
+        run: |
+          sudo /bin/bash -c 'set -euo pipefail; exec 9</proc/self/ns/net; exec /usr/bin/unshare --net --fork /bin/bash -c "$1" -- "${@:2}"' -- '
+            set -euo pipefail
+            ip link set lo up
+            exec /usr/bin/setpriv --bounding-set=-all --no-new-privs --reuid="$(id -u "$1")" --regid="$(id -g "$1")" --init-groups \
+              /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -B "$2" --host-netns-fd 9
+          ' "$(id -un)" "$PWD/kmj/qualify-connected-peer-real-socket.py"
