@@ -430,3 +430,135 @@ def inspect_journal(entries, *, expected_grant_sha256, operation,
         "public_cutover": False,
         "production_ready": False,
     }
+
+
+def _directory_identity(fd, path, private=False):
+    """Correlate an opened directory with the current no-follow path."""
+    a, b = os.fstat(fd), path.lstat()
+    need(stat.S_ISDIR(a.st_mode) and stat.S_ISDIR(b.st_mode)
+         and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+         and a.st_uid == a.st_gid == b.st_uid == b.st_gid == 0
+         and not (a.st_mode | b.st_mode) & 0o7022
+         and (not private or stat.S_IMODE(a.st_mode) == stat.S_IMODE(b.st_mode) == 0o700),
+         "WRITER_SNAPSHOT_DIRECTORY_DRIFT")
+
+
+def _read_journal_entries(fd):
+    names = sorted(os.listdir(fd))
+    need(len(names) <= MAX_ENTRIES
+         and names == [f"{i:04d}.json" for i in range(1, len(names)+1)],
+         "WRITER_SNAPSHOT_ENTRY_SET")
+    result = tuple(read_at(fd, name, (0o400,)) for name in names)
+    need(sorted(os.listdir(fd)) == names, "WRITER_SNAPSHOT_ENTRY_DRIFT")
+    return result
+
+
+def capture_reserved_journal(attempt_name, *, expected_grant_sha256,
+                             expected_owner_key_sha256, operation,
+                             expected_tail_sha256=None):
+    """Fixed Elite root-only historical observation; never a recovery executor.
+
+    Caller pins the historical grant and owner key from independent evidence.
+    The expired grant can be authenticated historically but cannot authorize
+    any new operation. An optional independent tail anchor detects truncation.
+    The existing cooperative directory lock is held only during observation;
+    it cannot prove exclusive database access or current registry state.
+    No raw rows, credentials, paths, grant bytes or private data are returned.
+    """
+    need(os.getuid() == os.geteuid() == 0
+         and socket.gethostname().split(".")[0] == "KMJ-elite",
+         "WRITER_SNAPSHOT_ELITE_ROOT")
+    need(type(attempt_name) is str
+         and re.fullmatch(r"kmj-mail-public-writer\.[A-Za-z0-9]{8,32}", attempt_name)
+         and type(expected_grant_sha256) is str and HEX.fullmatch(expected_grant_sha256)
+         and type(expected_owner_key_sha256) is str and HEX.fullmatch(expected_owner_key_sha256)
+         and operation in ("apply", "rollback")
+         and (expected_tail_sha256 is None or
+              type(expected_tail_sha256) is str and HEX.fullmatch(expected_tail_sha256)),
+         "WRITER_SNAPSHOT_SCOPE")
+    attempt = Path("/root") / attempt_name
+    efd = afd = kfd = jfd = None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        directory(ETC)
+        directory(attempt, True)
+        directory(KEY.parent)
+        efd = os.open(ETC, flags)
+        # The same cooperative lock as the writer. Never wait or claim it.
+        try:
+            fcntl.flock(efd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("WRITER_SNAPSHOT_ACTIVE_RESERVATION") from None
+        afd = os.open(attempt, flags)
+        kfd = os.open(KEY.parent, flags)
+        _directory_identity(efd, ETC)
+        _directory_identity(afd, attempt, True)
+        _directory_identity(kfd, KEY.parent)
+        key = read_at(kfd, KEY.name, (0o400, 0o444, 0o600, 0o644), 4096)
+        grant = read_at(afd, "writer-grant.json", (0o400,))
+        sig = read_at(afd, "writer-grant.sig", (0o400,), 64)
+        need(sha(key) == expected_owner_key_sha256
+             and sha(grant) == expected_grant_sha256, "WRITER_SNAPSHOT_PIN_DRIFT")
+        doc = strict(grant)
+        need(type(doc) is dict and type(doc.get("issued_at")) is int
+             and doc.get("attempt") == attempt_name and doc.get("operation") == operation
+             and doc.get("owner_public_key_sha256") == expected_owner_key_sha256,
+             "WRITER_SNAPSHOT_GRANT_SCOPE")
+        # Shape and historical time-window validation only; never extend
+        # an expired grant or treat caller-supplied time as live authority.
+        validate(grant, doc, doc["issued_at"])
+        signature(key, grant, sig)
+        marker = canonical({"schema": "KMJ_PUBLIC_WRITER_RESERVATION_V1",
+                            "grant_sha256": expected_grant_sha256,
+                            "attempt": attempt_name, "operation": operation,
+                            "public_cutover": False})
+        need(read_at(efd, MARKER, (0o400,)) == marker, "WRITER_SNAPSHOT_MARKER_DRIFT")
+        journal_path = attempt / "writer-journal"
+        try:
+            jfd = os.open("writer-journal", flags, dir_fd=afd)
+        except FileNotFoundError:
+            jfd = None
+        if jfd is None:
+            # Marker can survive a crash before the journal directory exists.
+            # An absent directory is uncertainty, not an empty safe operation.
+            entries = ()
+        else:
+            _directory_identity(jfd, journal_path, True)
+            entries = _read_journal_entries(jfd)
+        result = inspect_journal(entries,
+            expected_grant_sha256=expected_grant_sha256,
+            operation=operation, expected_tail_sha256=expected_tail_sha256)
+        _directory_identity(efd, ETC)
+        _directory_identity(afd, attempt, True)
+        _directory_identity(kfd, KEY.parent)
+        need(read_at(efd, MARKER, (0o400,)) == marker
+             and read_at(afd, "writer-grant.json", (0o400,)) == grant
+             and read_at(afd, "writer-grant.sig", (0o400,), 64) == sig
+             and read_at(kfd, KEY.name, (0o400, 0o444, 0o600, 0o644), 4096) == key,
+             "WRITER_SNAPSHOT_AUTHORITY_DRIFT")
+        if jfd is None:
+            try:
+                os.stat("writer-journal", dir_fd=afd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise Refused("WRITER_SNAPSHOT_DIRECTORY_APPEARED")
+        else:
+            _directory_identity(jfd, journal_path, True)
+            need(_read_journal_entries(jfd) == entries, "WRITER_SNAPSHOT_ENTRY_DRIFT")
+            _directory_identity(jfd, journal_path, True)
+        result.update({
+            "historical_grant_signature_verified": True,
+            "live_grant_verified": False,
+            "cooperative_lock_observed": True,
+            "journal_directory_present": jfd is not None,
+            "snapshot_readback_matched": True,
+            "host_mutation": False,
+        })
+        return result
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        raise Refused("WRITER_SNAPSHOT_READ_REFUSED") from None
+    finally:
+        for fd in (jfd, kfd, afd, efd):
+            if fd is not None:
+                os.close(fd)
