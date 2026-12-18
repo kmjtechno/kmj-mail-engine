@@ -180,7 +180,8 @@ class Lease:
              self.boot.show(self.boot.UNIT)["MainPID"]=="0","STAGING_LEASE_RECOVERY_NOT_STOPPED")
         self.boot.ports_free({28444});db_sessions(self.port,idle=True)
         if self.db:
-            self.f.db_verify(self.nft("-n","-y","list","table","inet",self.f.DB_TABLE),self.uid,self.port,self.db_sha)
+            ino=self.recovery[2][1] if self.recovery is not None else None
+            self.f.db_verify(self.nft("-n","-y","list","table","inet",self.f.DB_TABLE),self.uid,self.port,self.db_sha,cgroup_ino=ino)
             self.nft("-f","-",data=self.f.db_inverse());self.db=False
         if self.api:
             self.check_api();self.nft("-f","-",data=self.f.inverse());self.api=False
