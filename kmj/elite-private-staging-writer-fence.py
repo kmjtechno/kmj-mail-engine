@@ -71,17 +71,29 @@ def db_plan(uid,port):
             f"add chain inet {DB_TABLE} output {{ type filter hook output priority -155; policy accept; }}\n"
             +p+f'oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp dport {port} meta skuid {uid} socket cgroupv2 level 2 "system.slice/{RECOVERY}" accept\n'
             +p+f"fib daddr type local tcp dport {port} meta skuid {uid} drop\n").encode("ascii")
-def db_expected(uid,port):
+def db_expected(uid,port,cgroup_ino=None):
     lines=db_plan(uid,port).decode("ascii").splitlines()
     p=f"add rule inet {DB_TABLE} output "
+    rules=[]
+    for l in lines:
+        if not l.startswith(p):continue
+        r=l[len(p):].replace("fib daddr type local tcp","fib daddr type 2 tcp")
+        if cgroup_ino is not None:
+            need(type(cgroup_ino) is int and cgroup_ino>0,"STAGING_DB_FENCE_CGROUP_INO")
+            r=r.replace(f'socket cgroupv2 level 2 "system.slice/{RECOVERY}" accept',
+                        f"socket cgroupv2 level 2 {cgroup_ino} accept")
+        rules.append(r)
     return ("\n".join([f"table inet {DB_TABLE} {{","chain output {",
          "type filter hook output priority -155; policy accept;",
-         *[l[len(p):].replace("fib daddr type local tcp","fib daddr type 2 tcp") for l in lines if l.startswith(p)],
-         "}","}"])+"\n").encode("ascii")
-def db_verify(raw,uid,port,expected_plan_sha):
+         *rules,"}","}"])+"\n").encode("ascii")
+def db_verify(raw,uid,port,expected_plan_sha,cgroup_ino=None):
     need(hashlib.sha256(db_plan(uid,port)).hexdigest()==expected_plan_sha,
          "STAGING_DB_FENCE_PLAN_PIN")
-    need(normalize(raw)==normalize(db_expected(uid,port)),"STAGING_DB_FENCE_READBACK_DRIFT")
+    norm=normalize(raw)
+    allowed={normalize(db_expected(uid,port))}
+    if cgroup_ino is not None:
+        allowed.add(normalize(db_expected(uid,port,cgroup_ino)))
+    need(norm in allowed,"STAGING_DB_FENCE_READBACK_DRIFT")
     return True
 def db_inverse():
     return f"delete table inet {DB_TABLE}\n".encode("ascii")

@@ -116,4 +116,13 @@ class Tests(unittest.TestCase):
         with patch.object(d.os,"getuid",return_value=0),patch.object(d.os,"geteuid",return_value=0),patch.object(d.socket,"gethostname",return_value="other"),patch.object(d,"capture") as c:
             with self.assertRaisesRegex(d.Refused,"ROTATION_ROOT"):d.main()
             c.assert_not_called()
+    def test_db_verify_pinned_deleted_cgroup_inode_only_after_stop(self):
+        db=f.db_plan(1234,5432);digest=l.sha(db)
+        deleted=f.db_expected(1234,5432,cgroup_ino=43135705)
+        self.assertIn(b"socket cgroupv2 level 2 43135705 accept",deleted)
+        self.assertTrue(f.db_verify(deleted,1234,5432,digest,cgroup_ino=43135705))
+        with self.assertRaises(f.Refused):
+            f.db_verify(deleted,1234,5432,digest)
+        with self.assertRaises(f.Refused):
+            f.db_verify(deleted,1234,5432,digest,cgroup_ino=43135706)
 if __name__=="__main__":unittest.main()
