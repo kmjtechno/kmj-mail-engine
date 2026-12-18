@@ -137,7 +137,7 @@ class PersistentFenceNumericTest(unittest.TestCase):
         self.assertTrue(receipt["proxy_restored"])
         self.assertFalse(receipt["egress_restored"])
         self.assertFalse(receipt["public_cutover"])
-        self.assertEqual(events, ["egress_verify", "proxy_idle", "proxy_install"])
+        self.assertEqual(events, ["egress_verify", "proxy_idle", "proxy_install", "egress_verify"])
 
 
 if __name__ == "__main__":
