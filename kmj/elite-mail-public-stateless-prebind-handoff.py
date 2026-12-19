@@ -120,13 +120,16 @@ def stateless_registry_readback(
             "STATELESS_PREBIND_REGISTRY_LISTENERS",
         )
         cert_val = transport.observe(read, guard, tls, expected_cert_id)
-        need(
-            type(cert_val) is dict
-            and set(cert_val) == {"@type", "value"}
-            and cert_val["@type"] == "Text"
-            and tls.leaf(cert_val["value"]) == expected_public_leaf,
-            "STATELESS_PREBIND_REGISTRY_CERT",
+        cert_ok = (
+            cert_val == tls.public_fields()["certificate"]
+            or (
+                type(cert_val) is dict
+                and set(cert_val) == {"@type", "value"}
+                and cert_val["@type"] == "Text"
+                and tls.leaf(cert_val["value"]) == expected_public_leaf
+            )
         )
+        need(cert_ok, "STATELESS_PREBIND_REGISTRY_CERT")
         filters = milter.all_filters(read)
         need(
             len(filters) == 1 and milter.exact_filter(filters[0]) == expected_milter_id,
