@@ -262,54 +262,49 @@ def main():
             Tr = s_trans_mod.transport_class(wire_mod, listener_mod, tls_mod, milter_mod)
             tr = Tr(p, boot, pid, recovery.password, guard, readback["certificate_id"], mode="apply")
             listener_receipt = listener_mod.apply(
-                tr, guard, journal,
+                tr.call, guard, journal,
                 expected_baseline_sha256=readback["listener_rows_sha256"],
             )
             tls_receipt = s_trans_mod.apply_tls(
-                tr, guard, journal, tls_mod,
+                tr.call, guard, journal, tls_mod,
                 cert_id=readback["certificate_id"],
                 expected_public_leaf=cert_pins["leaf_sha256"],
                 private_trust_rehearsed=True,
                 credential_visible=True,
                 rollback_verified=True,
             )
-            final_readback = handoff_mod.registry_readback(
-                tr, guard, listener_mod, tls_mod, milter_mod,
+            final_readback = handoff_mod.stateless_registry_readback(
+                tr.call, guard, listener_mod, s_trans_mod, tls_mod, milter_mod,
                 expected_milter_id=readback["milter_id"],
                 expected_cert_id=readback["certificate_id"],
+                expected_public_leaf=cert_pins["leaf_sha256"],
             )
+        verified_at = int(time.time())
         witness = {
             "schema": "KMJ_NATIVE_PREBIND_REGISTRY_WITNESS_V2",
             "source_sha": SOURCE,
-            "registry_cas_supported": False,
-            "readback": final_readback,
-            "listener_receipt_sha256": sha(canonical(listener_receipt)),
-            "tls_receipt_sha256": sha(canonical(tls_receipt)),
+            "verified_at": verified_at,
             "public_cutover": False,
-            "production_ready": False,
+            "registry_cas_supported": False,
+            "recovery_stopped": True,
+            "recovery_instance_sha256": sha(canonical({
+                "pid": pid,
+                "listener_receipt_sha256": sha(canonical(listener_receipt)),
+                "tls_receipt_sha256": sha(canonical(tls_receipt)),
+            })),
+            "readback": final_readback,
         }
-        handoff_mod.validate_v2_witness(
-            witness,
-            expected_milter_id=readback["milter_id"],
-            expected_cert_id=readback["certificate_id"],
-        )
-        PREBIND_DIR.mkdir(mode=0o700, exist_ok=True)
         witness_raw = canonical(witness)
-        write_atomic(PREBIND_DIR / "registry-witness.json", witness_raw, 0o400)
-        write_atomic(PREBIND_DIR / "backup-witness.json", backup_raw, 0o400)
-        write_atomic(BASE / "elite-mail-public-stateless-prebind-handoff.py", handoff_raw, 0o444)
-        write_atomic(BASE / "elite-mail-public-stateless-prebind-start.py", start_raw, 0o444)
         drop_raw = start_mod.dropin()
-        write_atomic(DROPIN, drop_raw, 0o644)
-
+        issued_at = max(int(time.time()), verified_at)
         start_grant = {
             "schema": "KMJ_STATELESS_PREBIND_START_GRANT_V1",
             "scope": "NATIVE_LOOPBACK_PREBIND_ONLY",
             "host": "KMJ-elite",
             "source_sha": SOURCE,
             "owner_public_key_sha256": sha(pub),
-            "issued_at": int(time.time()),
-            "expires_at": min(until, int(time.time()) + 25 * 86400),
+            "issued_at": issued_at,
+            "expires_at": min(until, issued_at + 25 * 86400),
             "hashes": {
                 "helper_sha256": sha(start_raw),
                 "dropin_sha256": sha(drop_raw),
@@ -326,7 +321,16 @@ def main():
             "internet_egress_authorized": False,
             "public_cutover": False,
         }
-        write_atomic(PREBIND_DIR / "stateless-prebind-grant.json", canonical(start_grant), 0o400)
+        start_grant_raw = canonical(start_grant)
+        start_mod.validate_grant(start_grant_raw, issued_at, sha(pub))
+        handoff_mod.verify_v2_registry_witness(witness_raw, start_grant)
+        PREBIND_DIR.mkdir(mode=0o700, exist_ok=True)
+        write_atomic(PREBIND_DIR / "registry-witness.json", witness_raw, 0o400)
+        write_atomic(PREBIND_DIR / "backup-witness.json", backup_raw, 0o400)
+        write_atomic(BASE / "elite-mail-public-stateless-prebind-handoff.py", handoff_raw, 0o444)
+        write_atomic(BASE / "elite-mail-public-stateless-prebind-start.py", start_raw, 0o444)
+        write_atomic(DROPIN, drop_raw, 0o644)
+        write_atomic(PREBIND_DIR / "stateless-prebind-grant.json", start_grant_raw, 0o400)
         write_atomic(attempt / "prebind-registry-applied.json", canonical({
             "schema": "KMJ_STATELESS_PREBIND_REGISTRY_APPLIED_V1",
             "source_sha": SOURCE,
