@@ -221,11 +221,9 @@ def authorize():
     need(sha(reg_raw) == h["registry_witness_sha256"]
          and sha(bak_raw) == h["backup_witness_sha256"],
          "STATELESS_PREBIND_WITNESS_PIN")
-    reg_doc = handoff.validate_v2_witness(
-        strict(reg_raw, 65536),
-        expected_milter_id=a.strict(old_receipt)["milter_id"],
-        expected_cert_id=strict(reg_raw, 65536)["readback"]["certificate_id"],
-    )
+    reg_doc = handoff.verify_v2_registry_witness(reg_raw, doc)
+    need(reg_doc["readback"]["milter_id"] == a.strict(old_receipt)["milter_id"],
+         "STATELESS_PREBIND_MILTER_PIN")
     need(reg_doc["public_cutover"] is False, "STATELESS_PREBIND_NO_CUTOVER")
     acct = pwd.getpwnam(p.USER)
     parent = p.RUNTIME.parent
