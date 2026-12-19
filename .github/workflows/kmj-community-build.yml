@@ -48,6 +48,11 @@ jobs:
           rustup default stable
           rustc -Vv
           cargo -V
+      - name: Cache Cargo registry and release build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: kmj-community-${{ steps.smart-ci.outputs.profile }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
       - name: Build and verify actual KMJ Community executable
         env:
           SMART_CI_PROFILE: ${{ steps.smart-ci.outputs.profile }}
