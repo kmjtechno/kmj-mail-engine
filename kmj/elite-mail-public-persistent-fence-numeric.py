@@ -37,7 +37,7 @@ SOURCE="052c22c7e25eb66057a0c99593dc7804e4aadf2a"
 PINS={
     "elite-private-milter-admission-contract.py":"bf7dbabadf48df6652cecc6b23b7c2e7a43c4b4f",
     "elite-mail-public-proxy-fence.py":"b1b9f9538b0dea802ccfceef15de4b550da92ede",
-    "elite-mail-public-egress-fence-numeric.py":"02a4b5bebc643e1cecc733a4883c2da3d36c4b08",
+    "elite-mail-public-egress-fence-numeric.py":"06982a2884fc1e137e1b4c1c007c7bcd2059a0c6",
 }
 HASHES=frozenset(("owner_public_key_sha256","helper_sha256","unit_sha256",
                  "proxy_rules_sha256","egress_rules_sha256","egress_blocks_sha256",

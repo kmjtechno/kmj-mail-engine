@@ -115,7 +115,7 @@ def verify_blocks(blocks):
 def rules(uid,blocks):
     uid_value(uid);verify_blocks(blocks)
     owner=f"meta skuid {uid} "
-    ports="{ "+", ".join(map(str,BIND))+" }"
+    ports="{ "+", ".join(map(str,(*BIND,RECOVERY_PORT)))+" }"
     deny="{ "+", ".join(blocks)+" }"
     return (f"create table inet {TABLE}\n"
         f"add chain inet {TABLE} {CHAIN} {{ type filter hook output priority {PRIORITY}; policy accept; }}\n"
@@ -189,7 +189,7 @@ def exact_fence(raw,uid,blocks):
         state=match({"ct":{"key":"state"}},"established")
         state_in=match({"ct":{"key":"state"}},2,"in")
         return (len(reply)==6 and reply[:2]==[ip("saddr","127.0.0.1"),ip("daddr","127.0.0.1")]
-            and ports_expr(reply[2],"sport",BIND) and reply[3]==match({"ct":{"key":"direction"}},1)
+            and ports_expr(reply[2],"sport",(*BIND,RECOVERY_PORT)) and reply[3]==match({"ct":{"key":"direction"}},1)
             and reply[4] in (state,state_in) and reply[5]=={"accept":None}
             and len(local)==3 and local[0]==ip("daddr","127.0.0.1")
             and ports_expr(local[1],"dport",LOCAL) and local[2]=={"accept":None}
