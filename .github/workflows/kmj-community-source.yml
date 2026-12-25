@@ -12,10 +12,14 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: kmj-community-source-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   source-contract:
     if: github.repository == 'kmjtechno/kmj-mail-engine'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
