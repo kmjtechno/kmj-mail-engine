@@ -6,6 +6,9 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
+concurrency:
+  group: kmj-author-policy-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   policy-regression:
     runs-on: ubuntu-latest
