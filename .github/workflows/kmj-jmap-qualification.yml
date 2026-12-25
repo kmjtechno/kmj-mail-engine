@@ -12,10 +12,14 @@ on:
     branches: [main]
 permissions:
   contents: read
+concurrency:
+  group: kmj-jmap-qualification-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   jmap-offline-contract:
     if: github.repository == 'kmjtechno/kmj-mail-engine'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
