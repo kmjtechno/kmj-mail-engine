@@ -10,6 +10,7 @@ permissions:
 jobs:
   auto-close:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Close issues from non-allowed authors
         uses: actions/github-script@v9
