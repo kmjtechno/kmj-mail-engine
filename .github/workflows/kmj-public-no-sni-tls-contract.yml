@@ -3,7 +3,7 @@ on:
   pull_request:
     paths:
       - 'kmj/elite-mail-public-no-sni-tls-preflight.py'
-      - 'kmj/test_elite_mail_public_no-sni-tls-preflight.py'
+      - 'kmj/test_elite_mail_public_no_sni_tls_preflight.py'
       - 'kmj/elite-mail-public-tls-handoff-gate.py'
       - 'kmj/test_elite_mail_public_tls_handoff_gate.py'
       - '.github/workflows/kmj-public-no-sni-tls-contract.yml'
