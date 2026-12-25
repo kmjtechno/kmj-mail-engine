@@ -10,6 +10,7 @@ permissions:
 jobs:
   redirect:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Post support portal redirect
         uses: actions/github-script@v9
