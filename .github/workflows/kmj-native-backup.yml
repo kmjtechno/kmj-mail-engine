@@ -15,6 +15,9 @@ on:
       - '.github/workflows/kmj-native-backup.yml'
 permissions:
   contents: read
+concurrency:
+  group: kmj-native-backup-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   native-export-contract:
     runs-on: ubuntu-latest
