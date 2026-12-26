@@ -13,6 +13,9 @@ on:
       - '.github/workflows/kmj-native-instream-repair.yml'
 permissions:
   contents: read
+concurrency:
+  group: kmj-native-instream-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   native-instream-contract:
     runs-on: ubuntu-latest
