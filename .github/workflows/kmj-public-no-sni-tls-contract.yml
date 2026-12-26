@@ -10,6 +10,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: kmj-public-no-sni-tls-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   tls-no-sni-contract:
     if: github.repository == 'kmjtechno/kmj-mail-engine'
