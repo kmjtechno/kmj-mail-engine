@@ -8,6 +8,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: kmj-external-mail-proof-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   external-mail-witness:
     if: github.repository == 'kmjtechno/kmj-mail-engine'
