@@ -15,6 +15,9 @@ on:
       - '.github/workflows/kmj-tls-fixture.yml'
 permissions:
   contents: read
+concurrency:
+  group: kmj-tls-fixture-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   tls-fixture-contract:
     runs-on: ubuntu-latest
