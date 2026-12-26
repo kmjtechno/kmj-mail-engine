@@ -20,6 +20,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: kmj-native-scanner-install-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   native-scanner-install-contract:
     if: github.repository == 'kmjtechno/kmj-mail-engine'

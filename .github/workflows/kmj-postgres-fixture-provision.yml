@@ -13,6 +13,9 @@ on:
       - '.github/workflows/kmj-postgres-fixture-provision.yml'
 permissions:
   contents: read
+concurrency:
+  group: kmj-postgres-fixture-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   postgres-fixture-contract:
     runs-on: ubuntu-latest
